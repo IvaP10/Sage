@@ -35,6 +35,8 @@ pub mod model;
 pub mod network;
 pub mod observation;
 pub mod peer_compute;
+pub mod peer_discovery;
+mod peer_identity;
 pub mod policy;
 mod preparation;
 pub mod procedure_stream;
@@ -58,5 +60,5 @@ pub mod verification;
 pub mod workflows;
 pub mod world_model;
 
-pub use engine::SageCore;
+pub use engine::{PeerPairingInvitation, SageCore};
 pub use error::{CoreError, CoreResult};

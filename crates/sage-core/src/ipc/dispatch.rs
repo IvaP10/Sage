@@ -2,9 +2,11 @@
 //! commands await models or services. Control does not queue behind that work.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use sage_protocol::sage::ipc::v2 as wire;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
 
 use crate::{CoreError, CoreResult, SageCore};
 
@@ -15,8 +17,203 @@ pub(crate) struct CommandDispatcher {
     observation: mpsc::Sender<wire::UiCommand>,
     preparation: watch::Sender<Option<wire::UiCommand>>,
     connected: Arc<AtomicBool>,
+    peer_session: Arc<PeerIpcSession>,
     intent_revisions: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, u64>>,
     streamed_prefixes: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
+}
+
+struct PeerOperation {
+    id: Uuid,
+    invitation_id: Option<Uuid>,
+    cancellation_generation: u64,
+}
+
+/// Pairing prompts and their one-shot answers belong to one authenticated UI
+/// connection. They never use the process-wide Core event broadcast.
+pub(super) struct PeerIpcSession {
+    responses: mpsc::Sender<wire::frame::Payload>,
+    connected: Arc<AtomicBool>,
+    confirmations: std::sync::Mutex<std::collections::HashMap<Uuid, oneshot::Sender<bool>>>,
+    operation: std::sync::Mutex<Option<PeerOperation>>,
+    cancellation: watch::Sender<u64>,
+}
+
+impl PeerIpcSession {
+    fn new(responses: mpsc::Sender<wire::frame::Payload>, connected: Arc<AtomicBool>) -> Self {
+        let (cancellation, _) = watch::channel(0_u64);
+        Self {
+            responses,
+            connected,
+            confirmations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            operation: std::sync::Mutex::new(None),
+            cancellation,
+        }
+    }
+
+    pub(super) fn begin_operation(
+        &self,
+        id: Uuid,
+        invitation_id: Option<Uuid>,
+    ) -> CoreResult<watch::Receiver<u64>> {
+        let mut operation = self.operation.lock().expect("peer operation lock poisoned");
+        if operation.is_some() {
+            return Err(CoreError::Busy(
+                "This Sage session already has a peer-pairing operation".into(),
+            ));
+        }
+        let cancellation_generation = *self.cancellation.borrow();
+        *operation = Some(PeerOperation {
+            id,
+            invitation_id,
+            cancellation_generation,
+        });
+        Ok(self.cancellation.subscribe())
+    }
+
+    fn operation_is_live(&self, id: Uuid, generation: u64) -> bool {
+        self.operation
+            .lock()
+            .expect("peer operation lock poisoned")
+            .as_ref()
+            .is_some_and(|active| active.id == id && active.cancellation_generation == generation)
+    }
+
+    pub(super) fn finish_operation(&self, id: Uuid) {
+        let mut operation = self.operation.lock().expect("peer operation lock poisoned");
+        if operation.as_ref().is_some_and(|active| active.id == id) {
+            operation.take();
+        }
+    }
+
+    pub(super) fn cancel_operation(&self, id: Uuid) -> CoreResult<Option<Uuid>> {
+        let operation = self.operation.lock().expect("peer operation lock poisoned");
+        let Some(active) = operation.as_ref().filter(|active| active.id == id) else {
+            return Err(CoreError::InvalidAction(
+                "That peer-pairing operation is no longer active".into(),
+            ));
+        };
+        let invitation_id = active.invitation_id;
+        self.cancellation.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+        Ok(invitation_id)
+    }
+
+    pub(super) fn resolve_confirmation(&self, id: Uuid, approved: bool) -> bool {
+        self.confirmations
+            .lock()
+            .expect("peer confirmation lock poisoned")
+            .remove(&id)
+            .is_some_and(|sender| sender.send(approved).is_ok())
+    }
+
+    fn cancel_all(&self) {
+        self.connected.store(false, Ordering::Release);
+        self.cancellation.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+        let confirmations = std::mem::take(
+            &mut *self
+                .confirmations
+                .lock()
+                .expect("peer confirmation lock poisoned"),
+        );
+        for (_, sender) in confirmations {
+            let _ = sender.send(false);
+        }
+    }
+
+    pub(super) async fn request_confirmation(
+        &self,
+        operation_id: Uuid,
+        peer_id: [u8; 32],
+        phase: &'static str,
+        authentication_code: String,
+        mut cancellation: watch::Receiver<u64>,
+    ) -> bool {
+        let generation = *cancellation.borrow();
+        if !self.connected.load(Ordering::Acquire)
+            || !self.operation_is_live(operation_id, generation)
+        {
+            return false;
+        }
+        let challenge_id = Uuid::new_v4();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut pending = self
+                .confirmations
+                .lock()
+                .expect("peer confirmation lock poisoned");
+            if pending.len() >= 4 {
+                return false;
+            }
+            pending.insert(challenge_id, sender);
+        }
+        let event = wire::CoreEvent {
+            event_id: Uuid::new_v4().to_string(),
+            occurred_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+            event: Some(wire::core_event::Event::PeerPairingState(
+                wire::PeerPairingState {
+                    operation_id: operation_id.to_string(),
+                    phase: phase.into(),
+                    invitation_id: String::new(),
+                    qr_payload: String::new(),
+                    peer_id: peer_id.to_vec(),
+                    authentication_code,
+                    expires_at_unix_ms: chrono::Utc::now()
+                        .timestamp_millis()
+                        .saturating_add(60_000),
+                    detail: String::new(),
+                    challenge_id: challenge_id.to_string(),
+                    request_id: String::new(),
+                },
+            )),
+        };
+        if self
+            .responses
+            .send(wire::frame::Payload::CoreEvent(event))
+            .await
+            .is_err()
+        {
+            self.confirmations
+                .lock()
+                .expect("peer confirmation lock poisoned")
+                .remove(&challenge_id);
+            return false;
+        }
+        if !self.connected.load(Ordering::Acquire)
+            || !self.operation_is_live(operation_id, generation)
+        {
+            self.confirmations
+                .lock()
+                .expect("peer confirmation lock poisoned")
+                .remove(&challenge_id);
+            return false;
+        }
+        let approved = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(60), receiver) => {
+                matches!(result, Ok(Ok(true)))
+            }
+            _ = cancellation.changed() => false,
+        };
+        self.confirmations
+            .lock()
+            .expect("peer confirmation lock poisoned")
+            .remove(&challenge_id);
+        approved
+    }
+
+    pub(super) async fn emit(&self, state: wire::PeerPairingState) -> CoreResult<()> {
+        let event = wire::CoreEvent {
+            event_id: Uuid::new_v4().to_string(),
+            occurred_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+            event: Some(wire::core_event::Event::PeerPairingState(state)),
+        };
+        self.responses
+            .send(wire::frame::Payload::CoreEvent(event))
+            .await
+            .map_err(|_| CoreError::Protocol("Sage UI disconnected during peer pairing".into()))
+    }
 }
 
 impl CommandDispatcher {
@@ -26,6 +223,7 @@ impl CommandDispatcher {
         let (observation, observation_rx) = mpsc::channel(1);
         let (preparation, preparation_rx) = watch::channel(None);
         let connected = Arc::new(AtomicBool::new(true));
+        let peer_session = Arc::new(PeerIpcSession::new(responses.clone(), connected.clone()));
         let streamed_prefixes = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         tokio::spawn(run_lane(
             core.clone(),
@@ -33,6 +231,7 @@ impl CommandDispatcher {
             regular_rx,
             responses.clone(),
             streamed_prefixes.clone(),
+            peer_session.clone(),
         ));
         tokio::spawn(run_lane(
             core.clone(),
@@ -40,6 +239,7 @@ impl CommandDispatcher {
             control_rx,
             responses.clone(),
             streamed_prefixes.clone(),
+            peer_session.clone(),
         ));
         tokio::spawn(run_lane(
             core.clone(),
@@ -47,6 +247,7 @@ impl CommandDispatcher {
             observation_rx,
             responses.clone(),
             streamed_prefixes.clone(),
+            peer_session.clone(),
         ));
         tokio::spawn(run_preparation(
             core.clone(),
@@ -61,9 +262,18 @@ impl CommandDispatcher {
             observation,
             preparation,
             connected,
+            peer_session,
             intent_revisions: Default::default(),
             streamed_prefixes,
         }
+    }
+
+    pub(super) fn resolve_peer_confirmation(&self, id: Uuid, approved: bool) -> bool {
+        self.peer_session.resolve_confirmation(id, approved)
+    }
+
+    pub(super) fn cancel_peer_operation(&self, id: Uuid) -> CoreResult<Option<Uuid>> {
+        self.peer_session.cancel_operation(id)
     }
 
     pub fn enqueue(&self, command: wire::UiCommand) -> CoreResult<()> {
@@ -220,6 +430,11 @@ fn is_lan_observation_command(command: &wire::UiCommand) -> bool {
         command.command.as_ref(),
         Some(wire::ui_command::Command::WorldModelCommand(world_model))
             if matches!(world_model.operation.as_str(), "discover_upnp_media_renderers" | "observe_upnp_transport" | "observe_upnp_protocol_info")
+    ) || matches!(
+        command.command.as_ref(),
+        Some(wire::ui_command::Command::PeerCommand(wire::PeerCommand {
+            command: Some(wire::peer_command::Command::Discover(_)),
+        }))
     )
 }
 
@@ -276,6 +491,7 @@ async fn run_preparation(
 impl Drop for CommandDispatcher {
     fn drop(&mut self) {
         self.connected.store(false, Ordering::Release);
+        self.peer_session.cancel_all();
         let streams = self
             .streamed_prefixes
             .lock()
@@ -295,6 +511,7 @@ async fn run_lane(
     mut commands: mpsc::Receiver<wire::UiCommand>,
     responses: mpsc::Sender<wire::frame::Payload>,
     streamed_prefixes: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
+    peer_session: Arc<PeerIpcSession>,
 ) {
     while let Some(command) = commands.recv().await {
         if !connected.load(Ordering::Acquire) {
@@ -321,10 +538,11 @@ async fn run_lane(
         });
         // Once started, let the command finish its durable transition even if
         // the connection closes. Unstarted queued commands are discarded.
-        let event = match super::server::handle_command(&core, command).await {
-            Ok(event) => event,
-            Err(error) => Some(super::server::error_event(request_id, error)),
-        };
+        let event =
+            match super::server::handle_dispatch_command(&core, command, &peer_session).await {
+                Ok(event) => event,
+                Err(error) => Some(super::server::error_event(request_id, error)),
+            };
         if let Some(stream_id) = finalized_stream
             && !matches!(
                 event.as_ref().and_then(|event| event.event.as_ref()),
@@ -450,6 +668,19 @@ mod tests {
         assert!(!is_lan_observation_command(&stop(
             Uuid::new_v4().to_string()
         )));
+
+        let peer_discovery = wire::UiCommand {
+            request_id: Uuid::new_v4().to_string(),
+            command: Some(wire::ui_command::Command::PeerCommand(wire::PeerCommand {
+                command: Some(wire::peer_command::Command::Discover(
+                    wire::PeerDiscoveryRequest {
+                        interface_ipv4: String::new(),
+                        scan_duration_ms: 1_000,
+                    },
+                )),
+            })),
+        };
+        assert!(is_lan_observation_command(&peer_discovery));
     }
 
     #[tokio::test]
@@ -983,6 +1214,88 @@ mod tests {
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[tokio::test]
+    async fn peer_pairing_confirmation_is_private_to_its_session_and_one_use() {
+        let (first_sender, mut first_receiver) = mpsc::channel(4);
+        let (second_sender, mut second_receiver) = mpsc::channel(4);
+        let first = Arc::new(PeerIpcSession::new(
+            first_sender,
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let second = PeerIpcSession::new(second_sender, Arc::new(AtomicBool::new(true)));
+        let operation_id = Uuid::new_v4();
+        let cancellation = first.begin_operation(operation_id, None).unwrap();
+        let pending = {
+            let first = Arc::clone(&first);
+            tokio::spawn(async move {
+                first
+                    .request_confirmation(
+                        operation_id,
+                        [7; 32],
+                        "confirm_code",
+                        "amber birch coral delta ember frost".into(),
+                        cancellation,
+                    )
+                    .await
+            })
+        };
+        let wire::frame::Payload::CoreEvent(event) = first_receiver.recv().await.unwrap() else {
+            panic!("expected a pairing prompt")
+        };
+        let Some(wire::core_event::Event::PeerPairingState(prompt)) = event.event else {
+            panic!("expected a session-private pairing state")
+        };
+        assert_eq!(prompt.operation_id, operation_id.to_string());
+        assert_eq!(prompt.peer_id, vec![7; 32]);
+        assert_eq!(
+            prompt.authentication_code,
+            "amber birch coral delta ember frost"
+        );
+        assert!(second_receiver.try_recv().is_err());
+        let challenge_id = Uuid::parse_str(&prompt.challenge_id).unwrap();
+        assert!(!second.resolve_confirmation(challenge_id, true));
+        assert!(!pending.is_finished());
+        assert!(first.resolve_confirmation(challenge_id, true));
+        assert!(pending.await.unwrap());
+        assert!(!first.resolve_confirmation(challenge_id, true));
+    }
+
+    #[tokio::test]
+    async fn peer_pairing_cancellation_fences_pending_confirmation() {
+        let (responses, mut receiver) = mpsc::channel(4);
+        let session = Arc::new(PeerIpcSession::new(
+            responses,
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let operation_id = Uuid::new_v4();
+        let cancellation = session.begin_operation(operation_id, None).unwrap();
+        let pending = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                session
+                    .request_confirmation(
+                        operation_id,
+                        [8; 32],
+                        "confirm_code",
+                        "cedar dune frost grove harbor iris".into(),
+                        cancellation,
+                    )
+                    .await
+            })
+        };
+        let wire::frame::Payload::CoreEvent(event) = receiver.recv().await.unwrap() else {
+            panic!("expected a pairing prompt")
+        };
+        let Some(wire::core_event::Event::PeerPairingState(prompt)) = event.event else {
+            panic!("expected a pairing state")
+        };
+        assert_eq!(session.cancel_operation(operation_id).unwrap(), None);
+        assert!(!pending.await.unwrap());
+        assert!(
+            !session.resolve_confirmation(Uuid::parse_str(&prompt.challenge_id).unwrap(), true)
+        );
     }
 
     #[cfg(target_os = "macos")]

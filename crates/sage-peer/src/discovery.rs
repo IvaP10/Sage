@@ -9,11 +9,13 @@
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ed25519_dalek::{Signature, Signer, VerifyingKey};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::timeout;
 
 use crate::{DeviceIdentity, PeerError, PeerId, PeerResult, peer_id_for};
 
@@ -348,11 +350,20 @@ impl LanDiscoveryService {
         if !multicast_group.is_multicast() || multicast_port == 0 {
             return Err(PeerError::InvalidInput);
         }
-        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port))
-            .await
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .map_err(|_| PeerError::DiscoveryIo)?;
+        socket
+            .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port).into())
             .map_err(|_| PeerError::DiscoveryIo)?;
         socket
-            .join_multicast_v4(multicast_group, interface)
+            .set_multicast_if_v4(&interface)
+            .map_err(|_| PeerError::DiscoveryIo)?;
+        socket
+            .join_multicast_v4(&multicast_group, &interface)
             .map_err(|_| PeerError::DiscoveryIo)?;
         socket
             .set_multicast_ttl_v4(1)
@@ -360,6 +371,11 @@ impl LanDiscoveryService {
         socket
             .set_multicast_loop_v4(true)
             .map_err(|_| PeerError::DiscoveryIo)?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|_| PeerError::DiscoveryIo)?;
+        let socket = std::net::UdpSocket::from(socket);
+        let socket = UdpSocket::from_std(socket).map_err(|_| PeerError::DiscoveryIo)?;
         Ok(Self {
             socket,
             destination: SocketAddr::V4(SocketAddrV4::new(multicast_group, multicast_port)),
@@ -419,6 +435,176 @@ impl LanDiscoveryService {
     }
 }
 
+/// One explicitly interface-bound peer endpoint. It owns its TCP pairing
+/// listener, local signing identity, volatile candidate cache, and multicast
+/// socket. Dropping the endpoint closes both sockets and forgets candidates.
+/// Announcements and candidates are discovery metadata only; pairing still
+/// requires the signed QR exchange and local user confirmations.
+pub struct PeerPairingNetwork {
+    identity: DeviceIdentity,
+    listener: Arc<TcpListener>,
+    discovery: LanDiscoveryService,
+    cache: PeerDiscoveryCache,
+}
+
+impl PeerPairingNetwork {
+    /// Bind a pairing listener and IPv4 multicast receiver on the caller's
+    /// selected local interface. `multicast_port` is also the receive port.
+    pub async fn bind_multicast(
+        identity: DeviceIdentity,
+        interface: Ipv4Addr,
+        multicast_group: Ipv4Addr,
+        multicast_port: u16,
+    ) -> PeerResult<Self> {
+        if interface.is_unspecified() || interface.is_multicast() || interface.is_broadcast() {
+            return Err(PeerError::InvalidInput);
+        }
+        let listener = TcpListener::bind(SocketAddrV4::new(interface, 0))
+            .await
+            .map_err(|_| PeerError::DiscoveryIo)?;
+        let discovery = LanDiscoveryService::bind_multicast(
+            multicast_group,
+            multicast_port,
+            multicast_port,
+            interface,
+        )
+        .await?;
+        Ok(Self::from_sockets(identity, listener, discovery))
+    }
+
+    /// Compose a caller-configured interface-bound TCP listener and discovery
+    /// socket. This supports native socket policies such as platform-specific
+    /// multicast reuse without transferring or serializing the signing key.
+    pub fn from_sockets(
+        identity: DeviceIdentity,
+        listener: TcpListener,
+        discovery: LanDiscoveryService,
+    ) -> Self {
+        let cache = PeerDiscoveryCache::new(identity.peer_id());
+        Self {
+            identity,
+            listener: Arc::new(listener),
+            discovery,
+            cache,
+        }
+    }
+
+    pub fn local_peer_id(&self) -> PeerId {
+        self.identity.peer_id()
+    }
+
+    pub fn pairing_listener(&self) -> &TcpListener {
+        &self.listener
+    }
+
+    /// Clone the listener handle for one bounded accept operation while this
+    /// network retains ownership of discovery, candidate state and identity.
+    pub fn pairing_listener_handle(&self) -> Arc<TcpListener> {
+        Arc::clone(&self.listener)
+    }
+
+    pub fn pairing_address(&self) -> PeerResult<SocketAddr> {
+        self.listener
+            .local_addr()
+            .map_err(|_| PeerError::DiscoveryIo)
+    }
+
+    /// Sign and send a short-lived announcement for the currently bound TCP
+    /// listener. No invitation secret or authority is included.
+    pub async fn announce(&self, lifetime_seconds: u64) -> PeerResult<()> {
+        let pairing_port = self
+            .listener
+            .local_addr()
+            .map_err(|_| PeerError::DiscoveryIo)?
+            .port();
+        let announcement =
+            PeerDiscoveryAdvertisement::create(&self.identity, pairing_port, lifetime_seconds)?;
+        self.discovery.announce(&announcement).await
+    }
+
+    /// Receive and verify one bounded datagram, returning a candidate only
+    /// after signature, expiry, replay, self-identity, and cache checks pass.
+    pub async fn receive_candidate(&mut self) -> PeerResult<Option<PeerDiscoveryCandidate>> {
+        self.discovery.receive_candidate(&mut self.cache).await
+    }
+
+    pub fn candidates(&mut self) -> Vec<PeerDiscoveryCandidate> {
+        self.cache.candidates(Instant::now())
+    }
+
+    /// Advertise this endpoint and collect authenticated, unexpired peers for
+    /// one bounded user-requested scan. The listener and candidate cache stay
+    /// alive after the scan so a later pairing action can re-resolve the same
+    /// candidate without relying on a stale, closed port.
+    pub async fn discover_for(
+        &mut self,
+        duration: Duration,
+    ) -> PeerResult<Vec<PeerDiscoveryCandidate>> {
+        const MAX_SCAN: Duration = Duration::from_secs(5);
+        if duration < Duration::from_millis(100) || duration > MAX_SCAN {
+            return Err(PeerError::InvalidInput);
+        }
+
+        let port = self.pairing_address()?.port();
+        let announcement = PeerDiscoveryAdvertisement::create(
+            &self.identity,
+            port,
+            PEER_DISCOVERY_MAX_TTL_SECONDS,
+        )?;
+        self.discovery.announce(&announcement).await?;
+
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => break,
+                result = self.discovery.receive_candidate(&mut self.cache) => {
+                    result?;
+                }
+            }
+        }
+        Ok(self.cache.candidates(Instant::now()))
+    }
+
+    /// Connect only to an unexpired candidate selected by the caller. The
+    /// socket connection establishes no peer trust; QR pairing must follow.
+    pub async fn connect_candidate(
+        &self,
+        candidate: &PeerDiscoveryCandidate,
+        connect_timeout: Duration,
+    ) -> PeerResult<TcpStream> {
+        if candidate.valid_until <= Instant::now() {
+            return Err(PeerError::Expired);
+        }
+        if !(Duration::from_millis(1)..=Duration::from_secs(10)).contains(&connect_timeout) {
+            return Err(PeerError::InvalidInput);
+        }
+        timeout(
+            connect_timeout,
+            TcpStream::connect(candidate.pairing_address),
+        )
+        .await
+        .map_err(|_| PeerError::DiscoveryTimedOut)?
+        .map_err(|_| PeerError::DiscoveryIo)
+    }
+
+    /// Connect to a peer only when its signed, unexpired announcement remains
+    /// in this network's verified cache. The peer ID supplied by the caller
+    /// is only a selector; the address comes from locally verified state.
+    pub async fn connect_peer(
+        &mut self,
+        peer_id: PeerId,
+        connect_timeout: Duration,
+    ) -> PeerResult<TcpStream> {
+        let candidate = self
+            .candidates()
+            .into_iter()
+            .find(|candidate| candidate.peer_id() == peer_id)
+            .ok_or(PeerError::Expired)?;
+        self.connect_candidate(&candidate, connect_timeout).await
+    }
+}
+
 fn unix_time_now() -> PeerResult<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -429,6 +615,7 @@ fn unix_time_now() -> PeerResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn identity(seed: u8) -> DeviceIdentity {
         DeviceIdentity::from_seed([seed; 32])
@@ -552,5 +739,147 @@ mod tests {
         .unwrap();
         assert_eq!(candidate.peer_id(), remote.peer_id());
         assert_eq!(candidate.pairing_address().port(), 46001);
+    }
+
+    #[tokio::test]
+    async fn peer_network_candidate_connects_only_to_its_verified_pairing_port() {
+        let remote_identity = identity(21);
+        let local_identity = identity(22);
+        let remote_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_address = remote_listener.local_addr().unwrap();
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let discovery_destination = receiver.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote_discovery = LanDiscoveryService::from_socket(sender, discovery_destination);
+        let local_discovery = LanDiscoveryService::from_socket(receiver, discovery_destination);
+
+        let remote = Arc::new(PeerPairingNetwork::from_sockets(
+            remote_identity,
+            remote_listener,
+            remote_discovery,
+        ));
+        let mut local =
+            PeerPairingNetwork::from_sockets(local_identity, local_listener, local_discovery);
+        let remote_acceptor = Arc::clone(&remote);
+        let accept_task =
+            tokio::spawn(async move { remote_acceptor.pairing_listener().accept().await });
+
+        remote.announce(30).await.unwrap();
+        let candidate = timeout(Duration::from_secs(1), local.receive_candidate())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.peer_id(), remote.local_peer_id());
+        assert_eq!(candidate.pairing_address(), remote_address);
+
+        let connected = local
+            .connect_peer(remote.local_peer_id(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        let (accepted, _) = timeout(Duration::from_secs(1), accept_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            connected.peer_addr().unwrap(),
+            accepted.local_addr().unwrap()
+        );
+        assert!(matches!(
+            local
+                .connect_peer(PeerId::from_bytes([0xA5; 32]), Duration::from_secs(1))
+                .await,
+            Err(PeerError::Expired)
+        ));
+
+        let mut expired = candidate;
+        expired.valid_until = Instant::now() - Duration::from_millis(1);
+        assert!(matches!(
+            local
+                .connect_candidate(&expired, Duration::from_secs(1))
+                .await,
+            Err(PeerError::Expired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_network_binds_the_selected_multicast_interface_and_announces() {
+        let port_probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .unwrap();
+        let multicast_port = port_probe.local_addr().unwrap().port();
+        drop(port_probe);
+
+        let mut network = PeerPairingNetwork::bind_multicast(
+            identity(23),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(239, 255, 42, 17),
+            multicast_port,
+        )
+        .await
+        .expect("loopback multicast join succeeds on this host");
+
+        assert_eq!(
+            network.pairing_address().unwrap().ip(),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        network
+            .announce(PEER_DISCOVERY_MAX_TTL_SECONDS)
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), network.receive_candidate())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none(),
+            "a looped-back, signature-valid announcement for this identity is discarded"
+        );
+
+        let remote_identity = identity(24);
+        let remote_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let remote_address = remote_listener.local_addr().unwrap();
+        let remote_announcement = PeerDiscoveryAdvertisement::create(
+            &remote_identity,
+            remote_address.port(),
+            PEER_DISCOVERY_MAX_TTL_SECONDS,
+        )
+        .unwrap();
+        let sender_socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        sender_socket
+            .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        sender_socket
+            .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
+            .unwrap();
+        sender_socket.set_multicast_ttl_v4(1).unwrap();
+        sender_socket.set_multicast_loop_v4(true).unwrap();
+        sender_socket.set_nonblocking(true).unwrap();
+        let sender = UdpSocket::from_std(std::net::UdpSocket::from(sender_socket)).unwrap();
+        sender
+            .send_to(
+                remote_announcement.as_bytes(),
+                SocketAddrV4::new(Ipv4Addr::new(239, 255, 42, 17), multicast_port),
+            )
+            .await
+            .unwrap();
+
+        let candidate = timeout(Duration::from_secs(1), network.receive_candidate())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.peer_id(), remote_identity.peer_id());
+        assert_eq!(candidate.pairing_address(), remote_address);
     }
 }

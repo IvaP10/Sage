@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{CoreError, CoreResult};
 
 const SERVICE: &str = "com.ivanpadeliya.sage";
 const IPC_SECRET_ACCOUNT: &str = "local-ipc-v2";
 
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SecretBytes(Vec<u8>);
 
 impl SecretBytes {
@@ -41,22 +41,23 @@ impl SecretStore for OsSecretStore {
     fn get(&self, account: &str) -> CoreResult<Option<SecretBytes>> {
         let entry = keyring::Entry::new(SERVICE, account)
             .map_err(|error| CoreError::SecretStore(error.to_string()))?;
-        match entry.get_password() {
-            Ok(encoded) => STANDARD
-                .decode(encoded)
-                .map(SecretBytes::new)
-                .map(Some)
-                .map_err(|_| CoreError::SecretStore("secure-store value was malformed".into())),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(CoreError::SecretStore(error.to_string())),
-        }
+        let encoded = match entry.get_password() {
+            Ok(encoded) => Zeroizing::new(encoded),
+            Err(keyring::Error::NoEntry) => return Ok(None),
+            Err(error) => return Err(CoreError::SecretStore(error.to_string())),
+        };
+        let decoded = STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|_| CoreError::SecretStore("secure-store value was malformed".into()))?;
+        Ok(Some(SecretBytes::new(decoded)))
     }
 
     fn set(&self, account: &str, secret: &SecretBytes) -> CoreResult<()> {
         let entry = keyring::Entry::new(SERVICE, account)
             .map_err(|error| CoreError::SecretStore(error.to_string()))?;
+        let encoded = Zeroizing::new(STANDARD.encode(secret.expose()));
         entry
-            .set_password(&STANDARD.encode(secret.expose()))
+            .set_password(encoded.as_str())
             .map_err(|error| CoreError::SecretStore(error.to_string()))
     }
 
@@ -80,10 +81,10 @@ pub fn load_or_create_ipc_secret(store: Arc<dyn SecretStore>) -> CoreResult<Secr
         return Ok(secret);
     }
 
-    let mut bytes = vec![0_u8; 32];
-    getrandom::fill(&mut bytes)
+    let mut bytes = Zeroizing::new(vec![0_u8; 32]);
+    getrandom::fill(bytes.as_mut_slice())
         .map_err(|error| CoreError::SecretStore(format!("secure randomness failed: {error}")))?;
-    let secret = SecretBytes::new(bytes);
+    let secret = SecretBytes::new(bytes.to_vec());
     store.set(IPC_SECRET_ACCOUNT, &secret)?;
     Ok(secret)
 }
@@ -189,6 +190,37 @@ pub mod testing {
                 .map_err(|_| CoreError::SecretStore("secret-store lock poisoned".into()))?
                 .remove(account);
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ipc_secret_is_stable_and_existing_malformed_values_fail_closed() {
+            let store = Arc::new(MemorySecretStore::default());
+            let first = load_or_create_ipc_secret(store.clone()).unwrap();
+            assert_eq!(first.expose().len(), 32);
+            let second = load_or_create_ipc_secret(store.clone()).unwrap();
+            assert_eq!(first.expose(), second.expose());
+
+            let malformed_store = Arc::new(MemorySecretStore::default());
+            malformed_store
+                .set(IPC_SECRET_ACCOUNT, &SecretBytes::new(vec![0x57; 31]))
+                .unwrap();
+            let before = malformed_store.get(IPC_SECRET_ACCOUNT).unwrap().unwrap();
+            assert!(load_or_create_ipc_secret(malformed_store.clone()).is_err());
+            let after = malformed_store.get(IPC_SECRET_ACCOUNT).unwrap().unwrap();
+            assert_eq!(before.expose(), after.expose());
+        }
+
+        #[test]
+        fn secret_bytes_debug_never_reveals_material() {
+            let secret = SecretBytes::new(b"not-for-logs".to_vec());
+            let formatted = format!("{secret:?}");
+            assert!(formatted.contains("REDACTED"));
+            assert!(!formatted.contains("not-for-logs"));
         }
     }
 }

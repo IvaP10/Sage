@@ -23,6 +23,8 @@ use crate::{
 
 const LENGTH_BYTES: usize = 2;
 const MAX_PAIRING_FRAME_BYTES: usize = 256;
+const SELECTOR_MAGIC: &[u8; 4] = b"SGS1";
+const SELECTOR_BYTES: usize = 4 + 16;
 const MIN_PAIRING_IO_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_PAIRING_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -40,6 +42,8 @@ pub enum PairingTransportError {
     Rejected,
     #[error("pairing frame exceeds its fixed bound")]
     OversizedFrame,
+    #[error("pairing stream selected another invitation")]
+    WrongInvitation,
 }
 
 pub type PairingTransportResult<T> = Result<T, PairingTransportError>;
@@ -74,6 +78,38 @@ where
     Fut: Future<Output = bool>,
 {
     validate_timeout(io_timeout)?;
+    let selected_pairing_id = receive_pairing_selector(&mut stream, io_timeout).await?;
+    pair_as_initiator_after_selector(
+        stream,
+        selected_pairing_id,
+        pending,
+        identity,
+        io_timeout,
+        confirm_peer,
+    )
+    .await
+}
+
+/// Complete the inviter side when the listener has already consumed and
+/// routed the fixed selector preface. The selected ID is checked again
+/// against the retained pending transcript before any response is accepted.
+pub async fn pair_as_initiator_after_selector<S, F, Fut>(
+    mut stream: S,
+    selected_pairing_id: [u8; 16],
+    pending: PendingInitiator,
+    identity: &DeviceIdentity,
+    io_timeout: Duration,
+    confirm_peer: F,
+) -> PairingTransportResult<PairedPeerStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(PublicPeerIdentity, String) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    validate_timeout(io_timeout)?;
+    if selected_pairing_id != pending.pairing_id() {
+        return Err(PairingTransportError::WrongInvitation);
+    }
     let response = PairingResponse::decode(&receive_frame(&mut stream, io_timeout).await?)?;
     let peer = response.responder();
     let authentication_code = pending.authentication_code(&response)?;
@@ -121,6 +157,7 @@ where
 
     let (response, pending) =
         qr.respond_after_local_confirmation(identity, unix_time_seconds()?)?;
+    send_pairing_selector(&mut stream, qr.pairing_id(), io_timeout).await?;
     send_frame(&mut stream, &response.encode(), io_timeout).await?;
     let authentication_code = pending.authentication_code();
     if !confirm_code(inviter, authentication_code.clone()).await {
@@ -137,6 +174,46 @@ where
         PairingAcknowledgement::sign_after_local_confirmation(identity, &response, &confirmation)?;
     send_frame(&mut stream, &acknowledgement.encode(), io_timeout).await?;
     Ok(PairedPeerStream { outcome, stream })
+}
+
+/// Decode the fixed, non-secret TCP selector sent before the pairing frames.
+/// It lets a listener route a connection to the exact pending QR invitation;
+/// it establishes no identity or authority by itself.
+pub fn pairing_id_from_selector(selector: &[u8]) -> PeerResult<[u8; 16]> {
+    if selector.len() != SELECTOR_BYTES || &selector[..4] != SELECTOR_MAGIC {
+        return Err(PeerError::InvalidInput);
+    }
+    selector[4..]
+        .try_into()
+        .map_err(|_| PeerError::InvalidInput)
+}
+
+async fn send_pairing_selector<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    pairing_id: [u8; 16],
+    io_timeout: Duration,
+) -> PairingTransportResult<()> {
+    let mut selector = [0; SELECTOR_BYTES];
+    selector[..4].copy_from_slice(SELECTOR_MAGIC);
+    selector[4..].copy_from_slice(&pairing_id);
+    timeout(io_timeout, async {
+        stream.write_all(&selector).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| PairingTransportError::TimedOut)??;
+    Ok(())
+}
+
+async fn receive_pairing_selector<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    io_timeout: Duration,
+) -> PairingTransportResult<[u8; 16]> {
+    let mut selector = [0; SELECTOR_BYTES];
+    timeout(io_timeout, stream.read_exact(&mut selector))
+        .await
+        .map_err(|_| PairingTransportError::TimedOut)??;
+    pairing_id_from_selector(&selector).map_err(PairingTransportError::Peer)
 }
 
 fn validate_timeout(duration: Duration) -> PairingTransportResult<()> {
@@ -292,6 +369,48 @@ mod tests {
         );
         sent.unwrap();
         assert_eq!(received.unwrap().unwrap().payload(), b"return proof");
+    }
+
+    #[tokio::test]
+    async fn invitation_selector_routes_only_its_exact_pending_transcript() {
+        let (inviter, _responder, _qr, pending) = invitation();
+        let (mut inviter_stream, mut responder_stream) = tokio::io::duplex(64);
+        let mut wrong_id = [0x35; 16];
+        if wrong_id == pending.pairing_id() {
+            wrong_id[0] ^= 1;
+        }
+        send_pairing_selector(&mut responder_stream, wrong_id, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let result = pair_as_initiator(
+            &mut inviter_stream,
+            pending,
+            &inviter,
+            Duration::from_secs(1),
+            |_peer, _code| async { true },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(PairingTransportError::WrongInvitation)
+        ));
+    }
+
+    #[test]
+    fn selector_decoder_is_exact_and_rejects_unrecognized_prefixes() {
+        let mut selector = [0; SELECTOR_BYTES];
+        selector[..4].copy_from_slice(SELECTOR_MAGIC);
+        selector[4..].copy_from_slice(&[0x74; 16]);
+        assert_eq!(pairing_id_from_selector(&selector).unwrap(), [0x74; 16]);
+        selector[0] ^= 1;
+        assert_eq!(
+            pairing_id_from_selector(&selector),
+            Err(PeerError::InvalidInput)
+        );
+        assert_eq!(
+            pairing_id_from_selector(&selector[..SELECTOR_BYTES - 1]),
+            Err(PeerError::InvalidInput)
+        );
     }
 
     #[tokio::test]

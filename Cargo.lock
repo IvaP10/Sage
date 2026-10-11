@@ -1742,6 +1742,7 @@ dependencies = [
  "hmac",
  "sage-host-memory",
  "sha2",
+ "socket2",
  "subtle",
  "thiserror",
  "tokio",

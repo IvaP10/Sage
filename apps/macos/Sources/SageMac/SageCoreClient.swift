@@ -17,6 +17,17 @@ final class SageCoreClient: @unchecked Sendable {
     private let writer = OrderedFrameWriter()
     private let submissions = PendingSubmissions()
 
+    var supportsSagePeerDiscovery: Bool {
+        stateLock.withLock({ negotiatedFeatures.contains("sage_peer_discovery_v1") })
+    }
+
+    var supportsSagePeerPairing: Bool {
+        stateLock.withLock({
+            negotiatedFeatures.contains("sage_peer_discovery_v1")
+                && negotiatedFeatures.contains("sage_peer_pairing_v1")
+        })
+    }
+
     func connect() async throws {
         disconnect()
         let socket = try Self.socketPath()
@@ -201,7 +212,7 @@ final class SageCoreClient: @unchecked Sendable {
         }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let clientFeatures = challenge.supportedFeatures
-            .filter { ["world_model_v1", "application_control_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1"].contains($0) }
+            .filter { ["world_model_v1", "application_control_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1"].contains($0) }
             .sorted()
         var authentication = Sage_Ipc_V2_ClientAuthenticate()
         authentication.clientKind = .macos
@@ -300,6 +311,33 @@ final class SageCoreClient: @unchecked Sendable {
         var command = Sage_Ipc_V2_UiCommand()
         command.requestID = UUID().uuidString
         command.command = .worldModelCommand(request)
+        try await send(command)
+    }
+
+    func peerDiscovery(_ request: Sage_Ipc_V2_PeerCommand) async throws {
+        guard stateLock.withLock({ negotiatedFeatures.contains("sage_peer_discovery_v1") }) else {
+            throw SageClientError.authenticationFailed(
+                "This Sage Core connection does not support Sage peer discovery"
+            )
+        }
+        var command = Sage_Ipc_V2_UiCommand()
+        command.requestID = UUID().uuidString
+        command.command = .peerCommand(request)
+        try await send(command)
+    }
+
+    func peerPairing(
+        _ request: Sage_Ipc_V2_PeerCommand,
+        requestID: String = UUID().uuidString
+    ) async throws {
+        guard supportsSagePeerPairing else {
+            throw SageClientError.authenticationFailed(
+                "This Sage Core connection does not support Sage peer pairing"
+            )
+        }
+        var command = Sage_Ipc_V2_UiCommand()
+        command.requestID = requestID
+        command.command = .peerCommand(request)
         try await send(command)
     }
 

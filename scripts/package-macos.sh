@@ -16,13 +16,33 @@ case "$architecture" in
   *) echo "unsupported macOS architecture: $architecture" >&2; exit 1 ;;
 esac
 
+swift_build_system=${SAGE_MACOS_SWIFT_BUILD_SYSTEM:-default}
+case "$swift_build_system" in
+  default|native) ;;
+  *) echo "unsupported SAGE_MACOS_SWIFT_BUILD_SYSTEM: $swift_build_system" >&2; exit 1 ;;
+esac
+
+swift_package_build() {
+  if [ -n "${SAGE_MACOS_SDK:-}" ]; then
+    if [ "$swift_build_system" = "native" ]; then
+      swift build --package-path apps/macos --sdk "$SAGE_MACOS_SDK" --build-system native "$@"
+    else
+      swift build --package-path apps/macos --sdk "$SAGE_MACOS_SDK" "$@"
+    fi
+  elif [ "$swift_build_system" = "native" ]; then
+    swift build --package-path apps/macos --build-system native "$@"
+  else
+    swift build --package-path apps/macos "$@"
+  fi
+}
+
 output_root=${SAGE_MACOS_OUTPUT_ROOT:-$repository_root/dist/macos/$architecture}
 application=${SAGE_MACOS_APP_DIR:-$output_root/Sage.app}
 contents="$application/Contents"
 disk_image=${SAGE_MACOS_DMG_PATH:-$output_root/Sage-1.0.1-macos-$architecture-preview.dmg}
 
 cargo build --release --locked --workspace
-swift build --package-path apps/macos -c release --product SageMac
+swift_package_build -c release --product SageMac
 
 rm -rf "$application"
 mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources"

@@ -17,6 +17,32 @@ struct LearningCandidate: Identifiable, Hashable {
     var decisionID: String { "learning:\(systemFingerprint):\(id)" }
 }
 
+struct SagePeerCandidateRecord: Identifiable, Equatable {
+    let id: String
+    let pairingAddress: String
+    let expiresAtUnixMs: Int64
+
+    var shortID: String { String(id.prefix(16)) }
+}
+
+struct SagePeerInvitationRecord: Equatable {
+    let operationID: String
+    let invitationID: String
+    let qrPayload: String
+    let expiresAtUnixMs: Int64
+}
+
+struct SagePeerConfirmationRecord: Identifiable, Equatable {
+    let operationID: String
+    let challengeID: String
+    let phase: String
+    let peerID: String
+    let authenticationCode: String
+    let expiresAtUnixMs: Int64
+
+    var id: String { challengeID }
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -96,7 +122,23 @@ final class AppModel {
     var upnpRendererCandidates: [RendererCandidateRecord] = []
     var upnpRendererTransportStates: [String: String] = [:]
     var upnpRendererProtocolSummaries: [String: String] = [:]
+    var sagePeerCandidates: [SagePeerCandidateRecord] = []
+    var peerPairingInvitation: SagePeerInvitationRecord?
+    var peerPairingConfirmation: SagePeerConfirmationRecord?
+    var peerPairingStatus = ""
+    var peerPairingQRInput = ""
+    var selectedPeerCandidateID: String?
+    private(set) var currentPeerPairingOperationID: String?
+    private(set) var peerPairingBusy = false
+    @ObservationIgnored private var peerPairingRequestIDs: Set<String> = []
+    private(set) var peerDiscoveryBusy = false
     private(set) var worldModelBusy = false
+    var sagePeerDiscoveryAvailable: Bool {
+        connectionState == .connected && client.supportsSagePeerDiscovery
+    }
+    var sagePeerPairingAvailable: Bool {
+        connectionState == .connected && client.supportsSagePeerPairing
+    }
     var goalBuilderPresented = false
     var fileStreamCopyPresented = false
     private(set) var fileStreamCopyStatus = ""
@@ -342,6 +384,14 @@ final class AppModel {
                 self.draftActive = !self.composerText.isEmpty
                 self.resetStreamedVoiceState()
                 self.connectionState = .failed(message)
+                self.worldModelBusy = false
+                self.peerDiscoveryBusy = false
+                self.peerPairingInvitation = nil
+                self.peerPairingConfirmation = nil
+                self.peerPairingQRInput = ""
+                self.currentPeerPairingOperationID = nil
+                self.peerPairingBusy = false
+                self.peerPairingStatus = "Pairing stopped because the local Core connection closed."
                 self.snapshotRefresh?.reset()
                 self.historyRefresh?.reset()
                 self.resolvingDecision = false
@@ -353,7 +403,6 @@ final class AppModel {
                     self.learningSessionID = nil
                     self.learningApprovedCandidate = nil
                     self.learningExpiresAt = nil
-                    self.worldModelBusy = false
                     self.worldModelStatus = "The native connection closed; learning approval ended and any unsettled probe needs review."
                     self.showNextDecision()
                 }
@@ -1450,6 +1499,143 @@ final class AppModel {
         }
     }
 
+    func discoverSagePeers() {
+        guard !worldModelBusy else { return }
+        sagePeerCandidates = []
+        worldModelBusy = true
+        peerDiscoveryBusy = true
+        worldModelStatus = "Searching for Sage devices on the selected private LAN. Candidates remain unpaired and untrusted."
+        Task {
+            await start()
+            guard connectionState == .connected else {
+                worldModelBusy = false
+                peerDiscoveryBusy = false
+                worldModelStatus = errorMessage ?? "Sage Core is unavailable."
+                return
+            }
+            var discovery = Sage_Ipc_V2_PeerCommand()
+            var request = Sage_Ipc_V2_PeerDiscoveryRequest()
+            request.scanDurationMs = 2_500
+            discovery.discover = request
+            do {
+                try await client.peerDiscovery(discovery)
+            } catch {
+                worldModelBusy = false
+                peerDiscoveryBusy = false
+                worldModelStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func createSagePeerInvitation() {
+        guard sagePeerPairingAvailable, !peerPairingBusy else { return }
+        peerPairingBusy = true
+        peerPairingStatus = "Preparing a short-lived invitation on this private network…"
+        Task {
+            await start()
+            guard sagePeerPairingAvailable else {
+                peerPairingBusy = false
+                peerPairingStatus = errorMessage ?? "Sage Core does not support pairing on this connection."
+                return
+            }
+            var peer = Sage_Ipc_V2_PeerCommand()
+            peer.createInvitation = Sage_Ipc_V2_PeerPairingInvitationRequest()
+            let requestID = UUID().uuidString
+            peerPairingRequestIDs.insert(requestID)
+            do {
+                try await client.peerPairing(peer, requestID: requestID)
+            } catch {
+                peerPairingRequestIDs.remove(requestID)
+                peerPairingBusy = false
+                peerPairingStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func joinSagePeerInvitation() {
+        guard sagePeerPairingAvailable, !peerPairingBusy,
+              let selectedPeerCandidateID,
+              let candidate = sagePeerCandidates.first(where: { $0.id == selectedPeerCandidateID }),
+              peerPairingQRInput.utf8.count <= 512,
+              !peerPairingQRInput.isEmpty else { return }
+        let hex = candidate.id
+        let bytes = stride(from: 0, to: hex.count, by: 2).compactMap { offset -> UInt8? in
+            let start = hex.index(hex.startIndex, offsetBy: offset)
+            let end = hex.index(start, offsetBy: 2)
+            return UInt8(hex[start..<end], radix: 16)
+        }
+        guard bytes.count == 32 else {
+            peerPairingStatus = "The selected discovery identity is malformed. Search again before pairing."
+            return
+        }
+        var request = Sage_Ipc_V2_PeerPairingJoinRequest()
+        request.peerID = Data(bytes)
+        request.qrPayload = peerPairingQRInput
+        peerPairingQRInput = ""
+        var peer = Sage_Ipc_V2_PeerCommand()
+        peer.joinInvitation = request
+        peerPairingBusy = true
+        peerPairingStatus = "Checking the invitation against the selected signed peer…"
+        let requestID = UUID().uuidString
+        peerPairingRequestIDs.insert(requestID)
+        Task {
+            await start()
+            guard sagePeerPairingAvailable else {
+                peerPairingBusy = false
+                peerPairingStatus = errorMessage ?? "Sage Core does not support pairing on this connection."
+                return
+            }
+            do {
+                try await client.peerPairing(peer, requestID: requestID)
+                request.qrPayload = ""
+            } catch {
+                peerPairingRequestIDs.remove(requestID)
+                request.qrPayload = ""
+                peerPairingBusy = false
+                peerPairingStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func resolveSagePeerConfirmation(_ confirmation: SagePeerConfirmationRecord, approved: Bool) {
+        guard peerPairingConfirmation?.challengeID == confirmation.challengeID else { return }
+        peerPairingConfirmation = nil
+        var response = Sage_Ipc_V2_PeerPairingConfirmationResponse()
+        response.challengeID = confirmation.challengeID
+        response.approved = approved
+        var peer = Sage_Ipc_V2_PeerCommand()
+        peer.confirmation = response
+        Task {
+            do {
+                try await client.peerPairing(peer)
+                if !approved {
+                    peerPairingStatus = "Pairing denied. No trust or access was created."
+                }
+            } catch {
+                peerPairingStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelSagePeerPairing() {
+        guard sagePeerPairingAvailable,
+              let operationID = peerPairingInvitation?.operationID ?? currentPeerPairingOperationID else { return }
+        var request = Sage_Ipc_V2_PeerPairingCancelRequest()
+        request.operationID = operationID
+        var peer = Sage_Ipc_V2_PeerCommand()
+        peer.cancel = request
+        peerPairingConfirmation = nil
+        peerPairingStatus = "Cancelling pairing…"
+        Task {
+            do {
+                try await client.peerPairing(peer)
+                peerPairingInvitation = nil
+            } catch {
+                peerPairingStatus = error.localizedDescription
+            }
+        }
+    }
+
     func observeRendererTransport(_ candidate: RendererCandidateRecord) {
         guard !worldModelBusy else { return }
         worldModelBusy = true
@@ -1762,8 +1948,16 @@ final class AppModel {
             decisionInbox[decision.id] = decision
             showNextDecision()
         case .error(let error):
+            if peerPairingRequestIDs.remove(error.requestID) != nil {
+                peerPairingBusy = false
+                peerPairingInvitation = nil
+                peerPairingConfirmation = nil
+                currentPeerPairingOperationID = nil
+                peerPairingStatus = error.message
+            }
             if worldModelBusy {
                 worldModelBusy = false
+                peerDiscoveryBusy = false
                 worldModelStatus = error.message
             }
             if let goalRequest {
@@ -1970,6 +2164,87 @@ final class AppModel {
             } else if let goalRequest {
                 worldModelBusy = false
                 goalRequestFailed(goalRequest, message: "Core returned an unreadable goal operation response.")
+            }
+        case .peerDiscoveryState(let state):
+            worldModelBusy = false
+            peerDiscoveryBusy = false
+            let now = Int64(Date().timeIntervalSince1970 * 1_000)
+            sagePeerCandidates = state.candidates.compactMap { candidate in
+                guard candidate.peerID.count == 32,
+                      !candidate.pairingAddress.isEmpty,
+                      candidate.pairingAddress.count <= 64,
+                      candidate.expiresAtUnixMs > now else { return nil }
+                let identity = candidate.peerID
+                    .map { String(format: "%02x", $0) }
+                    .joined()
+                return SagePeerCandidateRecord(
+                    id: identity,
+                    pairingAddress: candidate.pairingAddress,
+                    expiresAtUnixMs: candidate.expiresAtUnixMs
+                )
+            }
+            worldModelStatus = sagePeerCandidates.isEmpty
+                ? "No Sage peer candidates answered on \(state.interfaceIpv4). This scan did not pair or trust any device."
+                : "Found \(sagePeerCandidates.count) signed Sage peer candidate(s) on \(state.interfaceIpv4). They remain unpaired; no trust or authority was granted."
+        case .peerPairingState(let state):
+            if !state.requestID.isEmpty {
+                peerPairingRequestIDs.remove(state.requestID)
+            }
+            currentPeerPairingOperationID = state.operationID
+            peerPairingBusy = true
+            let now = Int64(Date().timeIntervalSince1970 * 1_000)
+            switch state.phase {
+            case "invitation":
+                guard state.qrPayload.utf8.count <= 512,
+                      !state.invitationID.isEmpty,
+                      state.expiresAtUnixMs > now else {
+                    peerPairingInvitation = nil
+                    peerPairingBusy = false
+                    peerPairingStatus = "Core returned an invalid or expired QR invitation."
+                    return
+                }
+                peerPairingInvitation = SagePeerInvitationRecord(
+                    operationID: state.operationID,
+                    invitationID: state.invitationID,
+                    qrPayload: state.qrPayload,
+                    expiresAtUnixMs: state.expiresAtUnixMs
+                )
+                peerPairingStatus = state.detail
+            case "connecting":
+                peerPairingStatus = state.detail
+            case "confirm_inviter", "confirm_code":
+                guard state.peerID.count == 32,
+                      !state.challengeID.isEmpty,
+                      state.expiresAtUnixMs > now else {
+                    peerPairingStatus = "The peer confirmation is malformed or expired. Pairing will fail closed."
+                    return
+                }
+                let peerID = state.peerID.map { String(format: "%02x", $0) }.joined()
+                peerPairingConfirmation = SagePeerConfirmationRecord(
+                    operationID: state.operationID,
+                    challengeID: state.challengeID,
+                    phase: state.phase,
+                    peerID: peerID,
+                    authenticationCode: state.authenticationCode,
+                    expiresAtUnixMs: state.expiresAtUnixMs
+                )
+                peerPairingStatus = state.phase == "confirm_code"
+                    ? "Compare the same six-word code on both Sage devices before approving."
+                    : "Check that this full device fingerprint matches the invitation owner before continuing."
+            case "paired":
+                peerPairingConfirmation = nil
+                peerPairingInvitation = nil
+                peerPairingBusy = false
+                peerPairingStatus = state.detail
+                currentPeerPairingOperationID = nil
+            case "failed", "cancelled":
+                peerPairingConfirmation = nil
+                peerPairingInvitation = nil
+                peerPairingBusy = false
+                peerPairingStatus = state.detail
+                currentPeerPairingOperationID = nil
+            default:
+                peerPairingStatus = state.detail
             }
         case .notification:
             isSubmitting = false

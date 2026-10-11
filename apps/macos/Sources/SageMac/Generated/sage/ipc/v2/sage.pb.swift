@@ -638,6 +638,14 @@ nonisolated struct Sage_Ipc_V2_UiCommand: Sendable {
     set {command = .worldModelCommand(newValue)}
   }
 
+  var peerCommand: Sage_Ipc_V2_PeerCommand {
+    get {
+      if case .peerCommand(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerCommand()
+    }
+    set {command = .peerCommand(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Command: Equatable, Sendable {
@@ -655,6 +663,7 @@ nonisolated struct Sage_Ipc_V2_UiCommand: Sendable {
     case unlockStorage(Sage_Ipc_V2_UnlockStorage)
     case updateIntent(Sage_Ipc_V2_UpdateIntent)
     case worldModelCommand(Sage_Ipc_V2_WorldModelCommand)
+    case peerCommand(Sage_Ipc_V2_PeerCommand)
 
   }
 
@@ -1085,6 +1094,22 @@ nonisolated struct Sage_Ipc_V2_CoreEvent: Sendable {
     set {event = .worldModelState(newValue)}
   }
 
+  var peerDiscoveryState: Sage_Ipc_V2_PeerDiscoveryState {
+    get {
+      if case .peerDiscoveryState(let v)? = event {return v}
+      return Sage_Ipc_V2_PeerDiscoveryState()
+    }
+    set {event = .peerDiscoveryState(newValue)}
+  }
+
+  var peerPairingState: Sage_Ipc_V2_PeerPairingState {
+    get {
+      if case .peerPairingState(let v)? = event {return v}
+      return Sage_Ipc_V2_PeerPairingState()
+    }
+    set {event = .peerPairingState(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Event: Equatable, Sendable {
@@ -1104,6 +1129,8 @@ nonisolated struct Sage_Ipc_V2_CoreEvent: Sendable {
     case decisionResolved(Sage_Ipc_V2_DecisionResolved)
     case intentPreview(Sage_Ipc_V2_IntentPreview)
     case worldModelState(Sage_Ipc_V2_WorldModelState)
+    case peerDiscoveryState(Sage_Ipc_V2_PeerDiscoveryState)
+    case peerPairingState(Sage_Ipc_V2_PeerPairingState)
 
   }
 
@@ -1493,6 +1520,200 @@ nonisolated struct Sage_Ipc_V2_WorldModelState: Sendable {
   // methods supported on all messages.
 
   var json: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+/// User-triggered signed LAN discovery. The result contains candidate metadata
+/// only and cannot pair a device, create trust, or grant remote authority.
+nonisolated struct Sage_Ipc_V2_PeerCommand: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var command: Sage_Ipc_V2_PeerCommand.OneOf_Command? = nil
+
+  var discover: Sage_Ipc_V2_PeerDiscoveryRequest {
+    get {
+      if case .discover(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerDiscoveryRequest()
+    }
+    set {command = .discover(newValue)}
+  }
+
+  var createInvitation: Sage_Ipc_V2_PeerPairingInvitationRequest {
+    get {
+      if case .createInvitation(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerPairingInvitationRequest()
+    }
+    set {command = .createInvitation(newValue)}
+  }
+
+  var joinInvitation: Sage_Ipc_V2_PeerPairingJoinRequest {
+    get {
+      if case .joinInvitation(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerPairingJoinRequest()
+    }
+    set {command = .joinInvitation(newValue)}
+  }
+
+  var confirmation: Sage_Ipc_V2_PeerPairingConfirmationResponse {
+    get {
+      if case .confirmation(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerPairingConfirmationResponse()
+    }
+    set {command = .confirmation(newValue)}
+  }
+
+  var cancel: Sage_Ipc_V2_PeerPairingCancelRequest {
+    get {
+      if case .cancel(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerPairingCancelRequest()
+    }
+    set {command = .cancel(newValue)}
+  }
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  nonisolated enum OneOf_Command: Equatable, Sendable {
+    case discover(Sage_Ipc_V2_PeerDiscoveryRequest)
+    case createInvitation(Sage_Ipc_V2_PeerPairingInvitationRequest)
+    case joinInvitation(Sage_Ipc_V2_PeerPairingJoinRequest)
+    case confirmation(Sage_Ipc_V2_PeerPairingConfirmationResponse)
+    case cancel(Sage_Ipc_V2_PeerPairingCancelRequest)
+
+  }
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerDiscoveryRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Empty asks the host OS to select its route to the bounded multicast group.
+  /// A non-empty value must be a canonical private/local IPv4 address on this host.
+  var interfaceIpv4: String = String()
+
+  var scanDurationMs: UInt32 = 0
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerDiscoveryState: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var interfaceIpv4: String = String()
+
+  var candidates: [Sage_Ipc_V2_PeerDiscoveryCandidate] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerDiscoveryCandidate: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var peerID: Data = Data()
+
+  var pairingAddress: String = String()
+
+  var expiresAtUnixMs: Int64 = 0
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerPairingInvitationRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Empty asks the host OS to select its route to the bounded multicast group.
+  var interfaceIpv4: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerPairingJoinRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Must identify a current signed candidate from this authenticated session's
+  /// recent discovery cache. The invitation identity is checked against it.
+  var peerID: Data = Data()
+
+  var qrPayload: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerPairingConfirmationResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var challengeID: String = String()
+
+  var approved: Bool = false
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerPairingCancelRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var operationID: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerPairingState: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var operationID: String = String()
+
+  var phase: String = String()
+
+  var invitationID: String = String()
+
+  var qrPayload: String = String()
+
+  var peerID: Data = Data()
+
+  var authenticationCode: String = String()
+
+  var expiresAtUnixMs: Int64 = 0
+
+  var detail: String = String()
+
+  var challengeID: String = String()
+
+  var requestID: String = String()
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2401,7 +2622,7 @@ nonisolated extension Sage_Ipc_V2_AuthenticationResult: SwiftProtobuf.Message, S
 
 nonisolated extension Sage_Ipc_V2_UiCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".UiCommand"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}request_id\0\u{4}\u{9}submit_task\0\u{3}control_task\0\u{3}approval_response\0\u{3}get_state\0\u{3}update_permission\0\u{3}undo_last_action\0\u{3}user_answer\0\u{3}save_provider_settings\0\u{3}test_provider_connection\0\u{3}knowledge_command\0\u{3}workflow_command\0\u{3}unlock_storage\0\u{3}update_intent\0\u{3}world_model_command\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}request_id\0\u{4}\u{9}submit_task\0\u{3}control_task\0\u{3}approval_response\0\u{3}get_state\0\u{3}update_permission\0\u{3}undo_last_action\0\u{3}user_answer\0\u{3}save_provider_settings\0\u{3}test_provider_connection\0\u{3}knowledge_command\0\u{3}workflow_command\0\u{3}unlock_storage\0\u{3}update_intent\0\u{3}world_model_command\0\u{3}peer_command\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2592,6 +2813,19 @@ nonisolated extension Sage_Ipc_V2_UiCommand: SwiftProtobuf.Message, SwiftProtobu
           self.command = .worldModelCommand(v)
         }
       }()
+      case 24: try {
+        var v: Sage_Ipc_V2_PeerCommand?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .peerCommand(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .peerCommand(v)
+        }
+      }()
       default: break
       }
     }
@@ -2661,6 +2895,10 @@ nonisolated extension Sage_Ipc_V2_UiCommand: SwiftProtobuf.Message, SwiftProtobu
     case .worldModelCommand?: try {
       guard case .worldModelCommand(let v)? = self.command else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 23)
+    }()
+    case .peerCommand?: try {
+      guard case .peerCommand(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 24)
     }()
     case nil: break
     }
@@ -3245,7 +3483,7 @@ nonisolated extension Sage_Ipc_V2_TestProviderConnection: SwiftProtobuf.Message,
 
 nonisolated extension Sage_Ipc_V2_CoreEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".CoreEvent"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}event_id\0\u{3}occurred_at_unix_ms\0\u{4}\u{8}state_snapshot\0\u{3}task_update\0\u{3}agent_event\0\u{3}approval_request\0\u{3}model_response_delta\0\u{1}error\0\u{1}notification\0\u{3}permission_request\0\u{3}question_request\0\u{3}provider_connection_result\0\u{3}knowledge_state\0\u{3}workflow_state\0\u{3}task_accepted\0\u{3}decision_resolved\0\u{3}intent_preview\0\u{3}world_model_state\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}event_id\0\u{3}occurred_at_unix_ms\0\u{4}\u{8}state_snapshot\0\u{3}task_update\0\u{3}agent_event\0\u{3}approval_request\0\u{3}model_response_delta\0\u{1}error\0\u{1}notification\0\u{3}permission_request\0\u{3}question_request\0\u{3}provider_connection_result\0\u{3}knowledge_state\0\u{3}workflow_state\0\u{3}task_accepted\0\u{3}decision_resolved\0\u{3}intent_preview\0\u{3}world_model_state\0\u{3}peer_discovery_state\0\u{3}peer_pairing_state\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3463,6 +3701,32 @@ nonisolated extension Sage_Ipc_V2_CoreEvent: SwiftProtobuf.Message, SwiftProtobu
           self.event = .worldModelState(v)
         }
       }()
+      case 26: try {
+        var v: Sage_Ipc_V2_PeerDiscoveryState?
+        var hadOneofValue = false
+        if let current = self.event {
+          hadOneofValue = true
+          if case .peerDiscoveryState(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.event = .peerDiscoveryState(v)
+        }
+      }()
+      case 27: try {
+        var v: Sage_Ipc_V2_PeerPairingState?
+        var hadOneofValue = false
+        if let current = self.event {
+          hadOneofValue = true
+          if case .peerPairingState(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.event = .peerPairingState(v)
+        }
+      }()
       default: break
       }
     }
@@ -3543,6 +3807,14 @@ nonisolated extension Sage_Ipc_V2_CoreEvent: SwiftProtobuf.Message, SwiftProtobu
     case .worldModelState?: try {
       guard case .worldModelState(let v)? = self.event else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 25)
+    }()
+    case .peerDiscoveryState?: try {
+      guard case .peerDiscoveryState(let v)? = self.event else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 26)
+    }()
+    case .peerPairingState?: try {
+      guard case .peerPairingState(let v)? = self.event else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 27)
     }()
     case nil: break
     }
@@ -4361,6 +4633,439 @@ nonisolated extension Sage_Ipc_V2_WorldModelState: SwiftProtobuf.Message, SwiftP
 
   static func ==(lhs: Sage_Ipc_V2_WorldModelState, rhs: Sage_Ipc_V2_WorldModelState) -> Bool {
     if lhs.json != rhs.json {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerCommand"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}discover\0\u{3}create_invitation\0\u{3}join_invitation\0\u{1}confirmation\0\u{1}cancel\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try {
+        var v: Sage_Ipc_V2_PeerDiscoveryRequest?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .discover(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .discover(v)
+        }
+      }()
+      case 2: try {
+        var v: Sage_Ipc_V2_PeerPairingInvitationRequest?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .createInvitation(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .createInvitation(v)
+        }
+      }()
+      case 3: try {
+        var v: Sage_Ipc_V2_PeerPairingJoinRequest?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .joinInvitation(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .joinInvitation(v)
+        }
+      }()
+      case 4: try {
+        var v: Sage_Ipc_V2_PeerPairingConfirmationResponse?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .confirmation(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .confirmation(v)
+        }
+      }()
+      case 5: try {
+        var v: Sage_Ipc_V2_PeerPairingCancelRequest?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .cancel(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .cancel(v)
+        }
+      }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    switch self.command {
+    case .discover?: try {
+      guard case .discover(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    }()
+    case .createInvitation?: try {
+      guard case .createInvitation(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    }()
+    case .joinInvitation?: try {
+      guard case .joinInvitation(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    }()
+    case .confirmation?: try {
+      guard case .confirmation(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    }()
+    case .cancel?: try {
+      guard case .cancel(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    }()
+    case nil: break
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerCommand, rhs: Sage_Ipc_V2_PeerCommand) -> Bool {
+    if lhs.command != rhs.command {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerDiscoveryRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerDiscoveryRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}interface_ipv4\0\u{3}scan_duration_ms\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.interfaceIpv4) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.scanDurationMs) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.interfaceIpv4.isEmpty {
+      try visitor.visitSingularStringField(value: self.interfaceIpv4, fieldNumber: 1)
+    }
+    if self.scanDurationMs != 0 {
+      try visitor.visitSingularUInt32Field(value: self.scanDurationMs, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerDiscoveryRequest, rhs: Sage_Ipc_V2_PeerDiscoveryRequest) -> Bool {
+    if lhs.interfaceIpv4 != rhs.interfaceIpv4 {return false}
+    if lhs.scanDurationMs != rhs.scanDurationMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerDiscoveryState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerDiscoveryState"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}interface_ipv4\0\u{1}candidates\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.interfaceIpv4) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.candidates) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.interfaceIpv4.isEmpty {
+      try visitor.visitSingularStringField(value: self.interfaceIpv4, fieldNumber: 1)
+    }
+    if !self.candidates.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.candidates, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerDiscoveryState, rhs: Sage_Ipc_V2_PeerDiscoveryState) -> Bool {
+    if lhs.interfaceIpv4 != rhs.interfaceIpv4 {return false}
+    if lhs.candidates != rhs.candidates {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerDiscoveryCandidate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerDiscoveryCandidate"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}peer_id\0\u{3}pairing_address\0\u{3}expires_at_unix_ms\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.peerID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.pairingAddress) }()
+      case 3: try { try decoder.decodeSingularInt64Field(value: &self.expiresAtUnixMs) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.peerID.isEmpty {
+      try visitor.visitSingularBytesField(value: self.peerID, fieldNumber: 1)
+    }
+    if !self.pairingAddress.isEmpty {
+      try visitor.visitSingularStringField(value: self.pairingAddress, fieldNumber: 2)
+    }
+    if self.expiresAtUnixMs != 0 {
+      try visitor.visitSingularInt64Field(value: self.expiresAtUnixMs, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerDiscoveryCandidate, rhs: Sage_Ipc_V2_PeerDiscoveryCandidate) -> Bool {
+    if lhs.peerID != rhs.peerID {return false}
+    if lhs.pairingAddress != rhs.pairingAddress {return false}
+    if lhs.expiresAtUnixMs != rhs.expiresAtUnixMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerPairingInvitationRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerPairingInvitationRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}interface_ipv4\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.interfaceIpv4) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.interfaceIpv4.isEmpty {
+      try visitor.visitSingularStringField(value: self.interfaceIpv4, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerPairingInvitationRequest, rhs: Sage_Ipc_V2_PeerPairingInvitationRequest) -> Bool {
+    if lhs.interfaceIpv4 != rhs.interfaceIpv4 {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerPairingJoinRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerPairingJoinRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}peer_id\0\u{3}qr_payload\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.peerID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.qrPayload) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.peerID.isEmpty {
+      try visitor.visitSingularBytesField(value: self.peerID, fieldNumber: 1)
+    }
+    if !self.qrPayload.isEmpty {
+      try visitor.visitSingularStringField(value: self.qrPayload, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerPairingJoinRequest, rhs: Sage_Ipc_V2_PeerPairingJoinRequest) -> Bool {
+    if lhs.peerID != rhs.peerID {return false}
+    if lhs.qrPayload != rhs.qrPayload {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerPairingConfirmationResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerPairingConfirmationResponse"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}challenge_id\0\u{1}approved\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.challengeID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.approved) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.challengeID.isEmpty {
+      try visitor.visitSingularStringField(value: self.challengeID, fieldNumber: 1)
+    }
+    if self.approved != false {
+      try visitor.visitSingularBoolField(value: self.approved, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerPairingConfirmationResponse, rhs: Sage_Ipc_V2_PeerPairingConfirmationResponse) -> Bool {
+    if lhs.challengeID != rhs.challengeID {return false}
+    if lhs.approved != rhs.approved {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerPairingCancelRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerPairingCancelRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}operation_id\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.operationID) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.operationID.isEmpty {
+      try visitor.visitSingularStringField(value: self.operationID, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerPairingCancelRequest, rhs: Sage_Ipc_V2_PeerPairingCancelRequest) -> Bool {
+    if lhs.operationID != rhs.operationID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerPairingState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerPairingState"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}operation_id\0\u{1}phase\0\u{3}invitation_id\0\u{3}qr_payload\0\u{3}peer_id\0\u{3}authentication_code\0\u{3}expires_at_unix_ms\0\u{1}detail\0\u{3}challenge_id\0\u{3}request_id\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.operationID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.phase) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.invitationID) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.qrPayload) }()
+      case 5: try { try decoder.decodeSingularBytesField(value: &self.peerID) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.authenticationCode) }()
+      case 7: try { try decoder.decodeSingularInt64Field(value: &self.expiresAtUnixMs) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.detail) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.challengeID) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.requestID) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.operationID.isEmpty {
+      try visitor.visitSingularStringField(value: self.operationID, fieldNumber: 1)
+    }
+    if !self.phase.isEmpty {
+      try visitor.visitSingularStringField(value: self.phase, fieldNumber: 2)
+    }
+    if !self.invitationID.isEmpty {
+      try visitor.visitSingularStringField(value: self.invitationID, fieldNumber: 3)
+    }
+    if !self.qrPayload.isEmpty {
+      try visitor.visitSingularStringField(value: self.qrPayload, fieldNumber: 4)
+    }
+    if !self.peerID.isEmpty {
+      try visitor.visitSingularBytesField(value: self.peerID, fieldNumber: 5)
+    }
+    if !self.authenticationCode.isEmpty {
+      try visitor.visitSingularStringField(value: self.authenticationCode, fieldNumber: 6)
+    }
+    if self.expiresAtUnixMs != 0 {
+      try visitor.visitSingularInt64Field(value: self.expiresAtUnixMs, fieldNumber: 7)
+    }
+    if !self.detail.isEmpty {
+      try visitor.visitSingularStringField(value: self.detail, fieldNumber: 8)
+    }
+    if !self.challengeID.isEmpty {
+      try visitor.visitSingularStringField(value: self.challengeID, fieldNumber: 9)
+    }
+    if !self.requestID.isEmpty {
+      try visitor.visitSingularStringField(value: self.requestID, fieldNumber: 10)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerPairingState, rhs: Sage_Ipc_V2_PeerPairingState) -> Bool {
+    if lhs.operationID != rhs.operationID {return false}
+    if lhs.phase != rhs.phase {return false}
+    if lhs.invitationID != rhs.invitationID {return false}
+    if lhs.qrPayload != rhs.qrPayload {return false}
+    if lhs.peerID != rhs.peerID {return false}
+    if lhs.authenticationCode != rhs.authenticationCode {return false}
+    if lhs.expiresAtUnixMs != rhs.expiresAtUnixMs {return false}
+    if lhs.detail != rhs.detail {return false}
+    if lhs.challengeID != rhs.challengeID {return false}
+    if lhs.requestID != rhs.requestID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

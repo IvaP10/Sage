@@ -7,6 +7,7 @@ use sha2::Digest;
 use tokio::sync::{Mutex, Notify, RwLock, oneshot};
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::capability::CapabilityBroker;
 use crate::compiler::{ActionCompiler, ExecutorAvailability};
@@ -33,6 +34,8 @@ use crate::verification::Verifier;
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const QUESTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const PEER_PAIRING_INVITATION_LIFETIME: Duration = Duration::from_secs(120);
+const MAX_PENDING_PEER_PAIRINGS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalResolution {
@@ -59,6 +62,37 @@ struct PendingQuestion {
     sender: oneshot::Sender<String>,
 }
 
+struct PendingPeerPairing {
+    pending: sage_peer::PendingInitiator,
+    expires_at_unix_seconds: u64,
+}
+
+/// A short-lived QR payload for an explicitly confirmed pairing flow.
+pub struct PeerPairingInvitation {
+    pub id: Uuid,
+    qr_payload: Zeroizing<String>,
+    pub expires_at_unix_seconds: u64,
+}
+
+impl PeerPairingInvitation {
+    /// The payload contains a short-lived pairing secret and should only be
+    /// displayed as a QR code to the local user.
+    pub fn qr_payload(&self) -> &str {
+        self.qr_payload.as_str()
+    }
+}
+
+impl std::fmt::Debug for PeerPairingInvitation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PeerPairingInvitation")
+            .field("id", &self.id)
+            .field("qr_payload", &"[redacted]")
+            .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
+            .finish()
+    }
+}
+
 struct StepFailure {
     error: CoreError,
     recoverable: bool,
@@ -72,6 +106,25 @@ struct ProbeSettlementGuard {
     store: LocalStore,
     session_id: Uuid,
     armed: bool,
+}
+
+fn peer_unix_time_seconds() -> CoreResult<u64> {
+    Utc::now()
+        .timestamp()
+        .try_into()
+        .map_err(|_| CoreError::Protocol("System clock is before the Unix epoch".into()))
+}
+
+fn peer_pairing_error(error: sage_peer::PairingTransportError) -> CoreError {
+    match error {
+        sage_peer::PairingTransportError::Rejected => {
+            CoreError::ApprovalRejected("Peer pairing was declined on a device".into())
+        }
+        sage_peer::PairingTransportError::TimedOut => {
+            CoreError::Timeout("Peer pairing stream timed out".into())
+        }
+        error => CoreError::Protocol(format!("Peer pairing failed: {error}")),
+    }
 }
 
 impl ProbeSettlementGuard {
@@ -2884,6 +2937,11 @@ pub struct SageCore {
     streamed_runs: std::sync::Mutex<HashMap<Uuid, StreamedRun>>,
     procedure_streams: std::sync::Mutex<HashMap<Uuid, ProcedureStreamRun>>,
     procedure_dispatch_waves: ProcedureDispatchWaveRegistry,
+    peer_identity: crate::peer_identity::PeerIdentityVault,
+    peer_discovery: crate::peer_discovery::PeerDiscoveryRuntime,
+    peer_pairing_accept: tokio::sync::Mutex<()>,
+    peer_dispatch_journal: tokio::sync::Mutex<Option<Arc<Mutex<sage_peer::PeerDispatchJournal>>>>,
+    pending_peer_pairings: Mutex<HashMap<Uuid, PendingPeerPairing>>,
 }
 
 async fn revalidate_upnp_renderer(
@@ -3081,6 +3139,7 @@ impl SageCore {
         let mut execution_timings = crate::scheduling::Timings::default();
         execution_timings.restore(store.load_execution_timings()?);
         let timing_persistence = crate::scheduling::TimingPersistence::new(store.clone());
+        let peer_identity = crate::peer_identity::PeerIdentityVault::new(secret_store.clone());
         Ok(Arc::new(Self {
             config,
             model,
@@ -3113,7 +3172,373 @@ impl SageCore {
             streamed_runs: Default::default(),
             procedure_streams: Default::default(),
             procedure_dispatch_waves: Arc::new(Default::default()),
+            peer_identity,
+            peer_discovery: crate::peer_discovery::PeerDiscoveryRuntime::default(),
+            peer_pairing_accept: tokio::sync::Mutex::new(()),
+            peer_dispatch_journal: tokio::sync::Mutex::new(None),
+            pending_peer_pairings: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Load Sage's stable peer signing identity for an explicit pairing flow.
+    /// The seed remains in the configured operating-system secret store; the
+    /// synchronous key-store call runs on the blocking pool.
+    pub async fn local_peer_identity(&self) -> CoreResult<sage_peer::DeviceIdentity> {
+        let vault = self.peer_identity.clone();
+        tokio::task::spawn_blocking(move || vault.load_or_create())
+            .await
+            .map_err(|_| CoreError::SecretStore("peer identity worker exited".into()))?
+    }
+
+    /// Perform a user-requested, bounded signed LAN discovery scan. Results
+    /// are untrusted candidates; this operation never establishes peer trust.
+    pub async fn discover_peer_candidates(
+        &self,
+        interface: Option<std::net::Ipv4Addr>,
+        duration: Duration,
+    ) -> CoreResult<crate::peer_discovery::PeerDiscoverySnapshot> {
+        if !(crate::peer_discovery::PEER_DISCOVERY_MIN_SCAN
+            ..=crate::peer_discovery::PEER_DISCOVERY_MAX_SCAN)
+            .contains(&duration)
+        {
+            return Err(CoreError::InvalidAction(
+                "Peer discovery scan must be between 100 ms and 5 seconds".into(),
+            ));
+        }
+        self.peer_discovery
+            .scan(interface, duration, || self.local_peer_identity())
+            .await
+    }
+
+    /// Accept one pairing attempt on Core's retained, interface-bound peer
+    /// listener. Discovery only initializes the endpoint; this method returns
+    /// a trusted stream only after the existing signed QR protocol and the
+    /// caller's local identity/code confirmation both succeed.
+    pub async fn accept_discovered_peer_pairing<F, Fut>(
+        &self,
+        io_timeout: Duration,
+        confirm_peer: F,
+    ) -> CoreResult<sage_peer::PairedPeerStream<tokio::net::TcpStream>>
+    where
+        F: FnOnce(sage_peer::PublicPeerIdentity, String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let _accept_owner = self
+            .peer_pairing_accept
+            .try_lock()
+            .map_err(|_| CoreError::Busy("A Sage peer pairing accept is already active".into()))?;
+        let listener = self.peer_discovery.pairing_listener().await?;
+        self.accept_peer_pairing_inner(&listener, io_timeout, confirm_peer)
+            .await
+    }
+
+    /// Re-announce Core's already initialized listener with a fresh, short
+    /// discovery TTL while a local pairing invitation remains visible.
+    pub async fn announce_peer_pairing_endpoint(&self) -> CoreResult<()> {
+        self.peer_discovery.announce().await
+    }
+
+    /// Resolve a peer ID only through a current signed candidate in Core's
+    /// bounded volatile cache. This returns an untrusted TCP stream; QR
+    /// transcript confirmation must still run before persisting any trust.
+    pub async fn connect_discovered_peer_candidate(
+        &self,
+        peer_id: [u8; 32],
+        connect_timeout: Duration,
+    ) -> CoreResult<tokio::net::TcpStream> {
+        self.peer_discovery
+            .connect_peer(sage_peer::PeerId::from_bytes(peer_id), connect_timeout)
+            .await
+    }
+
+    /// Open Core's single durable peer-dispatch fence after protected storage
+    /// is unlocked. The OS-stored integrity key never leaves the key vault;
+    /// this cached exclusive journal is shared by peer workers in this Core.
+    pub async fn open_peer_dispatch_journal(
+        &self,
+    ) -> CoreResult<Arc<Mutex<sage_peer::PeerDispatchJournal>>> {
+        if self.store.is_locked() {
+            return Err(CoreError::PermissionRequired(
+                "Protected storage must be unlocked before peer compute".into(),
+            ));
+        }
+
+        let mut journal_slot = self.peer_dispatch_journal.lock().await;
+        if let Some(journal) = journal_slot.as_ref() {
+            return Ok(Arc::clone(journal));
+        }
+
+        let vault = self.peer_identity.clone();
+        let path = self.config.recovery_dir.join("peer-dispatch.journal");
+        let journal = tokio::task::spawn_blocking(move || vault.open_dispatch_journal(path))
+            .await
+            .map_err(|_| CoreError::Storage("peer journal worker exited".into()))??;
+        let journal = Arc::new(Mutex::new(journal));
+        *journal_slot = Some(Arc::clone(&journal));
+        Ok(journal)
+    }
+
+    /// Create a bounded, expiring QR invitation. The pending ephemeral state
+    /// remains in Core memory and cannot be replayed after completion or expiry.
+    pub async fn create_peer_pairing_invitation(&self) -> CoreResult<PeerPairingInvitation> {
+        let now = peer_unix_time_seconds()?;
+        {
+            let mut pending = self.pending_peer_pairings.lock().await;
+            pending.retain(|_, entry| entry.expires_at_unix_seconds > now);
+            if pending.len() >= MAX_PENDING_PEER_PAIRINGS {
+                return Err(CoreError::Busy(
+                    "Too many peer-pairing invitations are already pending".into(),
+                ));
+            }
+        }
+
+        let identity = self.local_peer_identity().await?;
+        let (qr, pending_state) =
+            sage_peer::create_pairing_invitation(&identity, now, PEER_PAIRING_INVITATION_LIFETIME)
+                .map_err(|error| CoreError::Protocol(format!("Peer invitation failed: {error}")))?;
+        let id = Uuid::from_bytes(qr.pairing_id());
+        let expires_at_unix_seconds = qr.expires_at_unix_seconds();
+        let qr_payload = qr.to_payload();
+
+        let mut pending = self.pending_peer_pairings.lock().await;
+        pending.retain(|_, entry| entry.expires_at_unix_seconds > now);
+        if pending.len() >= MAX_PENDING_PEER_PAIRINGS {
+            return Err(CoreError::Busy(
+                "Too many peer-pairing invitations are already pending".into(),
+            ));
+        }
+        pending.insert(
+            id,
+            PendingPeerPairing {
+                pending: pending_state,
+                expires_at_unix_seconds,
+            },
+        );
+        Ok(PeerPairingInvitation {
+            id,
+            qr_payload: Zeroizing::new(qr_payload),
+            expires_at_unix_seconds,
+        })
+    }
+
+    /// Revoke an unused local pairing invitation and erase its ephemeral key
+    /// material. Paired trust is unaffected; this only closes the pending QR.
+    pub async fn cancel_peer_pairing_invitation(&self, invitation_id: Uuid) -> bool {
+        self.pending_peer_pairings
+            .lock()
+            .await
+            .remove(&invitation_id)
+            .is_some()
+    }
+
+    /// Complete the QR owner side over an already-connected stream. The
+    /// callback must wait for explicit local comparison and approval of the
+    /// verified peer identity and authentication code.
+    pub async fn complete_peer_pairing<S, F, Fut>(
+        &self,
+        invitation_id: Uuid,
+        stream: S,
+        io_timeout: Duration,
+        confirm_peer: F,
+    ) -> CoreResult<sage_peer::PairedPeerStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        F: FnOnce(sage_peer::PublicPeerIdentity, String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        self.complete_peer_pairing_with_selector(
+            invitation_id,
+            stream,
+            io_timeout,
+            None,
+            confirm_peer,
+        )
+        .await
+    }
+
+    async fn complete_peer_pairing_with_selector<S, F, Fut>(
+        &self,
+        invitation_id: Uuid,
+        stream: S,
+        io_timeout: Duration,
+        selected_pairing_id: Option<[u8; 16]>,
+        confirm_peer: F,
+    ) -> CoreResult<sage_peer::PairedPeerStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        F: FnOnce(sage_peer::PublicPeerIdentity, String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        if selected_pairing_id.is_some_and(|selected| Uuid::from_bytes(selected) != invitation_id) {
+            return Err(CoreError::InvalidAction(
+                "Peer connection selected a different pairing invitation".into(),
+            ));
+        }
+        let pending_state = {
+            let mut pending = self.pending_peer_pairings.lock().await;
+            pending.remove(&invitation_id).ok_or_else(|| {
+                CoreError::InvalidAction("Peer invitation is missing or already used".into())
+            })?
+        };
+        if pending_state.expires_at_unix_seconds <= peer_unix_time_seconds()? {
+            return Err(CoreError::Timeout("Peer invitation expired".into()));
+        }
+        let identity = self.local_peer_identity().await?;
+        let paired = match selected_pairing_id {
+            Some(selected_pairing_id) => {
+                sage_peer::pair_as_initiator_after_selector(
+                    stream,
+                    selected_pairing_id,
+                    pending_state.pending,
+                    &identity,
+                    io_timeout,
+                    confirm_peer,
+                )
+                .await
+            }
+            None => {
+                sage_peer::pair_as_initiator(
+                    stream,
+                    pending_state.pending,
+                    &identity,
+                    io_timeout,
+                    confirm_peer,
+                )
+                .await
+            }
+        }
+        .map_err(peer_pairing_error)?;
+        self.persist_peer_trust(&paired.outcome).await?;
+        Ok(paired)
+    }
+
+    /// Accept one already-admitted TCP connection and route its fixed selector
+    /// to the exact pending QR invitation before beginning authenticated
+    /// pairing. The listener remains caller-owned so native interface policy
+    /// and listener lifetime stay explicit.
+    pub async fn accept_peer_pairing<F, Fut>(
+        &self,
+        listener: &tokio::net::TcpListener,
+        io_timeout: Duration,
+        confirm_peer: F,
+    ) -> CoreResult<sage_peer::PairedPeerStream<tokio::net::TcpStream>>
+    where
+        F: FnOnce(sage_peer::PublicPeerIdentity, String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let _accept_owner = self
+            .peer_pairing_accept
+            .try_lock()
+            .map_err(|_| CoreError::Busy("A Sage peer pairing accept is already active".into()))?;
+        self.accept_peer_pairing_inner(listener, io_timeout, confirm_peer)
+            .await
+    }
+
+    async fn accept_peer_pairing_inner<F, Fut>(
+        &self,
+        listener: &tokio::net::TcpListener,
+        io_timeout: Duration,
+        confirm_peer: F,
+    ) -> CoreResult<sage_peer::PairedPeerStream<tokio::net::TcpStream>>
+    where
+        F: FnOnce(sage_peer::PublicPeerIdentity, String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        if !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&io_timeout) {
+            return Err(CoreError::InvalidAction(
+                "Peer-pairing timeout is outside its supported bound".into(),
+            ));
+        }
+        let (mut stream, _) = timeout(io_timeout, listener.accept())
+            .await
+            .map_err(|_| CoreError::Timeout("Peer-pairing accept timed out".into()))?
+            .map_err(|error| CoreError::Protocol(format!("Peer-pairing accept failed: {error}")))?;
+        use tokio::io::AsyncReadExt as _;
+        let selector = timeout(io_timeout, async {
+            let mut selector = [0_u8; 20];
+            stream.read_exact(&mut selector).await?;
+            Ok::<_, std::io::Error>(selector)
+        })
+        .await
+        .map_err(|_| CoreError::Timeout("Peer-pairing selector timed out".into()))?
+        .map_err(|error| CoreError::Protocol(format!("Peer-pairing selector failed: {error}")))?;
+        let pairing_id = sage_peer::pairing_id_from_selector(&selector).map_err(|error| {
+            CoreError::Protocol(format!("Peer-pairing selector is invalid: {error}"))
+        })?;
+        self.complete_peer_pairing_with_selector(
+            Uuid::from_bytes(pairing_id),
+            stream,
+            io_timeout,
+            Some(pairing_id),
+            confirm_peer,
+        )
+        .await
+    }
+
+    /// Complete the scanned-device side from a QR payload over an already-
+    /// connected stream. Both callbacks must require explicit local approval.
+    pub async fn complete_peer_pairing_from_qr<S, F, Fut, G, FutG>(
+        &self,
+        stream: S,
+        qr_payload: &str,
+        io_timeout: Duration,
+        confirm_inviter: F,
+        confirm_code: G,
+    ) -> CoreResult<sage_peer::PairedPeerStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        F: FnOnce(sage_peer::PublicPeerIdentity) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+        G: FnOnce(sage_peer::PublicPeerIdentity, String) -> FutG,
+        FutG: std::future::Future<Output = bool>,
+    {
+        let qr = sage_peer::PairingQr::from_payload(qr_payload)
+            .map_err(|error| CoreError::Protocol(format!("Peer QR is invalid: {error}")))?;
+        let identity = self.local_peer_identity().await?;
+        let paired = sage_peer::pair_as_responder(
+            stream,
+            qr,
+            &identity,
+            io_timeout,
+            confirm_inviter,
+            confirm_code,
+        )
+        .await
+        .map_err(peer_pairing_error)?;
+        self.persist_peer_trust(&paired.outcome).await?;
+        Ok(paired)
+    }
+
+    async fn persist_peer_trust(&self, outcome: &sage_peer::PairingOutcome) -> CoreResult<()> {
+        if outcome.local_peer_id == outcome.trusted_peer.peer_id() {
+            return Err(CoreError::AuthenticationFailed);
+        }
+        let vault = self.peer_identity.clone();
+        let identity = outcome.trusted_peer;
+        let root_key = outcome.trust_material.copy_for_key_store();
+        tokio::task::spawn_blocking(move || vault.store_peer_trust(identity, root_key))
+            .await
+            .map_err(|_| CoreError::SecretStore("peer trust worker exited".into()))?
+    }
+
+    pub async fn paired_peer_identity(
+        &self,
+        peer_id: sage_peer::PeerId,
+    ) -> CoreResult<Option<sage_peer::PublicPeerIdentity>> {
+        let vault = self.peer_identity.clone();
+        tokio::task::spawn_blocking(move || vault.load_peer_identity(peer_id))
+            .await
+            .map_err(|_| CoreError::SecretStore("paired-peer lookup worker exited".into()))?
+    }
+
+    /// Remove the locally stored identity and pairing root for this peer.
+    /// Existing network sessions are owned by their caller and must be closed
+    /// separately; this method prevents future lookups from recovering trust.
+    pub async fn forget_paired_peer(&self, peer_id: sage_peer::PeerId) -> CoreResult<()> {
+        let vault = self.peer_identity.clone();
+        tokio::task::spawn_blocking(move || vault.delete_peer_trust(peer_id))
+            .await
+            .map_err(|_| CoreError::SecretStore("paired-peer removal worker exited".into()))?
     }
 
     pub async fn unlock_storage(self: &Arc<Self>) -> CoreResult<()> {
@@ -9435,6 +9860,7 @@ mod tests {
 
     use async_trait::async_trait;
     use tempfile::tempdir;
+    use tokio::io::AsyncWriteExt as _;
 
     use crate::domain::{
         Action, ActionGraph, ActionNode, ActionProposal, Condition, ExpectedOutcome, Provenance,
@@ -9473,6 +9899,287 @@ mod tests {
             Err(CoreError::Cancelled)
         ));
         drop(run);
+    }
+
+    #[tokio::test]
+    async fn local_peer_identity_is_stable_and_key_store_work_uses_core_entry_point() {
+        let data = tempdir().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            secrets,
+        )
+        .unwrap();
+
+        let first = core.local_peer_identity().await.unwrap().peer_id();
+        let second = core.local_peer_identity().await.unwrap().peer_id();
+        assert_eq!(first, second);
+
+        let first_journal = core.open_peer_dispatch_journal().await.unwrap();
+        let second_journal = core.open_peer_dispatch_journal().await.unwrap();
+        assert!(Arc::ptr_eq(&first_journal, &second_journal));
+        assert!(data.path().join("recovery/peer-dispatch.journal").is_file());
+    }
+
+    #[tokio::test]
+    async fn discovered_pairing_accept_rejects_a_second_listener_owner() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let _owner = core.peer_pairing_accept.lock().await;
+
+        assert!(matches!(
+            core.accept_discovered_peer_pairing(Duration::from_secs(1), |_, _| async { true })
+                .await,
+            Err(CoreError::Busy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn core_pairing_requires_both_confirmations_and_persists_peer_trust() {
+        let inviter_data = tempdir().unwrap();
+        let responder_data = tempdir().unwrap();
+        let inviter_secrets = Arc::new(MemorySecretStore::default());
+        let responder_secrets = Arc::new(MemorySecretStore::default());
+        let mut inviter = SageCore::new_with_secret_store(
+            CoreConfig::for_test(inviter_data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            inviter_secrets,
+        )
+        .unwrap();
+        let mut responder_core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(responder_data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            responder_secrets,
+        )
+        .unwrap();
+
+        let inviter_device_identity = inviter.local_peer_identity().await.unwrap();
+        let responder_device_identity = responder_core.local_peer_identity().await.unwrap();
+        let inviter_identity = inviter_device_identity.public_identity();
+        let responder_identity = responder_device_identity.public_identity();
+        let unselected_invitation = inviter.create_peer_pairing_invitation().await.unwrap();
+        let invitation = inviter.create_peer_pairing_invitation().await.unwrap();
+        let qr_payload = invitation.qr_payload().to_owned();
+
+        let inviter_discovery_socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let inviter_discovery_address = inviter_discovery_socket.local_addr().unwrap();
+        let responder_discovery_socket =
+            tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let responder_discovery_address = responder_discovery_socket.local_addr().unwrap();
+        let inviter_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let responder_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let inviter_network = sage_peer::PeerPairingNetwork::from_sockets(
+            inviter.local_peer_identity().await.unwrap(),
+            inviter_listener,
+            sage_peer::LanDiscoveryService::from_socket(
+                inviter_discovery_socket,
+                responder_discovery_address,
+            ),
+        );
+        let responder_network = sage_peer::PeerPairingNetwork::from_sockets(
+            responder_core.local_peer_identity().await.unwrap(),
+            responder_listener,
+            sage_peer::LanDiscoveryService::from_socket(
+                responder_discovery_socket,
+                inviter_discovery_address,
+            ),
+        );
+        Arc::get_mut(&mut inviter).unwrap().peer_discovery =
+            crate::peer_discovery::PeerDiscoveryRuntime::with_test_network(
+                std::net::Ipv4Addr::LOCALHOST,
+                inviter_network,
+            );
+        Arc::get_mut(&mut responder_core).unwrap().peer_discovery =
+            crate::peer_discovery::PeerDiscoveryRuntime::with_test_network(
+                std::net::Ipv4Addr::LOCALHOST,
+                responder_network,
+            );
+
+        let (inviter_discovery, responder_discovery) = tokio::join!(
+            inviter.discover_peer_candidates(
+                Some(std::net::Ipv4Addr::LOCALHOST),
+                Duration::from_millis(100),
+            ),
+            responder_core.discover_peer_candidates(
+                Some(std::net::Ipv4Addr::LOCALHOST),
+                Duration::from_millis(100),
+            ),
+        );
+        let inviter_discovery = inviter_discovery.unwrap();
+        let responder_discovery = responder_discovery.unwrap();
+        let inviter_candidate = responder_discovery
+            .candidates
+            .iter()
+            .find(|candidate| candidate.peer_id == *inviter_identity.peer_id().as_bytes())
+            .expect("responder resolves the inviter from a signed announcement");
+        let responder_candidate = inviter_discovery
+            .candidates
+            .iter()
+            .find(|candidate| candidate.peer_id == *responder_identity.peer_id().as_bytes())
+            .expect("inviter resolves the responder from a signed announcement");
+        assert_eq!(
+            inviter_candidate.peer_id,
+            *inviter_identity.peer_id().as_bytes()
+        );
+        assert_eq!(
+            responder_candidate.peer_id,
+            *responder_identity.peer_id().as_bytes()
+        );
+
+        let accept_core = Arc::clone(&inviter);
+        let expected_responder = responder_identity;
+        let expected_inviter = inviter_identity;
+        let accept_task = tokio::spawn(async move {
+            accept_core
+                .accept_discovered_peer_pairing(
+                    Duration::from_secs(2),
+                    move |peer, code| async move { peer == expected_responder && code.len() == 12 },
+                )
+                .await
+        });
+        let responder_stream = responder_core
+            .connect_discovered_peer_candidate(inviter_candidate.peer_id, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let responder_result = responder_core
+            .complete_peer_pairing_from_qr(
+                responder_stream,
+                &qr_payload,
+                Duration::from_secs(2),
+                move |peer| async move { peer == expected_inviter },
+                |_peer, code| async move { code.len() == 12 },
+            )
+            .await;
+        let initiator_result = accept_task.await.unwrap();
+        let initiator = initiator_result.unwrap();
+        let responder_connection = responder_result.unwrap();
+        assert_eq!(initiator.outcome.trusted_peer, responder_identity);
+        assert_eq!(responder_connection.outcome.trusted_peer, inviter_identity);
+        {
+            let pending = inviter.pending_peer_pairings.lock().await;
+            assert!(pending.contains_key(&unselected_invitation.id));
+            assert!(!pending.contains_key(&invitation.id));
+        }
+        assert_eq!(
+            inviter
+                .paired_peer_identity(responder_identity.peer_id())
+                .await
+                .unwrap(),
+            Some(responder_identity)
+        );
+        assert_eq!(
+            responder_core
+                .paired_peer_identity(inviter_identity.peer_id())
+                .await
+                .unwrap(),
+            Some(inviter_identity)
+        );
+        let (replay_stream, _replay_peer) = tokio::io::duplex(1);
+        assert!(matches!(
+            inviter
+                .complete_peer_pairing(
+                    invitation.id,
+                    replay_stream,
+                    Duration::from_secs(1),
+                    |_, _| async { true },
+                )
+                .await,
+            Err(CoreError::InvalidAction(_))
+        ));
+
+        let (_initiator_outcome, initiator_stream) = initiator.into_parts();
+        let (_responder_outcome, responder_stream) = responder_connection.into_parts();
+        let (mut initiator_writer, initiator_reader) =
+            sage_peer::split_secure_stream(initiator_stream, _initiator_outcome.channel);
+        let (responder_writer, mut responder_reader) =
+            sage_peer::split_secure_stream(responder_stream, _responder_outcome.channel);
+        let (sent, received) = tokio::join!(
+            initiator_writer.send(
+                sage_peer::PeerMessageKind::JobOffer,
+                b"paired request",
+                Duration::from_secs(2),
+            ),
+            responder_reader.receive(Duration::from_secs(2)),
+        );
+        sent.unwrap();
+        let received = received.unwrap().unwrap();
+        assert_eq!(received.kind(), sage_peer::PeerMessageKind::JobOffer);
+        assert_eq!(received.payload(), b"paired request");
+        drop(responder_writer);
+        drop(initiator_reader);
+        drop(initiator_writer);
+        drop(responder_reader);
+        inviter
+            .forget_paired_peer(responder_identity.peer_id())
+            .await
+            .unwrap();
+        assert_eq!(
+            inviter
+                .paired_peer_identity(responder_identity.peer_id())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn core_peer_pairing_invitations_are_bounded_and_secret_debug_is_redacted() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let mut invitations = Vec::new();
+        for _ in 0..MAX_PENDING_PEER_PAIRINGS {
+            invitations.push(core.create_peer_pairing_invitation().await.unwrap());
+        }
+        let payload = invitations[0].qr_payload().to_owned();
+        assert!(!format!("{:?}", invitations[0]).contains(&payload));
+        assert!(matches!(
+            core.create_peer_pairing_invitation().await,
+            Err(CoreError::Busy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn core_peer_pairing_listener_bounds_a_partial_invitation_selector() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let listener = Arc::new(
+            tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap(),
+        );
+        let address = listener.local_addr().unwrap();
+        let accept_core = Arc::clone(&core);
+        let accept_listener = Arc::clone(&listener);
+        let accept_task = tokio::spawn(async move {
+            accept_core
+                .accept_peer_pairing(&accept_listener, Duration::from_millis(100), |_, _| async {
+                    true
+                })
+                .await
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(b"SG").await.unwrap();
+        let result = accept_task.await.unwrap();
+        assert!(matches!(result, Err(CoreError::Timeout(_))));
     }
 
     #[tokio::test]

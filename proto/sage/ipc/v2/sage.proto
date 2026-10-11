@@ -114,6 +114,7 @@ message UiCommand {
     UnlockStorage unlock_storage = 21;
     UpdateIntent update_intent = 22;
     WorldModelCommand world_model_command = 23;
+    PeerCommand peer_command = 24;
   }
 }
 
@@ -247,6 +248,8 @@ message CoreEvent {
     DecisionResolved decision_resolved = 23;
     IntentPreview intent_preview = 24;
     WorldModelState world_model_state = 25;
+    PeerDiscoveryState peer_discovery_state = 26;
+    PeerPairingState peer_pairing_state = 27;
   }
 }
 
@@ -364,6 +367,62 @@ message UpnpRendererObservationTarget {
   string description_sha256 = 2;
 }
 message WorldModelState { string json = 1; }
+// User-triggered signed LAN discovery and separately negotiated pairing.
+// Discovery yields candidate metadata only; only the typed pairing exchange
+// can establish local identity trust, and that still grants no resource lease.
+message PeerCommand {
+  oneof command {
+    PeerDiscoveryRequest discover = 1;
+    PeerPairingInvitationRequest create_invitation = 2;
+    PeerPairingJoinRequest join_invitation = 3;
+    PeerPairingConfirmationResponse confirmation = 4;
+    PeerPairingCancelRequest cancel = 5;
+  }
+}
+message PeerDiscoveryRequest {
+  // Empty asks the host OS to select its route to the bounded multicast group.
+  // A non-empty value must be a canonical private/local IPv4 address on this host.
+  string interface_ipv4 = 1;
+  uint32 scan_duration_ms = 2;
+}
+message PeerDiscoveryState {
+  string interface_ipv4 = 1;
+  repeated PeerDiscoveryCandidate candidates = 2;
+}
+message PeerDiscoveryCandidate {
+  bytes peer_id = 1;
+  string pairing_address = 2;
+  int64 expires_at_unix_ms = 3;
+}
+message PeerPairingInvitationRequest {
+  // Empty asks the host OS to select its route to the bounded multicast group.
+  string interface_ipv4 = 1;
+}
+message PeerPairingJoinRequest {
+  // Must identify a current signed candidate from this authenticated session's
+  // recent discovery cache. The invitation identity is checked against it.
+  bytes peer_id = 1;
+  string qr_payload = 2;
+}
+message PeerPairingConfirmationResponse {
+  string challenge_id = 1;
+  bool approved = 2;
+}
+message PeerPairingCancelRequest {
+  string operation_id = 1;
+}
+message PeerPairingState {
+  string operation_id = 1;
+  string phase = 2;
+  string invitation_id = 3;
+  string qr_payload = 4;
+  bytes peer_id = 5;
+  string authentication_code = 6;
+  int64 expires_at_unix_ms = 7;
+  string detail = 8;
+  string challenge_id = 9;
+  string request_id = 10;
+}
 message ActionProgress { string action_id = 1; string summary = 2; string status = 3; }
 message AdapterHello { string domain = 1; uint32 cancellation_protocol = 2; }
 

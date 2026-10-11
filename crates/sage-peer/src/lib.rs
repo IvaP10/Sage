@@ -64,6 +64,8 @@ pub enum PeerError {
     InvalidInput,
     #[error("peer discovery socket operation failed")]
     DiscoveryIo,
+    #[error("peer discovery connection exceeded its deadline")]
+    DiscoveryTimedOut,
     #[error("system clock is unavailable for peer discovery")]
     DiscoveryClock,
     #[error("pairing invitation has expired")]
@@ -184,6 +186,18 @@ pub struct PublicPeerIdentity {
 }
 
 impl PublicPeerIdentity {
+    /// Reconstruct a peer identity from a stored Ed25519 verifying key. The
+    /// stable peer ID is derived locally; a caller-supplied ID is never trusted.
+    pub fn from_verifying_key_bytes(bytes: [u8; 32]) -> PeerResult<Self> {
+        let verifying_key =
+            VerifyingKey::from_bytes(&bytes).map_err(|_| PeerError::AuthenticationFailed)?;
+        let verifying_key = verifying_key.to_bytes();
+        Ok(Self {
+            peer_id: peer_id_for(&verifying_key),
+            verifying_key,
+        })
+    }
+
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
     }
@@ -209,6 +223,14 @@ pub struct PairingQr {
 }
 
 impl PairingQr {
+    pub fn pairing_id(&self) -> [u8; 16] {
+        self.offer.pairing_id
+    }
+
+    pub fn expires_at_unix_seconds(&self) -> u64 {
+        self.offer.expires_at_unix_seconds
+    }
+
     /// Encode a bounded binary invitation using URL-safe unpadded Base64 for
     /// native QR renderers. The QR is a pairing secret and should be shown only
     /// for the invitation's short lifetime.
@@ -670,6 +692,10 @@ pub struct PendingInitiator {
 }
 
 impl PendingInitiator {
+    pub(crate) fn pairing_id(&self) -> [u8; 16] {
+        self.offer.pairing_id
+    }
+
     /// Returns the short authentication string that both native UIs must show
     /// to their users and compare before confirming the peer.
     pub fn authentication_code(&self, response: &PairingResponse) -> PeerResult<String> {
@@ -1370,7 +1396,7 @@ pub use lease::{
 };
 pub use pairing_transport::{
     PairedPeerStream, PairingTransportError, PairingTransportResult, pair_as_initiator,
-    pair_as_responder,
+    pair_as_initiator_after_selector, pair_as_responder, pairing_id_from_selector,
 };
 pub use placement::{
     CAPACITY_SAMPLE_WINDOW, CapacityObservation, CapacitySampler, ComputeResourceSnapshot,
