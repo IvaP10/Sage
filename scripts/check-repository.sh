@@ -13,7 +13,7 @@ done
 
 if rg -n -i --glob '!Cargo.lock' --glob '!apps/macos/Package.resolved' --glob '!check-repository.sh' \
   '(electron-vite|nodeIntegration|contextBridge|BrowserWindow)' \
-  Cargo.toml crates apps proto scripts product.toml >/dev/null; then
+  Cargo.toml crates apps proto scripts >/dev/null; then
   echo "Electron-specific code remains in the native/Rust source tree" >&2
   exit 1
 fi

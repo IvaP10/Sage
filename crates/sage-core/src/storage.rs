@@ -2517,8 +2517,21 @@ impl LocalStore {
             let mut tasks = Vec::new();
             for row in rows {
                 let mut task: Task = serde_json::from_str(&row?)?;
+                let uncertain_action = task.actions.values().any(|action| {
+                    matches!(
+                        action.status,
+                        crate::domain::ActionStatus::Running
+                            | crate::domain::ActionStatus::Verifying
+                            | crate::domain::ActionStatus::Uncertain
+                    )
+                });
                 let stopped: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM control_scopes WHERE id=?1 AND stopped_at IS NOT NULL)", [task.control_scope().to_string()], |row| row.get(0))?;
-                if stopped {
+                if uncertain_action {
+                    task.status = TaskStatus::Interrupted;
+                    task.final_outcome = Some(
+                        "Outcome uncertain after SAGE Core restarted while an action was in flight. Check its result before retrying.".into(),
+                    );
+                } else if stopped {
                     task.status = TaskStatus::Cancelled;
                     task.final_outcome = Some("Stopped at your request before the restart. Existing effects remain recorded.".into());
                 } else {

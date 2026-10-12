@@ -221,7 +221,7 @@ final class AppModel {
     private var voiceSentenceBuffers: [String: ResponseSentenceBuffer] = [:]
     private var activeSpeechTaskID: String?
     private var taskMetadata: [String: TaskMetadata] = [:]
-    private var timelinesByTaskID: [String: [Sage_Ipc_V2_AgentEvent]] = [:]
+    private var timelinesByTaskID = BoundedTimelineCache<Sage_Ipc_V2_AgentEvent>()
     private var lastSubmittedRequest = ""
     private var lastSubmittedAt: Date?
     private var started = false
@@ -278,7 +278,7 @@ final class AppModel {
         settingsVisible = false
         draftActive = false
         editingTaskID = nil
-        timeline = timelinesByTaskID[taskID] ?? []
+        timeline = timelinesByTaskID.events(for: taskID)
         composerText = ""
     }
 
@@ -739,7 +739,7 @@ final class AppModel {
             selectTask(task.continuedTaskID)
         } else {
             selectedTaskID = task.continuedTaskID
-            timeline = timelinesByTaskID[task.continuedTaskID] ?? []
+            timeline = timelinesByTaskID.events(for: task.continuedTaskID)
             requestSnapshot(immediate: true)
         }
     }
@@ -1851,6 +1851,7 @@ final class AppModel {
                 voiceSentenceBuffers[receipt.taskID] = ResponseSentenceBuffer()
             }
             selectedTaskID = receipt.taskID
+            timeline = timelinesByTaskID.events(for: receipt.taskID)
             isSubmitting = false
             draftActive = false
             if composerText == unconfirmedRequest { composerText = "" }
@@ -1875,7 +1876,7 @@ final class AppModel {
                let latest = tasks.first(where: { $0.conversationID == conversation }),
                selectedTaskID != latest.taskID {
                 selectedTaskID = latest.taskID
-                timeline = timelinesByTaskID[latest.taskID] ?? []
+                timeline = timelinesByTaskID.events(for: latest.taskID)
                 refreshConversationMessages()
             }
             if selectedTaskID == nil, !draftActive {
@@ -1884,7 +1885,7 @@ final class AppModel {
                 selectedConversationID = conversationID.isEmpty ? nil : conversationID
                 refreshConversationMessages()
                 if let selectedTaskID {
-                    timeline = timelinesByTaskID[selectedTaskID] ?? []
+                    timeline = timelinesByTaskID.events(for: selectedTaskID)
                 }
             }
         case .taskUpdate(let task):
@@ -1895,7 +1896,7 @@ final class AppModel {
                 tasks.insert(task, at: 0)
             }
             if task.taskID == selectedTaskID {
-                timeline = timelinesByTaskID[task.taskID] ?? timeline
+                timeline = timelinesByTaskID.events(for: task.taskID)
             }
             if selectedTaskID == nil, !draftActive {
                 selectedTaskID = task.taskID
@@ -1919,17 +1920,13 @@ final class AppModel {
         case .agentEvent(let agentEvent):
             guard agentEvent.kind != "notification" else { return }
             if !agentEvent.taskID.isEmpty {
-                timelinesByTaskID[agentEvent.taskID, default: []].insert(agentEvent, at: 0)
-                timelinesByTaskID[agentEvent.taskID] = Array(
-                    timelinesByTaskID[agentEvent.taskID, default: []].prefix(200)
-                )
+                timelinesByTaskID.append(agentEvent, for: agentEvent.taskID)
                 if selectedTaskID == nil, !draftActive {
                     selectedTaskID = agentEvent.taskID
                 }
                 if selectedTaskID == agentEvent.taskID {
-                    timeline = timelinesByTaskID[agentEvent.taskID] ?? []
+                    timeline = timelinesByTaskID.events(for: agentEvent.taskID)
                 }
-                isSubmitting = false
             } else {
                 timeline.insert(agentEvent, at: 0)
                 timeline = Array(timeline.prefix(200))

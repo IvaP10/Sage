@@ -48,7 +48,7 @@ def source_digest(root=ROOT):
     names = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root).decode().split("\0")
     digest = hashlib.sha256()
     prefixes = ("crates/", "apps/", "proto/", "policies/", "integrations/", "scripts/", ".github/")
-    files = {name for name in names if name and (name.startswith(prefixes) or name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "product.toml", "Makefile", "evals/workflows.json"})}
+    files = {name for name in names if name and (name.startswith(prefixes) or name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "Makefile", "evals/workflows.json"})}
     for name in sorted(files):
         path = root / name
         if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
