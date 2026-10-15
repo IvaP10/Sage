@@ -257,6 +257,24 @@ The protected knowledge store provides:
 
 Memory is reference data. It never becomes a file root, permission, capability, recipient, or policy exception. Preferences come from finite categories and are inserted only as hints for matching request keywords. There is no embedding model/vector database in the current retrieval path; release gates explicitly mark larger vector retrieval and tokenizer qualification as unimplemented.
 
+```mermaid
+flowchart TD
+  INPUT[User request and conversation] --> MESSAGES[Persist conversation and bounded messages]
+  MESSAGES --> RETRIEVE[Retrieve same-conversation history and scoped knowledge]
+  RETRIEVE --> SANITIZE[Sanitize, mark as untrusted, and bound context]
+  SANITIZE --> PLAN[Use as planning reference in a model turn]
+  PLAN --> VERIFIED{Successful task with verified tool work?}
+  VERIFIED -->|Yes, and memory enabled| EPISODIC[Create an episodic memory with source lineage]
+  VERIFIED -->|No or disabled| END([No automatic episodic memory])
+  EPISODIC --> KNOWLEDGE[Persist the memory]
+  KNOWLEDGE --> RETRIEVE
+  FORGET[User forget command] --> CANCEL[Cancel active context readers]
+  CANCEL --> DELETE[Delete selected memory and derived memories or artifacts]
+  DELETE --> END
+```
+
+The diagram shows the intended data path: retrieved knowledge informs planning but does not grant authority. Automatic episodic storage is conditional on successful, verified tool work and the memory setting.
+
 ### 4.3 Skills, workflows, and schedules
 
 **Capture and review a skill**
@@ -285,17 +303,95 @@ This composes skill graphs. It is not a general visual workflow editor or broad 
 
 Mac and Windows UI currently create schedules with a 30-day expiry and 100-run limit. Backend validation allows a longer maximum lifetime, but the normal client does not request it. App-state condition checks can depend on a connected adapter; schedules are not general live monitoring or arbitrary system automation. Folder watching and crash behavior still require platform acceptance.
 
+```mermaid
+flowchart TD
+  TASK[Completed task with all actions verified] --> CAPTURE[Capture reviewed trace and candidate digest]
+  CAPTURE --> DRAFT[Save disabled skill draft]
+  DRAFT --> REVIEW{User reviews and enables?}
+  REVIEW -->|No| DRAFT
+  REVIEW -->|Yes| VALIDATE[Recompile, validate, and check submitted digest]
+  VALIDATE --> ENABLED[Enable reviewed skill]
+  ENABLED --> COMPOSE[Select enabled skills for a composition]
+  COMPOSE --> GRAPH[Resolve bounded graph and reject invalid references]
+  GRAPH --> FRESH[Instantiate fresh proposals and identities]
+  FRESH --> RUN[Enter ordinary scoped task pipeline]
+  RUN --> AUTH[Reauthorize resources and effects; old grants do not carry over]
+```
+
+```mermaid
+flowchart TD
+  USER[User configures trigger, expiry, run limit, and optional scope] --> VALIDATE[Validate trigger and scope]
+  VALIDATE --> SAVE[Persist schedule]
+  SAVE --> TICK[Periodic scheduler tick or folder-change signal]
+  TICK --> READY{Trigger is due or pending?}
+  READY -->|No| TICK
+  READY -->|Yes| AUTH{Scope valid, unexpired, and within run budget?}
+  AUTH -->|No| DISABLE[Disable schedule for invalid or exhausted authorization]
+  AUTH -->|Yes| ACTIVE{Run for this conversation already active?}
+  ACTIVE -->|Yes| TICK
+  ACTIVE -->|No| CLAIM[Transactionally claim firing and advance schedule]
+  CLAIM -->|Core restarts before dispatch is recorded| REVIEW[Mark claim interrupted and disable schedule for review]
+  CLAIM -->|Claimed| RUN[Submit ordinary run with schedule-bound scope]
+  RUN -->|Accepted| FINISH[Record dispatched task]
+  RUN -->|Rejected| FAIL[Record failed claim and disable schedule]
+  FINISH --> NEXT{Schedule remains enabled?}
+  NEXT -->|Yes| TICK
+  NEXT -->|No, one-time or budget exhausted| END([Schedule complete])
+```
+
+The schedule diagram reflects backend orchestration and transaction rules; it does not establish that folder watching or crash recovery has passed platform acceptance. Accepted runs enter the ordinary task pipeline, including any applicable action-approval path.
+
 ### 4.4 Voice input
 
 The Mac-only voice controller uses AVAudioEngine and SFSpeechRecognizer; it requests on-device recognition and refuses to start if the locale does not support it. Permissions are requested when the user taps the microphone. Optional wake listening uses speech recognition to spot the configured phrase, then captures a command, ends it on final recognition, a 1.65-second silence interval, or a five-second wake-command timeout, and restarts listening after a short delay.
 
 The transcript enters the same task pipeline as typed text. The overlay displays listening/processing/executing/success/error state. There is no assistant text-to-speech implementation, no Windows voice input client, and no use of packaged ONNX wake files in tracked source.
 
+```mermaid
+flowchart TD
+  START{Activation}
+  START -->|Microphone button| PERMISSION[Request microphone and speech permissions]
+  PERMISSION --> AUTHORIZED{Both permissions granted?}
+  AUTHORIZED -->|No| ERROR[Show error and do not start capture]
+  AUTHORIZED -->|Yes| RECOGNIZER
+  START -->|Wake listening configured| WAKE_AUTH{Both permissions already granted?}
+  WAKE_AUTH -->|No| IDLE[Remain idle]
+  WAKE_AUTH -->|Yes| RECOGNIZER{Recognizer and on-device locale available?}
+  RECOGNIZER -->|No| ERROR
+  RECOGNIZER -->|Yes, wake mode| LISTEN[Listen for configured wake phrase]
+  RECOGNIZER -->|Yes, microphone mode| CAPTURE[Capture and transcribe speech]
+  LISTEN -->|Phrase detected| CAPTURE
+  CAPTURE --> ENDING{Final result, 1.65 s silence, or 5 s wake-command timeout?}
+  ENDING -->|No| CAPTURE
+  ENDING -->|Yes| TRANSCRIPT[Submit transcript as a normal user request]
+  TRANSCRIPT --> TASK[Enter shared task pipeline]
+  TASK --> OVERLAY[Show processing, executing, success, or error state]
+  OVERLAY -->|Wake mode| WAKE_AUTH
+```
+
 ### 4.5 Browser pairing
 
 The Chrome-compatible extension requires a user gesture on an HTTP(S) tab. It records one tab, window and origin, connects to a native messaging host, and refuses stale document/navigation identities. The Rust browser worker checks the installed native-host allowed-origin manifest, authenticates to core as a browser role, relays bounded messages and worker-session-bound grants, and returns results to the extension. The extension checks the exact target before execution and consumes a grant ID only once.
 
 The host-registration script installs a per-user manifest on macOS and Windows. This is narrow infrastructure for paired same-origin navigation and structured observation. It is not a general browser agent or isolated browser process; the browser remains the user's existing browser.
+
+```mermaid
+flowchart TD
+  GESTURE[User invokes pairing on an HTTP(S) tab] --> PIN[Extension records tab, window, and origin]
+  PIN --> HOST[Connect to per-user native messaging host]
+  HOST --> ORIGIN{Host manifest allows this extension origin?}
+  ORIGIN -->|No| REJECT[Reject connection]
+  ORIGIN -->|Yes| WORKER[Rust worker authenticates to core as browser role]
+  WORKER --> REQUEST[Relay bounded request and worker-session identity]
+  REQUEST --> CHECK[Core prepares same-origin navigation target]
+  CHECK --> GRANT[Issue worker-session-bound, single-use grant]
+  GRANT --> EXTENSION[Extension checks exact tab and document target]
+  EXTENSION -->|Stale identity or wrong origin| REJECT
+  EXTENSION -->|Exact target| NAVIGATE[Perform same-origin navigation]
+  NAVIGATE --> OBSERVE[Return bounded result for independent verification]
+```
+
+Pairing binds a user-selected browser context; it does not turn the extension into a general browser automation surface.
 
 ## 5. Persistence, authority, and external boundaries
 
