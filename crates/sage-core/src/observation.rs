@@ -29,6 +29,21 @@ pub enum Evidence {
         control_id: String,
         value: crate::domain::ApplicationControlValue,
     },
+    ApplicationTextValue {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        control_id: String,
+        value_sha256: String,
+        selection_location: u64,
+        selection_length: u64,
+    },
+    ApplicationElementVisibility {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        binding_id: String,
+        selector: crate::domain::ElementSelector,
+        visible: bool,
+    },
     FetchedResource {
         url: String,
         status: u16,
@@ -43,6 +58,30 @@ pub enum Evidence {
     },
     FileHash {
         path: String,
+        sha256: String,
+    },
+    FilesCompared {
+        first: String,
+        second: String,
+        first_sha256: String,
+        second_sha256: String,
+        identical: bool,
+    },
+    FilesSearched {
+        root: String,
+        root_identity: crate::contracts::FileIdentity,
+        query_sha256: String,
+        report_sha256: String,
+        result_count: u32,
+        max_results: u32,
+        complete: bool,
+    },
+    FileMoved {
+        source: String,
+        destination: String,
+        identity: crate::contracts::FileIdentity,
+        source_parent_identity: String,
+        destination_parent_identity: String,
         sha256: String,
     },
     FileStreamHash {
@@ -73,6 +112,31 @@ pub enum Evidence {
     ElementState {
         description: String,
         present: bool,
+    },
+    BrowserControlValue {
+        target: crate::browser_target::BrowserTarget,
+        selector: crate::domain::ElementSelector,
+        value: bool,
+    },
+    BrowserFieldValue {
+        target: crate::browser_target::BrowserTarget,
+        selector: crate::domain::ElementSelector,
+        value_sha256: String,
+    },
+    BrowserSelectValue {
+        target: crate::browser_target::BrowserTarget,
+        selector: crate::domain::ElementSelector,
+        option_sha256: String,
+    },
+    BrowserElementVisibility {
+        target: crate::browser_target::BrowserTarget,
+        selector: crate::domain::ElementSelector,
+        visible: bool,
+    },
+    BrowserScrollPosition {
+        target: crate::browser_target::BrowserTarget,
+        scroll_x: f64,
+        scroll_y: f64,
     },
     CommandState {
         exit_code: i32,
@@ -150,6 +214,62 @@ impl Observer for DeterministicObserver {
                     total_entries: fresh.total_entries,
                 }]
             }
+            ExpectedOutcome::FilesSearched {
+                root,
+                root_identity,
+                query_sha256,
+                max_results,
+            } => {
+                if !matches!(receipt.executor.as_str(), "native-os-executor" | "recovery") {
+                    return Err(CoreError::VerificationFailed(
+                        "File search receipt came from an unexpected executor".into(),
+                    ));
+                }
+                let returned: crate::execution::search::SearchReport =
+                    serde_json::from_value(receipt.transient_data.clone())?;
+                if returned.version != 1
+                    || returned.root != root.to_string_lossy()
+                    || returned.root_identity != *root_identity
+                    || returned.query_sha256 != *query_sha256
+                    || returned.max_results != *max_results
+                    || returned.results.len() > *max_results as usize
+                {
+                    return Err(CoreError::VerificationFailed(
+                        "File search result does not match its prepared query and scope".into(),
+                    ));
+                }
+                let crate::domain::Action::SearchFiles {
+                    query: search_query,
+                    ..
+                } = &proposal.action
+                else {
+                    return Err(CoreError::VerificationFailed(
+                        "Prepared search outcome belongs to another operation".into(),
+                    ));
+                };
+                let fresh = crate::execution::search::inspect(
+                    None,
+                    root.clone(),
+                    search_query.clone(),
+                    *max_results,
+                )
+                .await?;
+                if fresh != returned {
+                    return Err(CoreError::VerificationFailed(
+                        "Fresh file search differs from the execution result".into(),
+                    ));
+                }
+                let report_sha256 = fresh.digest()?;
+                vec![Evidence::FilesSearched {
+                    root: root.to_string_lossy().into_owned(),
+                    root_identity: fresh.root_identity,
+                    query_sha256: fresh.query_sha256,
+                    report_sha256,
+                    result_count: fresh.results.len() as u32,
+                    max_results: fresh.max_results,
+                    complete: fresh.complete,
+                }]
+            }
             ExpectedOutcome::SignedApplication { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed application observation is required".into(),
@@ -158,6 +278,16 @@ impl Observer for DeterministicObserver {
             ExpectedOutcome::ApplicationControlValue { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed accessibility-control observation is required".into(),
+                ));
+            }
+            ExpectedOutcome::ApplicationTextValue { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "A fresh signed text-field value-digest observation is required".into(),
+                ));
+            }
+            ExpectedOutcome::ApplicationElementVisibility { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "A fresh signed application UI observation is required".into(),
                 ));
             }
             ExpectedOutcome::PublicResource { url } => {
@@ -175,11 +305,214 @@ impl Observer for DeterministicObserver {
                     sha256: document.sha256,
                 }]
             }
-            ExpectedOutcome::Condition { condition } => vec![observe_condition(condition).await?],
-            ExpectedOutcome::FileContains { path, .. } => vec![Evidence::FileHash {
-                path: path.to_string_lossy().into_owned(),
-                sha256: hash_file(path).await?,
-            }],
+            ExpectedOutcome::BrowserScrolled { .. } => {
+                return Err(CoreError::ExecutorUnavailable(
+                    "Browser scroll verification requires a fresh paired-browser readback".into(),
+                ));
+            }
+            ExpectedOutcome::Condition { condition } => {
+                let evidence = match (condition, &proposal.action) {
+                    (
+                        Condition::FileAbsent { path },
+                        crate::domain::Action::DeleteFile { path: action_path },
+                    ) if path == action_path => {
+                        let expected_parent = proposal
+                            .metadata
+                            .get("file_parent_identity")
+                            .filter(|identity| !identity.is_empty())
+                            .cloned()
+                            .ok_or_else(|| {
+                                CoreError::VerificationFailed(
+                                    "Prepared delete parent identity is missing".into(),
+                                )
+                            })?;
+                        let target = path.clone();
+                        crate::execution::io::bounded_read(move |_| {
+                            let pinned = crate::execution::files::PinnedPath::open(&target)?;
+                            if pinned.parent_identity()? != expected_parent
+                                || pinned.snapshot_identity()?.is_some()
+                            {
+                                return Err(CoreError::VerificationFailed(
+                                    "Deleted path or its parent no longer matches the prepared target".into(),
+                                ));
+                            }
+                            Ok(Evidence::FileState {
+                                path: target.to_string_lossy().into_owned(),
+                                exists: false,
+                                is_file: false,
+                                is_directory: false,
+                                size: 0,
+                            })
+                        })
+                        .await?
+                    }
+                    _ => observe_condition(condition).await?,
+                };
+                vec![evidence]
+            }
+            ExpectedOutcome::FileContains { path, sha256 } => {
+                let observed_hash = match &proposal.action {
+                    crate::domain::Action::CopyFile { destination, .. } if destination == path => {
+                        let expected_parent = proposal
+                            .metadata
+                            .get("file_parent_identity")
+                            .filter(|identity| !identity.is_empty())
+                            .cloned()
+                            .ok_or_else(|| {
+                                CoreError::VerificationFailed(
+                                    "Prepared copy destination parent identity is missing".into(),
+                                )
+                            })?;
+                        let target = path.clone();
+                        crate::execution::io::bounded_read(move |_| {
+                            let pinned = crate::execution::files::PinnedPath::open(&target)?;
+                            if pinned.parent_identity()? != expected_parent {
+                                return Err(CoreError::VerificationFailed(
+                                    "Copy destination parent changed after dispatch".into(),
+                                ));
+                            }
+                            pinned.digest(crate::execution::files::MAX_BYTES)
+                        })
+                        .await?
+                    }
+                    _ => hash_file(path).await?,
+                };
+                if observed_hash != *sha256 {
+                    return Err(CoreError::VerificationFailed(
+                        "Fresh file contents differ from the prepared expected hash".into(),
+                    ));
+                }
+                vec![Evidence::FileHash {
+                    path: path.to_string_lossy().into_owned(),
+                    sha256: observed_hash,
+                }]
+            }
+            ExpectedOutcome::FilesCompared {
+                first,
+                second,
+                first_sha256,
+                second_sha256,
+                first_parent_identity,
+                second_parent_identity,
+            } => {
+                if receipt.executor != "native-os-executor" {
+                    return Err(CoreError::VerificationFailed(
+                        "File comparison receipt came from an unexpected executor".into(),
+                    ));
+                }
+                let first_path = first.clone();
+                let second_path = second.clone();
+                let first_parent = first_parent_identity.clone();
+                let second_parent = second_parent_identity.clone();
+                let (observed_first, observed_second) =
+                    crate::execution::io::bounded_read(move |_| {
+                        let first_file = crate::execution::files::PinnedPath::open(&first_path)?;
+                        let second_file = crate::execution::files::PinnedPath::open(&second_path)?;
+                        if first_file.parent_identity()? != first_parent
+                            || second_file.parent_identity()? != second_parent
+                        {
+                            return Err(CoreError::VerificationFailed(
+                                "A compared file parent changed after dispatch".into(),
+                            ));
+                        }
+                        Ok((
+                            first_file.digest(crate::execution::files::MAX_BYTES)?,
+                            second_file.digest(crate::execution::files::MAX_BYTES)?,
+                        ))
+                    })
+                    .await?;
+                if observed_first != *first_sha256 || observed_second != *second_sha256 {
+                    return Err(CoreError::VerificationFailed(
+                        "A compared file changed after preparation".into(),
+                    ));
+                }
+                vec![Evidence::FilesCompared {
+                    first: first.to_string_lossy().into_owned(),
+                    second: second.to_string_lossy().into_owned(),
+                    first_sha256: observed_first.clone(),
+                    second_sha256: observed_second.clone(),
+                    identical: observed_first == observed_second,
+                }]
+            }
+            ExpectedOutcome::FileMoved {
+                source,
+                destination,
+                identity: expected_identity,
+                source_parent_identity,
+                destination_parent_identity,
+                sha256: expected_sha256,
+            } => {
+                if receipt.executor != "native-os-executor"
+                    || receipt
+                        .transient_data
+                        .get("sha256")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(expected_sha256)
+                {
+                    return Err(CoreError::VerificationFailed(
+                        "File move receipt does not match the prepared operation".into(),
+                    ));
+                }
+                let source_path = source.clone();
+                let destination_path = destination.clone();
+                let expected_identity = expected_identity.clone();
+                let source_parent = source_parent_identity.clone();
+                let destination_parent = destination_parent_identity.clone();
+                let expected_sha = expected_sha256.clone();
+                let (
+                    observed_source_parent,
+                    observed_destination_parent,
+                    observed_identity,
+                    sha256,
+                ) = crate::execution::io::bounded_read(move |_| {
+                    let source_file = crate::execution::files::PinnedPath::open(&source_path)?;
+                    let destination_file =
+                        crate::execution::files::PinnedPath::open(&destination_path)?;
+                    let observed_source_parent = source_file.parent_identity()?;
+                    let observed_destination_parent = destination_file.parent_identity()?;
+                    if observed_source_parent != source_parent
+                        || observed_destination_parent != destination_parent
+                        || source_file.snapshot_identity()?.is_some()
+                    {
+                        return Err(CoreError::VerificationFailed(
+                            "Move source or parent state differs from the prepared operation"
+                                .into(),
+                        ));
+                    }
+                    let observed_identity =
+                        destination_file.snapshot_identity()?.ok_or_else(|| {
+                            CoreError::VerificationFailed(
+                                "Move destination is absent after dispatch".into(),
+                            )
+                        })?;
+                    if observed_identity != expected_identity {
+                        return Err(CoreError::VerificationFailed(
+                            "Move destination does not preserve the source identity".into(),
+                        ));
+                    }
+                    let sha256 = destination_file.digest(crate::execution::files::MAX_BYTES)?;
+                    if sha256 != expected_sha {
+                        return Err(CoreError::VerificationFailed(
+                            "Move destination content changed after dispatch".into(),
+                        ));
+                    }
+                    Ok((
+                        observed_source_parent,
+                        observed_destination_parent,
+                        observed_identity,
+                        sha256,
+                    ))
+                })
+                .await?;
+                vec![Evidence::FileMoved {
+                    source: source.to_string_lossy().into_owned(),
+                    destination: destination.to_string_lossy().into_owned(),
+                    identity: observed_identity,
+                    source_parent_identity: observed_source_parent,
+                    destination_parent_identity: observed_destination_parent,
+                    sha256,
+                }]
+            }
             ExpectedOutcome::FileMatchesStream {
                 path,
                 channel_id,
@@ -418,6 +751,24 @@ fn summarize(evidence: &[Evidence]) -> String {
                 target.identifier,
                 serde_json::to_string(value).unwrap_or_else(|_| "[invalid]".into())
             ),
+            Evidence::ApplicationElementVisibility { target, selector, visible, .. } => format!(
+                "Observed {} labeled {} as {} in {}; this UI transition does not verify an external commitment",
+                selector.role.as_deref().unwrap_or("element"),
+                selector.label.as_deref().unwrap_or("unlabeled"),
+                if *visible { "visible" } else { "hidden" },
+                target.identifier,
+            ),
+            Evidence::ApplicationTextValue {
+                target,
+                control_id,
+                value_sha256,
+                selection_location,
+                selection_length,
+                ..
+            } => format!(
+                "Application text field {} on {} matches approved digest {} with cursor at {} and selection length {}",
+                control_id, target.identifier, value_sha256, selection_location, selection_length
+            ),
             Evidence::FetchedResource { url, status, .. } => {
                 format!("Fetched {url}; HTTP {status}")
             }
@@ -429,6 +780,26 @@ fn summarize(evidence: &[Evidence]) -> String {
             Evidence::FileHash { path, sha256 } => {
                 format!("file hash: {path}, sha256={sha256}")
             }
+            Evidence::FilesCompared {
+                first,
+                second,
+                identical,
+                ..
+            } => format!("compared {first} and {second}; identical={identical}"),
+            Evidence::FilesSearched {
+                root,
+                result_count,
+                complete,
+                ..
+            } => format!(
+                "searched {root}; matches={result_count}; complete={complete}"
+            ),
+            Evidence::FileMoved {
+                source,
+                destination,
+                sha256,
+                ..
+            } => format!("moved {source} to {destination}; sha256={sha256}"),
             Evidence::FileStreamHash {
                 path,
                 channel_id,
@@ -455,6 +826,47 @@ fn summarize(evidence: &[Evidence]) -> String {
                 format!("application state: {application}, running={running}")
             }
             Evidence::BrowserState { url } => format!("browser URL: {url}"),
+            Evidence::BrowserControlValue {
+                target,
+                selector,
+                value,
+            } => format!(
+                "browser control {:?} on {} is {value}",
+                selector,
+                target.origin
+            ),
+            Evidence::BrowserFieldValue {
+                target,
+                selector,
+                value_sha256,
+            } => format!(
+                "browser field {:?} on {} has approved value digest {}",
+                selector,
+                target.origin,
+                value_sha256.chars().take(12).collect::<String>()
+            ),
+            Evidence::BrowserSelectValue {
+                target,
+                selector,
+                option_sha256,
+            } => format!(
+                "browser dropdown {:?} on {} has approved option digest {}",
+                selector,
+                target.origin,
+                option_sha256.chars().take(12).collect::<String>()
+            ),
+            Evidence::BrowserScrollPosition {
+                target,
+                scroll_x,
+                scroll_y,
+            } => format!(
+                "paired browser scroll position on {} is ({scroll_x:.1}, {scroll_y:.1})",
+                target.origin
+            ),
+            Evidence::BrowserElementVisibility { target, selector, visible } => format!(
+                "browser UI element {:?} on {} has visible={visible}; external website effects are not verified",
+                selector, target.origin
+            ),
             Evidence::ElementState {
                 description,
                 present,

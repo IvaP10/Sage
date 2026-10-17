@@ -8,7 +8,9 @@ package sage.ipc.v2;
 enum ClientKind {
   CLIENT_KIND_UNSPECIFIED = 0;
   CLIENT_KIND_MACOS = 1;
-  CLIENT_KIND_WINDOWS = 2;
+  // Retired native client: preserve its wire number and name.
+  reserved 2;
+  reserved "CLIENT_KIND_WINDOWS";
   CLIENT_KIND_DIAGNOSTIC = 3;
   CLIENT_KIND_BROWSER = 4;
 }

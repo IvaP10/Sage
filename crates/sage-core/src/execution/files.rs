@@ -8,7 +8,7 @@ use cap_std::fs::{Dir, OpenOptions};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{Read, Write},
     path::{Component, Path},
     sync::Mutex,
@@ -21,8 +21,6 @@ pub(crate) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 use crate::contracts::FileIdentity as Identity;
 
 fn identity(metadata: cap_std::fs::Metadata) -> CoreResult<Identity> {
-    #[cfg(windows)]
-    use cap_primitives::fs::_WindowsByHandle;
     #[cfg(unix)]
     use cap_std::fs::MetadataExt;
     #[cfg(unix)]
@@ -34,27 +32,7 @@ fn identity(metadata: cap_std::fs::Metadata) -> CoreResult<Identity> {
         }
         format!("{}:{}", metadata.dev(), metadata.ino())
     };
-    #[cfg(windows)]
-    let key = {
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(CoreError::PolicyDenied(
-                "Windows reparse points are unavailable to file tools".into(),
-            ));
-        }
-        if metadata.number_of_links().is_none_or(|n| n != 1) && metadata.is_file() {
-            return Err(CoreError::PolicyDenied(
-                "File link identity is unavailable".into(),
-            ));
-        }
-        let volume = metadata
-            .volume_serial_number()
-            .ok_or_else(|| CoreError::PolicyDenied("File volume identity is unavailable".into()))?;
-        let index = metadata
-            .file_index()
-            .ok_or_else(|| CoreError::PolicyDenied("File identity is unavailable".into()))?;
-        format!("{volume}:{index}")
-    };
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let key = return Err(CoreError::ExecutorUnavailable(
         "File identity is unsupported".into(),
     ));
@@ -215,6 +193,41 @@ impl PinnedPath {
         self.revalidate()?;
         self.parent.remove_file(&self.leaf)?;
         self.parent.try_clone()?.into_std_file().sync_all()?;
+        Ok(())
+    }
+
+    /// Atomically move the pinned regular file to an absent pinned destination.
+    /// The platform primitive must provide exclusive destination creation;
+    /// ordinary rename is deliberately not used because it can replace data.
+    pub(crate) fn rename_no_replace_to(&self, destination: &Self) -> CoreResult<()> {
+        if self
+            .before
+            .as_ref()
+            .is_none_or(|identity| identity.directory)
+        {
+            return Err(CoreError::InvalidAction(
+                "Move source must be an existing regular file".into(),
+            ));
+        }
+        if destination.before.is_some() {
+            return Err(CoreError::ApprovalRejected(
+                "Move destination must be absent".into(),
+            ));
+        }
+        self.revalidate()?;
+        destination.revalidate()?;
+        let expected_source = self.before.as_ref().ok_or_else(|| {
+            CoreError::InvalidAction("Move source must be an existing regular file".into())
+        })?;
+        rename_exclusive(
+            &self.parent,
+            &self.leaf,
+            &destination.parent,
+            &destination.leaf,
+            expected_source,
+        )?;
+        self.parent.try_clone()?.into_std_file().sync_all()?;
+        destination.parent.try_clone()?.into_std_file().sync_all()?;
         Ok(())
     }
     pub fn remove_empty_verified(&self, expected: &str) -> CoreResult<()> {
@@ -544,8 +557,43 @@ impl PinnedPath {
     }
 }
 
+fn rename_exclusive(
+    source_parent: &Dir,
+    source: &OsStr,
+    destination_parent: &Dir,
+    destination: &OsStr,
+    expected_source: &Identity,
+) -> CoreResult<()> {
+    let _ = expected_source;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        rustix::fs::renameat_with(
+            source_parent,
+            source,
+            destination_parent,
+            destination,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| std::io::Error::from(error).into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (
+            source_parent,
+            source,
+            destination_parent,
+            destination,
+            expected_source,
+        );
+        Err(CoreError::ExecutorUnavailable(
+            "Atomic no-clobber file moves are unavailable on this platform".into(),
+        ))
+    }
+}
+
 struct PreparedFile {
     path: PinnedPath,
+    paired: Option<PinnedPath>,
     digest: String,
 }
 #[derive(Default)]
@@ -559,15 +607,252 @@ impl FileBroker {
     }
 
     pub async fn prepare(&self, proposal: &mut ActionProposal) -> CoreResult<()> {
+        if let Action::CompareFiles { first, second } = &proposal.action {
+            let first_path = first.clone();
+            let second_path = second.clone();
+            let (
+                first,
+                second,
+                first_before,
+                second_before,
+                first_sha,
+                second_sha,
+                first_parent,
+                second_parent,
+            ) = super::io::bounded_read(move |_| {
+                let first = PinnedPath::open(&first_path)?;
+                let second = PinnedPath::open(&second_path)?;
+                let first_before = first.snapshot_identity()?.ok_or_else(|| {
+                    CoreError::InvalidAction(
+                        "First comparison target must be an existing regular file".into(),
+                    )
+                })?;
+                let second_before = second.snapshot_identity()?.ok_or_else(|| {
+                    CoreError::InvalidAction(
+                        "Second comparison target must be an existing regular file".into(),
+                    )
+                })?;
+                if first_before.directory || second_before.directory {
+                    return Err(CoreError::PolicyDenied(
+                        "File comparison is enabled for regular files only".into(),
+                    ));
+                }
+                let first_sha = first.digest(MAX_BYTES)?;
+                let second_sha = second.digest(MAX_BYTES)?;
+                let first_parent = first.parent_identity()?;
+                let second_parent = second.parent_identity()?;
+                Ok((
+                    first,
+                    second,
+                    first_before,
+                    second_before,
+                    first_sha,
+                    second_sha,
+                    first_parent,
+                    second_parent,
+                ))
+            })
+            .await?;
+            proposal.metadata.insert(
+                "file_source_precondition".into(),
+                serde_json::to_string(&Some(first_before))?,
+            );
+            proposal.metadata.insert(
+                "file_precondition".into(),
+                serde_json::to_string(&Some(second_before))?,
+            );
+            proposal.metadata.insert("file_sha256".into(), first_sha);
+            proposal
+                .metadata
+                .insert("file_second_sha256".into(), second_sha);
+            proposal
+                .metadata
+                .insert("file_source_parent_identity".into(), first_parent);
+            proposal
+                .metadata
+                .insert("file_parent_identity".into(), second_parent);
+            crate::verification::bind_required_outcome(proposal)?;
+            let prepared = PreparedFile {
+                path: first,
+                paired: Some(second),
+                digest: crate::policy::approval_digest(proposal)?,
+            };
+            self.prepared
+                .lock()
+                .map_err(|_| CoreError::ExecutionFailed("File broker unavailable".into()))?
+                .insert(proposal.id, prepared);
+            return Ok(());
+        }
+        if let Action::CopyFile {
+            source,
+            destination,
+        } = &proposal.action
+        {
+            let source_path = source.clone();
+            let destination_path = destination.clone();
+            let (
+                source,
+                destination,
+                source_before,
+                destination_before,
+                sha256,
+                source_parent,
+                destination_parent,
+            ) = super::io::bounded_read(move |_| {
+                if source_path == destination_path {
+                    return Err(CoreError::InvalidAction(
+                        "Copy source and destination must be different paths".into(),
+                    ));
+                }
+                let source = PinnedPath::open(&source_path)?;
+                let destination = PinnedPath::open(&destination_path)?;
+                let source_before = source.snapshot_identity()?.ok_or_else(|| {
+                    CoreError::InvalidAction("Copy source must be an existing regular file".into())
+                })?;
+                if source_before.directory {
+                    return Err(CoreError::PolicyDenied(
+                        "Copy is enabled for regular files only".into(),
+                    ));
+                }
+                let destination_before = destination.snapshot_identity()?;
+                if destination_before.is_some() {
+                    return Err(CoreError::ApprovalRejected(
+                        "Copy destination already exists; Sage will not overwrite it".into(),
+                    ));
+                }
+                let sha256 = source.digest(MAX_BYTES)?;
+                let source_parent = source.parent_identity()?;
+                let destination_parent = destination.parent_identity()?;
+                Ok((
+                    source,
+                    destination,
+                    source_before,
+                    destination_before,
+                    sha256,
+                    source_parent,
+                    destination_parent,
+                ))
+            })
+            .await?;
+            proposal.metadata.insert(
+                "file_source_precondition".into(),
+                serde_json::to_string(&Some(source_before))?,
+            );
+            proposal.metadata.insert(
+                "file_precondition".into(),
+                serde_json::to_string(&destination_before)?,
+            );
+            proposal.metadata.insert("file_sha256".into(), sha256);
+            proposal
+                .metadata
+                .insert("file_source_parent_identity".into(), source_parent);
+            proposal
+                .metadata
+                .insert("file_parent_identity".into(), destination_parent);
+            crate::verification::bind_required_outcome(proposal)?;
+            let prepared = PreparedFile {
+                path: source,
+                paired: Some(destination),
+                digest: crate::policy::approval_digest(proposal)?,
+            };
+            self.prepared
+                .lock()
+                .map_err(|_| CoreError::ExecutionFailed("File broker unavailable".into()))?
+                .insert(proposal.id, prepared);
+            return Ok(());
+        }
+        if let Action::MoveFile {
+            source,
+            destination,
+        } = &proposal.action
+        {
+            let source_path = source.clone();
+            let destination_path = destination.clone();
+            let (
+                source,
+                destination,
+                source_before,
+                destination_before,
+                sha256,
+                source_parent,
+                destination_parent,
+            ) = super::io::bounded_read(move |_| {
+                if source_path == destination_path {
+                    return Err(CoreError::InvalidAction(
+                        "Move source and destination must be different paths".into(),
+                    ));
+                }
+                let source = PinnedPath::open(&source_path)?;
+                let destination = PinnedPath::open(&destination_path)?;
+                let source_before = source.snapshot_identity()?.ok_or_else(|| {
+                    CoreError::InvalidAction("Move source must be an existing regular file".into())
+                })?;
+                if source_before.directory {
+                    return Err(CoreError::PolicyDenied(
+                        "Move is enabled for regular files only".into(),
+                    ));
+                }
+                let destination_before = destination.snapshot_identity()?;
+                if destination_before.is_some() {
+                    return Err(CoreError::ApprovalRejected(
+                        "Move destination already exists; Sage will not overwrite it".into(),
+                    ));
+                }
+                let sha256 = source.digest(MAX_BYTES)?;
+                let source_parent = source.parent_identity()?;
+                let destination_parent = destination.parent_identity()?;
+                Ok((
+                    source,
+                    destination,
+                    source_before,
+                    destination_before,
+                    sha256,
+                    source_parent,
+                    destination_parent,
+                ))
+            })
+            .await?;
+            proposal.metadata.insert(
+                "file_source_precondition".into(),
+                serde_json::to_string(&Some(source_before))?,
+            );
+            proposal.metadata.insert(
+                "file_precondition".into(),
+                serde_json::to_string(&destination_before)?,
+            );
+            proposal.metadata.insert("file_sha256".into(), sha256);
+            proposal
+                .metadata
+                .insert("file_source_parent_identity".into(), source_parent);
+            proposal
+                .metadata
+                .insert("file_parent_identity".into(), destination_parent);
+            crate::verification::bind_required_outcome(proposal)?;
+            let prepared = PreparedFile {
+                path: source,
+                paired: Some(destination),
+                digest: crate::policy::approval_digest(proposal)?,
+            };
+            self.prepared
+                .lock()
+                .map_err(|_| CoreError::ExecutionFailed("File broker unavailable".into()))?
+                .insert(proposal.id, prepared);
+            return Ok(());
+        }
         let path = match &proposal.action {
             Action::ReadFile { path, .. }
             | Action::ListDirectory { path, .. }
+            | Action::SearchFiles { root: path, .. }
             | Action::WriteFile { path, .. }
+            | Action::DeleteFile { path }
             | Action::CreateFolder { path } => path,
             _ => return Ok(()),
         };
         let path = path.clone();
-        let directory = matches!(proposal.action, Action::ListDirectory { .. });
+        let directory = matches!(
+            proposal.action,
+            Action::ListDirectory { .. } | Action::SearchFiles { .. }
+        );
         let pinned = super::io::bounded_read(move |_| {
             if directory {
                 PinnedPath::open_directory(&path)
@@ -580,8 +865,27 @@ impl FileBroker {
             "file_precondition".into(),
             serde_json::to_string(&pinned.before)?,
         );
+        if matches!(proposal.action, Action::DeleteFile { .. }) {
+            let before = pinned.snapshot_identity()?.ok_or_else(|| {
+                CoreError::InvalidAction("Delete target must be an existing regular file".into())
+            })?;
+            if before.directory {
+                return Err(CoreError::PolicyDenied(
+                    "Delete is enabled for regular files only".into(),
+                ));
+            }
+            let sha256 = pinned.digest(MAX_BYTES)?;
+            proposal.metadata.insert("file_sha256".into(), sha256);
+            proposal
+                .metadata
+                .insert("file_parent_identity".into(), pinned.parent_identity()?);
+        }
+        if matches!(proposal.action, Action::SearchFiles { .. }) {
+            crate::verification::bind_required_outcome(proposal)?;
+        }
         let prepared = PreparedFile {
             path: pinned,
+            paired: None,
             digest: crate::policy::approval_digest(proposal)?,
         };
         self.prepared
@@ -600,6 +904,35 @@ impl FileBroker {
         proposal: &ActionProposal,
         grant: &CapabilityGrant,
     ) -> CoreResult<PinnedPath> {
+        let prepared = self.take_prepared(proposal, grant)?;
+        if prepared.paired.is_some() {
+            return Err(CoreError::CapabilityRejected(
+                "A paired file action requires both prepared handles".into(),
+            ));
+        }
+        prepared.path.revalidate()?;
+        Ok(prepared.path)
+    }
+
+    pub fn take_pair(
+        &self,
+        proposal: &ActionProposal,
+        grant: &CapabilityGrant,
+    ) -> CoreResult<(PinnedPath, PinnedPath)> {
+        let mut prepared = self.take_prepared(proposal, grant)?;
+        let destination = prepared.paired.take().ok_or_else(|| {
+            CoreError::CapabilityRejected("No paired file handles were prepared".into())
+        })?;
+        prepared.path.revalidate()?;
+        destination.revalidate()?;
+        Ok((prepared.path, destination))
+    }
+
+    fn take_prepared(
+        &self,
+        proposal: &ActionProposal,
+        grant: &CapabilityGrant,
+    ) -> CoreResult<PreparedFile> {
         let prepared = self
             .prepared
             .lock()
@@ -613,8 +946,7 @@ impl FileBroker {
                 "Prepared file does not match grant".into(),
             ));
         }
-        prepared.path.revalidate()?;
-        Ok(prepared.path)
+        Ok(prepared)
     }
 }
 
@@ -650,6 +982,47 @@ mod tests {
         let prepared = PinnedPath::open(&path).unwrap();
         prepared.write(b"replacement", true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn move_is_atomic_no_clobber_and_preserves_file_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source.txt");
+        let destination = root.join("destination.txt");
+        std::fs::write(&source, b"approved bytes").unwrap();
+        let pinned_source = PinnedPath::open(&source).unwrap();
+        let pinned_destination = PinnedPath::open(&destination).unwrap();
+        let identity = pinned_source.snapshot_identity().unwrap().unwrap();
+        pinned_source
+            .rename_no_replace_to(&pinned_destination)
+            .unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"approved bytes");
+        assert_eq!(
+            PinnedPath::open(&destination)
+                .unwrap()
+                .snapshot_identity()
+                .unwrap(),
+            Some(identity)
+        );
+
+        let conflicted_source = root.join("conflicted-source.txt");
+        let conflicted_destination = root.join("existing-destination.txt");
+        std::fs::write(&conflicted_source, b"keep source").unwrap();
+        std::fs::write(&conflicted_destination, b"keep destination").unwrap();
+        let pinned_source = PinnedPath::open(&conflicted_source).unwrap();
+        let pinned_destination = PinnedPath::open(&conflicted_destination).unwrap();
+        assert!(
+            pinned_source
+                .rename_no_replace_to(&pinned_destination)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&conflicted_source).unwrap(), b"keep source");
+        assert_eq!(
+            std::fs::read(&conflicted_destination).unwrap(),
+            b"keep destination"
+        );
     }
     #[cfg(unix)]
     #[test]

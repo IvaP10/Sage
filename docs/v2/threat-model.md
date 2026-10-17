@@ -21,12 +21,12 @@ Trusted components are the OS, hypervisor, authority/credential brokers and vali
 | Replayed/changed execution | Single-use grants, task/action/digest/policy/worker session, cancellation revocation | Attenuation model checking and platform revocation timing acceptance |
 | Private-network/metadata SSRF | Address classification, DNS pinning, no proxies, no redirects | Device/network test matrix, explicitly scoped edge/private routes |
 | Browser target changes after preview | Tab/window/frame/document/navigation identity; immediate pre-dispatch check | Chrome end-to-end race tests; no claim of atomic tabs API compare-and-swap |
-| Arbitrary executable masquerades as an app | Mac bundle/identifier/signer/all-architecture signature binding and dynamic process validation; Windows launch handler removed | Full approval/launch/lock/cancellation acceptance, concurrent bundle replacement and signed native service |
+| Arbitrary executable masquerades as an app | macOS bundle/identifier/signer/all-architecture signature binding and dynamic process validation | Full approval/launch/lock/cancellation acceptance, concurrent bundle replacement and signed native service |
 | Generic UI click commits unknown effect | Click/type/submit/upload handlers not enabled | Effect classification, value/recipient/submission evidence and signed native service |
-| File path replaced with symlink/hardlink | Component-wise no-follow handles, identity validation, hardlink rejection | Windows reparse/ADS/UNC qualification; third-party writer compare-and-replace race |
+| File path replaced with symlink/hardlink | Component-wise no-follow handles, identity validation, hardlink rejection | Third-party writer compare-and-replace race and filesystem crash acceptance |
 | File destroyed during replacement | Exclusive staging, flush, same-directory atomic replacement, encrypted backup | Filesystem crash/power-loss matrix and cross-volume export policy |
 | Unsafe Undo | Current content/hash or directory identity required; shared mutation lane; journaled consumption | Fault injection around consumption and restoration; user recovery UI for ambiguous Undo |
-| Arbitrary code escapes | Arbitrary host command tools disabled | Qualified Mac VM and Windows QEMU/WHPX backend, guest restrictions, artifact transfer |
+| Arbitrary code escapes | Arbitrary host command tools disabled | Qualified macOS VM backend, guest restrictions and artifact transfer |
 | Model/runtime tampering | Signed profile, digests, bounded admission, restricted process prototype | Immutable asset handoff, catalog rollback protection, bundled trusted root and platform runtime qualification |
 | Plaintext retained data | SQLCipher with no plaintext fallback; memory-only temp storage; encrypted staged rollback | Legacy file-recovery migration, key loss/recovery UX, encrypted export and backup retention |
 | Memory forgotten but recalled again | Derived-memory deletion, lineage exclusion, summary/context invalidation, active-run cancellation | Complete cache/vector lineage once those backends exist; secure deletion limits communicated |

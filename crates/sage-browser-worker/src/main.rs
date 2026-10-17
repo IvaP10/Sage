@@ -52,10 +52,6 @@ async fn run() -> HostResult<()> {
     match config.ipc_endpoint {
         #[cfg(unix)]
         IpcEndpoint::UnixSocket(path) => relay(tokio::net::UnixStream::connect(path).await?).await,
-        #[cfg(windows)]
-        IpcEndpoint::NamedPipe(name) => {
-            relay(tokio::net::windows::named_pipe::ClientOptions::new().open(name)?).await
-        }
     }
 }
 

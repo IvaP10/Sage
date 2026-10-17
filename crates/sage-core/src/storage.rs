@@ -2527,6 +2527,13 @@ impl LocalStore {
                 });
                 let stopped: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM control_scopes WHERE id=?1 AND stopped_at IS NOT NULL)", [task.control_scope().to_string()], |row| row.get(0))?;
                 if uncertain_action {
+                    // Receipt reconciliation can run after this recovery pass
+                    // and install a more precise outcome. Preserve that durable
+                    // result on later opens instead of replacing it with the
+                    // generic restart message and touching the task again.
+                    if task.status == TaskStatus::Interrupted && task.final_outcome.is_some() {
+                        continue;
+                    }
                     task.status = TaskStatus::Interrupted;
                     task.final_outcome = Some(
                         "Outcome uncertain after SAGE Core restarted while an action was in flight. Check its result before retrying.".into(),

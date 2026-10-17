@@ -95,13 +95,29 @@ jobs:
               "dist/macos/x86_64/Sage.app/Contents/Helpers/$helper" \
               -output "dist/macos/universal/Sage.app/Contents/Helpers/$helper"
           done
+          for worker in inference document; do
+            if [ "$worker" = inference ]; then bundle=SageInferenceWorker; else bundle=SageDocumentWorker; fi
+            helper="Contents/Helpers/$bundle.app/Contents"
+            mkdir -p "dist/macos/universal/Sage.app/$helper/MacOS"
+            cp "dist/macos/arm64/Sage.app/$helper/Info.plist" "dist/macos/universal/Sage.app/$helper/Info.plist"
+            lipo -create \
+              "dist/macos/arm64/Sage.app/$helper/MacOS/sage-$worker-worker" \
+              "dist/macos/x86_64/Sage.app/$helper/MacOS/sage-$worker-worker" \
+              -output "dist/macos/universal/Sage.app/$helper/MacOS/sage-$worker-worker"
+          done
           identity="${SAGE_MACOS_SIGN_IDENTITY:--}"
           if [ "$identity" = "-" ]; then
+            for bundle in SageInferenceWorker SageDocumentWorker; do
+              codesign --force --sign - --entitlements apps/macos/SageInferenceWorker.entitlements "dist/macos/universal/Sage.app/Contents/Helpers/$bundle.app"
+            done
             for helper in sage-core sage-browser-worker; do
               codesign --force --sign - "dist/macos/universal/Sage.app/Contents/Helpers/$helper"
             done
             codesign --force --sign - --entitlements apps/macos/Sage.entitlements dist/macos/universal/Sage.app
           else
+            for bundle in SageInferenceWorker SageDocumentWorker; do
+              codesign --force --timestamp --options runtime --entitlements apps/macos/SageInferenceWorker.entitlements --sign "$identity" "dist/macos/universal/Sage.app/Contents/Helpers/$bundle.app"
+            done
             for helper in sage-core sage-browser-worker; do
               codesign --force --timestamp --options runtime --sign "$identity" "dist/macos/universal/Sage.app/Contents/Helpers/$helper"
             done
@@ -135,43 +151,10 @@ jobs:
           path: dist/macos/Sage-1.0.1-macos-universal-preview.dmg
           if-no-files-found: error
 
-  windows:
-    name: Windows x64 installer
-    needs: qualification
-    runs-on: windows-2025
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@b4f984c1e7daae8e175614de3e73a8411a20333c # 1.89.0
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: 8.0.x
-      - name: Install build tools
-        shell: powershell
-        run: choco install protoc innosetup --no-progress -y
-      - name: Configure libclang for SQLCipher hooks
-        shell: pwsh
-        run: |
-          $sageLibclang = Join-Path ${env:ProgramFiles} 'LLVM\bin'
-          if (-not (Test-Path (Join-Path $sageLibclang 'libclang.dll'))) { throw 'LLVM libclang is required for SQLCipher pre-update bindings.' }
-          "LIBCLANG_PATH=$sageLibclang" >> $env:GITHUB_ENV
-      - name: Package unsigned preview installer
-        shell: pwsh
-        run: ./scripts/package-windows.ps1
-      - name: Verify installer exists
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "dist/windows/Sage-1.0.1-windows-x64-preview.exe")) { throw "installer missing" }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: Sage-windows-x64
-          path: dist/windows/Sage-1.0.1-windows-x64-preview.exe
-          if-no-files-found: error
-
   publish:
     name: Publish GitHub prerelease
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v1.0.1-preview.')
-    needs: [macos-universal, windows]
+    needs: [macos-universal]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -180,12 +163,8 @@ jobs:
         with:
           name: Sage-macos-universal
           path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: Sage-windows-x64
-          path: dist
       - name: Create checksums
-        run: sha256sum dist/Sage-1.0.1-macos-universal-preview.dmg dist/Sage-1.0.1-windows-x64-preview.exe > dist/SHA256SUMS.txt
+        run: sha256sum dist/Sage-1.0.1-macos-universal-preview.dmg > dist/SHA256SUMS.txt
       - name: Publish prerelease
         env:
           GH_TOKEN: ${{ github.token }}
@@ -193,9 +172,9 @@ jobs:
           cat > release-notes.md <<'EOF'
           ## Sage 1.0.1 preview
 
-          This is an explicitly unsigned preview release. The macOS DMG is ad-hoc signed and unnotarized; Gatekeeper may reject it. The Windows x64 EXE is unsigned and unverified on real Windows; SmartScreen may warn.
+          This is an explicitly unsigned macOS preview release. The DMG is ad-hoc signed and unnotarized; Gatekeeper may reject it.
 
-          Stable release remains gated on Developer ID notarization, Authenticode signing, a real cloud-provider test, and real Windows install/runtime acceptance. Do not put API keys in this repository or in GitHub Actions.
+          Stable release remains gated on Developer ID notarization, a real cloud-provider test, and installed macOS acceptance. Do not put API keys in this repository or in GitHub Actions.
           EOF
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release edit "${GITHUB_REF_NAME}" \
@@ -205,14 +184,12 @@ jobs:
               --prerelease
             gh release upload "${GITHUB_REF_NAME}" \
               dist/Sage-1.0.1-macos-universal-preview.dmg \
-              dist/Sage-1.0.1-windows-x64-preview.exe \
               dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
           else
             gh release create "${GITHUB_REF_NAME}" \
               dist/Sage-1.0.1-macos-universal-preview.dmg \
-              dist/Sage-1.0.1-windows-x64-preview.exe \
               dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Sage ${GITHUB_REF_NAME}" \

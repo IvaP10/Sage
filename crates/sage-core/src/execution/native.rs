@@ -108,6 +108,35 @@ impl NativeExecutor {
                     Ok(bytes)
                 })
                 .await?;
+                if let Some(format) = crate::document_worker_process::DocumentFormat::for_path(path)
+                {
+                    let source_bytes = bytes.len();
+                    let extraction = crate::document_worker_process::extract(format, bytes).await?;
+                    let section_count = extraction.sections.len();
+                    let text = extraction.render_text();
+                    return Ok(ExecutionReceipt {
+                        executor: self.name().into(),
+                        summary: format!(
+                            "extracted {section_count} located sections from a {} ({} source bytes){}",
+                            format.name(),
+                            source_bytes,
+                            if extraction.complete {
+                                ""
+                            } else {
+                                "; extraction is incomplete"
+                            }
+                        ),
+                        transient_data: json!({
+                            "text": text,
+                            "document_format": format,
+                            "source_bytes": source_bytes,
+                            "source_sha256": extraction.source_sha256,
+                            "section_count": section_count,
+                            "complete": extraction.complete,
+                        }),
+                        rollback: None,
+                    });
+                }
                 Ok(ExecutionReceipt {
                     executor: self.name().into(),
                     summary: format!("read {} bytes from {}", bytes.len(), path.display()),
@@ -134,6 +163,23 @@ impl NativeExecutor {
                     executor: self.name().into(),
                     summary: page.summary(),
                     transient_data: serde_json::to_value(page)?,
+                    rollback: None,
+                })
+            }
+            Action::SearchFiles {
+                root,
+                query,
+                max_results,
+            } => {
+                require_exact_file(capability, root)?;
+                let pinned = self.files.take(proposal, capability)?;
+                let report =
+                    super::search::inspect(Some(pinned), root.clone(), query.clone(), *max_results)
+                        .await?;
+                Ok(ExecutionReceipt {
+                    executor: self.name().into(),
+                    summary: report.summary(),
+                    transient_data: serde_json::to_value(report)?,
                     rollback: None,
                 })
             }
@@ -177,6 +223,384 @@ impl NativeExecutor {
                     summary: format!("wrote {} bytes to {}", content.len(), path.display()),
                     transient_data: json!({ "bytes_written": content.len() }),
                     rollback,
+                })
+            }
+            Action::CopyFile {
+                source,
+                destination,
+            } => {
+                require_exact_file_pair(capability, source, destination)?;
+                let (source_file, destination_file) = self.files.take_pair(proposal, capability)?;
+                let source_before: Option<crate::contracts::FileIdentity> = serde_json::from_str(
+                    proposal
+                        .metadata
+                        .get("file_source_precondition")
+                        .ok_or_else(|| {
+                            CoreError::CapabilityRejected(
+                                "Copy approval is missing its source identity".into(),
+                            )
+                        })?,
+                )?;
+                let source_before = source_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "Copy source must be an existing regular file".into(),
+                        )
+                    })?;
+                let destination_before: Option<crate::contracts::FileIdentity> =
+                    serde_json::from_str(proposal.metadata.get("file_precondition").ok_or_else(
+                        || {
+                            CoreError::CapabilityRejected(
+                                "Copy approval is missing its destination identity".into(),
+                            )
+                        },
+                    )?)?;
+                let source_parent = proposal
+                    .metadata
+                    .get("file_source_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy approval is missing its source parent identity".into(),
+                        )
+                    })?;
+                let destination_parent = proposal
+                    .metadata
+                    .get("file_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy approval is missing its destination parent identity".into(),
+                        )
+                    })?;
+                if source_file.snapshot_identity()?.as_ref() != Some(&source_before)
+                    || destination_before.is_some()
+                    || destination_file.snapshot_identity()?.is_some()
+                    || source_file.parent_identity()? != *source_parent
+                    || destination_file.parent_identity()? != *destination_parent
+                {
+                    return Err(CoreError::ApprovalRejected(
+                        "A copy source or destination changed after approval".into(),
+                    ));
+                }
+                let expected_sha256 = proposal
+                    .metadata
+                    .get("file_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy approval is missing its source content fingerprint".into(),
+                        )
+                    })?
+                    .clone();
+                let bytes = source_file.read(super::files::MAX_BYTES)?;
+                if format!("{:x}", Sha256::digest(&bytes)) != expected_sha256 {
+                    return Err(CoreError::ApprovalRejected(
+                        "Copy source content changed after approval".into(),
+                    ));
+                }
+                let rollback = RollbackPlan {
+                    action_id: proposal.id,
+                    operations: vec![RollbackOperation::RemoveCopiedFile {
+                        path: destination.to_string_lossy().into_owned(),
+                        expected_sha256: expected_sha256.clone(),
+                        parent_identity: destination_parent.clone(),
+                    }],
+                    expires_at: Utc::now() + Duration::hours(24),
+                };
+                self.store.save_rollback(proposal.task_id, &rollback)?;
+                destination_file.write(&bytes, false)?;
+                Ok(ExecutionReceipt {
+                    executor: self.name().into(),
+                    summary: format!(
+                        "copied {} bytes from {} to {}",
+                        bytes.len(),
+                        source.display(),
+                        destination.display()
+                    ),
+                    transient_data: json!({
+                        "bytes_written": bytes.len(),
+                        "sha256": expected_sha256,
+                    }),
+                    rollback: Some(rollback),
+                })
+            }
+            Action::MoveFile {
+                source,
+                destination,
+            } => {
+                require_exact_file_pair(capability, source, destination)?;
+                let (source_file, destination_file) = self.files.take_pair(proposal, capability)?;
+                let source_before: Option<crate::contracts::FileIdentity> = serde_json::from_str(
+                    proposal
+                        .metadata
+                        .get("file_source_precondition")
+                        .ok_or_else(|| {
+                            CoreError::CapabilityRejected(
+                                "Move approval is missing its source identity".into(),
+                            )
+                        })?,
+                )?;
+                let source_before = source_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "Move source must be an existing regular file".into(),
+                        )
+                    })?;
+                let destination_before: Option<crate::contracts::FileIdentity> =
+                    serde_json::from_str(proposal.metadata.get("file_precondition").ok_or_else(
+                        || {
+                            CoreError::CapabilityRejected(
+                                "Move approval is missing its destination identity".into(),
+                            )
+                        },
+                    )?)?;
+                let source_parent = proposal
+                    .metadata
+                    .get("file_source_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move approval is missing its source parent identity".into(),
+                        )
+                    })?;
+                let destination_parent = proposal
+                    .metadata
+                    .get("file_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move approval is missing its destination parent identity".into(),
+                        )
+                    })?;
+                if source_file.snapshot_identity()?.as_ref() != Some(&source_before)
+                    || destination_before.is_some()
+                    || destination_file.snapshot_identity()?.is_some()
+                    || source_file.parent_identity()? != *source_parent
+                    || destination_file.parent_identity()? != *destination_parent
+                {
+                    return Err(CoreError::ApprovalRejected(
+                        "A move source or destination changed after approval".into(),
+                    ));
+                }
+                let expected_sha256 = proposal
+                    .metadata
+                    .get("file_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move approval is missing its source content fingerprint".into(),
+                        )
+                    })?
+                    .clone();
+                if source_file.digest(super::files::MAX_BYTES)? != expected_sha256 {
+                    return Err(CoreError::ApprovalRejected(
+                        "Move source content changed after approval".into(),
+                    ));
+                }
+                let rollback = RollbackPlan {
+                    action_id: proposal.id,
+                    operations: vec![RollbackOperation::MoveFile {
+                        source: destination.to_string_lossy().into_owned(),
+                        destination: source.to_string_lossy().into_owned(),
+                        expected_identity: source_before.clone(),
+                        source_parent_identity: destination_parent.clone(),
+                        destination_parent_identity: source_parent.clone(),
+                        expected_sha256: expected_sha256.clone(),
+                    }],
+                    expires_at: Utc::now() + Duration::hours(24),
+                };
+                self.store.save_rollback(proposal.task_id, &rollback)?;
+                source_file.rename_no_replace_to(&destination_file)?;
+                Ok(ExecutionReceipt {
+                    executor: self.name().into(),
+                    summary: format!(
+                        "moved {} to {} without replacing an existing destination",
+                        source.display(),
+                        destination.display()
+                    ),
+                    transient_data: json!({
+                        "sha256": expected_sha256,
+                        "file_identity": source_before,
+                    }),
+                    rollback: Some(rollback),
+                })
+            }
+            Action::CompareFiles { first, second } => {
+                require_exact_file_pair(capability, first, second)?;
+                let (first_file, second_file) = self.files.take_pair(proposal, capability)?;
+                let first_before: Option<crate::contracts::FileIdentity> = serde_json::from_str(
+                    proposal
+                        .metadata
+                        .get("file_source_precondition")
+                        .ok_or_else(|| {
+                            CoreError::CapabilityRejected(
+                                "Comparison approval is missing the first file identity".into(),
+                            )
+                        })?,
+                )?;
+                let second_before: Option<crate::contracts::FileIdentity> = serde_json::from_str(
+                    proposal.metadata.get("file_precondition").ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Comparison approval is missing the second file identity".into(),
+                        )
+                    })?,
+                )?;
+                let first_before = first_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "First comparison target must be a regular file".into(),
+                        )
+                    })?;
+                let second_before = second_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "Second comparison target must be a regular file".into(),
+                        )
+                    })?;
+                let first_parent = proposal
+                    .metadata
+                    .get("file_source_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Comparison approval is missing the first parent identity".into(),
+                        )
+                    })?;
+                let second_parent = proposal
+                    .metadata
+                    .get("file_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Comparison approval is missing the second parent identity".into(),
+                        )
+                    })?;
+                if first_file.snapshot_identity()?.as_ref() != Some(&first_before)
+                    || second_file.snapshot_identity()?.as_ref() != Some(&second_before)
+                    || first_file.parent_identity()? != *first_parent
+                    || second_file.parent_identity()? != *second_parent
+                {
+                    return Err(CoreError::ApprovalRejected(
+                        "A comparison target changed after approval".into(),
+                    ));
+                }
+                let expected_first = proposal
+                    .metadata
+                    .get("file_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "First comparison fingerprint is missing".into(),
+                        )
+                    })?;
+                let expected_second = proposal
+                    .metadata
+                    .get("file_second_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Second comparison fingerprint is missing".into(),
+                        )
+                    })?;
+                let first_sha256 = first_file.digest(super::files::MAX_BYTES)?;
+                let second_sha256 = second_file.digest(super::files::MAX_BYTES)?;
+                if first_sha256 != *expected_first || second_sha256 != *expected_second {
+                    return Err(CoreError::ApprovalRejected(
+                        "A comparison file's content changed after approval".into(),
+                    ));
+                }
+                let identical = first_sha256 == second_sha256;
+                Ok(ExecutionReceipt {
+                    executor: self.name().into(),
+                    summary: format!(
+                        "compared {} and {}; identical={identical}",
+                        first.display(),
+                        second.display()
+                    ),
+                    transient_data: json!({
+                        "identical": identical,
+                        "first_sha256": first_sha256,
+                        "second_sha256": second_sha256,
+                    }),
+                    rollback: None,
+                })
+            }
+            Action::DeleteFile { path } => {
+                require_exact_file(capability, path)?;
+                let prepared = self.files.take(proposal, capability)?;
+                let before: Option<crate::contracts::FileIdentity> = serde_json::from_str(
+                    proposal.metadata.get("file_precondition").ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Delete approval is missing its file identity".into(),
+                        )
+                    })?,
+                )?;
+                let before = before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "Delete target must be an existing regular file".into(),
+                        )
+                    })?;
+                if prepared.snapshot_identity()?.as_ref() != Some(&before) {
+                    return Err(CoreError::ApprovalRejected(
+                        "Delete target identity changed after approval".into(),
+                    ));
+                }
+                let expected_parent_identity = proposal
+                    .metadata
+                    .get("file_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Delete approval is missing its parent identity".into(),
+                        )
+                    })?;
+                if &prepared.parent_identity()? != expected_parent_identity {
+                    return Err(CoreError::ApprovalRejected(
+                        "Delete parent directory changed after approval".into(),
+                    ));
+                }
+                let expected_sha256 = proposal
+                    .metadata
+                    .get("file_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Delete approval is missing its content fingerprint".into(),
+                        )
+                    })?
+                    .clone();
+                let backup = prepared.read(super::files::MAX_BYTES)?;
+                if format!("{:x}", Sha256::digest(&backup)) != expected_sha256 {
+                    return Err(CoreError::ApprovalRejected(
+                        "Delete target content changed after approval".into(),
+                    ));
+                }
+                let artifact_id = self.store.save_artifact(proposal.task_id, &backup)?;
+                let rollback = RollbackPlan {
+                    action_id: proposal.id,
+                    operations: vec![RollbackOperation::RestoreDeletedFile {
+                        artifact_id,
+                        destination: path.to_string_lossy().into_owned(),
+                        expected_sha256: expected_sha256.clone(),
+                        deleted_identity: before,
+                        deleted_parent_identity: expected_parent_identity.clone(),
+                    }],
+                    expires_at: Utc::now() + Duration::hours(24),
+                };
+                self.store.save_rollback(proposal.task_id, &rollback)?;
+                prepared.remove_verified(&expected_sha256)?;
+                Ok(ExecutionReceipt {
+                    executor: self.name().into(),
+                    summary: format!("deleted {} (undo available for 24 hours)", path.display()),
+                    transient_data: json!({ "deleted": true, "sha256": expected_sha256 }),
+                    rollback: Some(rollback),
                 })
             }
             Action::CreateFolder { path } => {
@@ -575,6 +999,26 @@ fn require_exact_file(capability: &CapabilityGrant, path: &Path) -> CoreResult<(
         CapabilityResource::File { canonical_path } if Path::new(canonical_path) == path => Ok(()),
         _ => Err(CoreError::CapabilityRejected(
             "filesystem capability does not match the exact action path".into(),
+        )),
+    }
+}
+
+fn require_exact_file_pair(
+    capability: &CapabilityGrant,
+    source: &Path,
+    destination: &Path,
+) -> CoreResult<()> {
+    match &capability.resource {
+        CapabilityResource::FilePair {
+            source: approved_source,
+            destination: approved_destination,
+        } if Path::new(approved_source) == source
+            && Path::new(approved_destination) == destination =>
+        {
+            Ok(())
+        }
+        _ => Err(CoreError::CapabilityRejected(
+            "filesystem capability does not match the exact source and destination".into(),
         )),
     }
 }

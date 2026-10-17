@@ -977,6 +977,7 @@ struct MainView: View {
 
     private var canSubmit: Bool {
         model.connectionState == .connected
+            && model.interactionModeReady
             && !model.isSubmitting
             && !model.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -1140,23 +1141,6 @@ private struct ApprovalView: View {
         .padding(26)
         .frame(width: 520)
     }
-}
-
-enum SageTheme {
-    static let canvas = Color(nsColor: .windowBackgroundColor)
-    static let sidebar = Color(nsColor: .underPageBackgroundColor)
-    static let card = Color(nsColor: .controlBackgroundColor).opacity(0.78)
-    static let inputFill = Color.primary.opacity(0.045)
-    static let inputFocusedFill = Color.primary.opacity(0.07)
-    static let hoverFill = Color.primary.opacity(0.055)
-    static let selectionFill = Color.primary.opacity(0.09)
-    static let userBubble = Color.primary.opacity(0.075)
-    static let stroke = Color.primary.opacity(0.075)
-    static let strongStroke = Color.primary.opacity(0.13)
-    static let accent = Color(red: 0.43, green: 0.48, blue: 0.98)
-    static let success = Color(red: 0.28, green: 0.76, blue: 0.46)
-    static let warning = Color(red: 0.93, green: 0.64, blue: 0.24)
-    static let danger = Color(red: 0.92, green: 0.35, blue: 0.36)
 }
 
 private struct SageSidebarButtonStyle: ButtonStyle {

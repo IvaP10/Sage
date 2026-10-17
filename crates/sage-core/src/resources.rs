@@ -141,6 +141,15 @@ impl ResourceResolver {
                 page_size: *page_size,
                 cursor: cursor.clone(),
             },
+            Action::SearchFiles {
+                root,
+                query,
+                max_results,
+            } => Action::SearchFiles {
+                root: self.resolve_path(root, false, true)?,
+                query: query.clone(),
+                max_results: *max_results,
+            },
             Action::WriteFile {
                 path,
                 content,
@@ -149,6 +158,17 @@ impl ResourceResolver {
                 path: self.resolve(path, true)?,
                 content: content.clone(),
                 overwrite: *overwrite,
+            },
+            Action::CopyFile {
+                source,
+                destination,
+            } => Action::CopyFile {
+                source: self.resolve(source, false)?,
+                destination: self.resolve(destination, true)?,
+            },
+            Action::CompareFiles { first, second } => Action::CompareFiles {
+                first: self.resolve(first, false)?,
+                second: self.resolve(second, false)?,
             },
             Action::MoveFile {
                 source,
@@ -324,58 +344,7 @@ pub(crate) fn validate_file_path(path: &Path) -> CoreResult<()> {
             "Filesystem paths must be absolute, without '..' or NUL".into(),
         ));
     }
-    #[cfg(windows)]
-    for part in path.components() {
-        match part {
-            Component::Prefix(prefix)
-                if !matches!(
-                    prefix.kind(),
-                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
-                ) =>
-            {
-                return Err(CoreError::InvalidAction(
-                    "Network shares and Windows device paths are unavailable to file tools".into(),
-                ));
-            }
-            Component::Normal(name) => {
-                let name = name.to_str().ok_or_else(|| {
-                    CoreError::InvalidAction("File name is not valid Unicode".into())
-                })?;
-                if !valid_windows_component(name) {
-                    return Err(CoreError::InvalidAction("Alternate streams, device names and ambiguous Windows file names are unavailable".into()));
-                }
-            }
-            _ => {}
-        }
-    }
     Ok(())
-}
-
-// Windows reserves these DOS device names even with extensions; superscript
-// 1/2/3 also name COM/LPT devices. Keep the lexical check testable on Unix CI.
-#[cfg(any(windows, test))]
-fn valid_windows_component(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let device = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(prefix).is_some_and(|n| {
-            matches!(
-                n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    });
-    !name.is_empty()
-        && !name.ends_with(['.', ' '])
-        && !device
-        && !name.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c))
 }
 
 fn target_resource(action: &Action) -> String {
@@ -387,21 +356,36 @@ fn target_resource(action: &Action) -> String {
         | Action::DeleteFile { path }
         | Action::CreateFolder { path }
         | Action::UploadFile { path, .. } => path.to_string_lossy().into_owned(),
-        Action::MoveFile {
+        Action::SearchFiles { root, .. } => root.to_string_lossy().into_owned(),
+        Action::CopyFile {
+            source,
+            destination,
+        }
+        | Action::MoveFile {
             source,
             destination,
         } => {
             format!("{} -> {}", source.display(), destination.display())
         }
+        Action::CompareFiles { first, second } => {
+            format!("{} vs {}", first.display(), second.display())
+        }
         Action::DownloadFile { destination, .. } => destination.to_string_lossy().into_owned(),
         Action::OpenApplication { application }
         | Action::SetApplicationControl { application, .. }
+        | Action::ActivateApplicationControl { application, .. }
         | Action::CloseApplication { application }
         | Action::ClickElement { application, .. }
         | Action::TypeText { application, .. }
         | Action::PressShortcut { application, .. }
         | Action::SendMessage { application, .. } => application.clone(),
         Action::NavigateUrl { url, .. } => url.clone(),
+        Action::SetBrowserControl { .. }
+        | Action::FillBrowserField { .. }
+        | Action::SelectBrowserOption { .. }
+        | Action::FollowBrowserLink { .. }
+        | Action::ActivateBrowserControl { .. }
+        | Action::ScrollBrowserPage { .. } => "paired browser".into(),
         Action::SubmitForm { origin, form_id } => format!("{origin}#{form_id}"),
         Action::RunCommand { program, .. } => program.clone(),
         Action::InstallApplication { source } => source.clone(),
@@ -469,43 +453,6 @@ mod v2_tests {
                 .unwrap(),
             crate::policy::PolicyDecision::Deny { .. }
         ));
-    }
-    #[test]
-    fn windows_device_stream_and_ambiguous_names_are_never_ordinary_files() {
-        for name in [
-            "CON",
-            "nul.txt",
-            "PRN.log",
-            "AUX",
-            "COM1.csv",
-            "LPT9",
-            "COM¹",
-            "LPT².txt",
-            "COM³.log",
-            "CONIN$",
-            "CONOUT$",
-            "NUL .txt",
-            "data:secret",
-            "trailing.",
-            "trailing ",
-            "wild*",
-            "wild?",
-            "line\nfeed",
-            "pipe|target",
-            "relative\\child",
-        ] {
-            assert!(!super::valid_windows_component(name), "{name}");
-        }
-        for name in [
-            "report.txt",
-            "COM10.txt",
-            "company",
-            "こんにちは.txt",
-            ".gitignore",
-            "project notes",
-        ] {
-            assert!(super::valid_windows_component(name), "{name}");
-        }
     }
     use super::*;
 
@@ -576,18 +523,5 @@ mod v2_tests {
         assert!(preview.resolve(&model, false).is_err());
         assert!(preview.resolve(&internal.join("new.db"), true).is_err());
         assert_eq!(preview.resolve(&ordinary, false).unwrap(), ordinary);
-    }
-    #[cfg(windows)]
-    #[test]
-    fn windows_device_network_and_alternate_stream_paths_are_rejected() {
-        for path in [
-            r"\\server\share\file",
-            r"\\.\C:\file",
-            r"C:\work\notes.txt:secret",
-            r"C:\work\NUL.txt",
-            r"C:\work\name.",
-        ] {
-            assert!(validate_file_path(Path::new(path)).is_err(), "{path}");
-        }
     }
 }

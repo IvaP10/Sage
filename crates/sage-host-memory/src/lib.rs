@@ -11,8 +11,7 @@ use std::io;
 /// Return bytes currently available for another Sage workload.
 ///
 /// On macOS this is the minimum of the current task's remaining dirty-memory
-/// limit, when set, and reclaimable host pages. Windows reports available
-/// physical memory. Linux reports `MemAvailable`, reduced by any visible
+/// limit, when set, and reclaimable host pages. Linux reports `MemAvailable`, reduced by any visible
 /// cgroup-v2 memory limit. Unsupported platforms fail closed.
 pub fn available_bytes() -> io::Result<u64> {
     let available = platform::available_bytes()?;
@@ -29,8 +28,6 @@ pub fn available_bytes() -> io::Result<u64> {
 enum CpuCounterSource {
     #[cfg(any(target_os = "macos", test))]
     Mach,
-    #[cfg(any(target_os = "windows", test))]
-    Windows,
     #[cfg(any(target_os = "linux", test))]
     Linux,
 }
@@ -59,15 +56,6 @@ impl CpuTimeSnapshot {
                 0,
                 0,
             ],
-            process_cpu,
-        }
-    }
-
-    #[cfg(any(target_os = "windows", test))]
-    fn windows(idle: u64, kernel: u64, user: u64, process_cpu: u64) -> Self {
-        Self {
-            source: CpuCounterSource::Windows,
-            counters: [idle, kernel, user, 0, 0, 0, 0, 0],
             process_cpu,
         }
     }
@@ -112,14 +100,6 @@ impl CpuTimeSnapshot {
                 let nice = delta_u32(self.counters[3], previous.counters[3]);
                 let total =
                     u128::from(user) + u128::from(system) + u128::from(idle) + u128::from(nice);
-                (total.checked_sub(u128::from(idle))?, total)
-            }
-            #[cfg(any(target_os = "windows", test))]
-            CpuCounterSource::Windows => {
-                let idle = self.counters[0].checked_sub(previous.counters[0])?;
-                let kernel = self.counters[1].checked_sub(previous.counters[1])?;
-                let user = self.counters[2].checked_sub(previous.counters[2])?;
-                let total = u128::from(kernel) + u128::from(user);
                 (total.checked_sub(u128::from(idle))?, total)
             }
             #[cfg(any(target_os = "linux", test))]
@@ -584,140 +564,6 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod platform {
-    use super::io;
-    use std::ffi::c_void;
-    use std::mem::size_of;
-
-    #[repr(C)]
-    struct MemoryStatusEx {
-        length: u32,
-        memory_load: u32,
-        total_physical: u64,
-        available_physical: u64,
-        total_page_file: u64,
-        available_page_file: u64,
-        total_virtual: u64,
-        available_virtual: u64,
-        available_extended_virtual: u64,
-    }
-
-    #[repr(C)]
-    struct FileTime {
-        low_date_time: u32,
-        high_date_time: u32,
-    }
-
-    impl FileTime {
-        fn ticks(&self) -> u64 {
-            (u64::from(self.high_date_time) << 32) | u64::from(self.low_date_time)
-        }
-    }
-
-    #[link(name = "Kernel32")]
-    unsafe extern "system" {
-        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
-        fn GetSystemTimes(
-            idle_time: *mut FileTime,
-            kernel_time: *mut FileTime,
-            user_time: *mut FileTime,
-        ) -> i32;
-        fn GetCurrentProcess() -> *mut c_void;
-        fn GetProcessTimes(
-            process: *mut c_void,
-            creation_time: *mut FileTime,
-            exit_time: *mut FileTime,
-            kernel_time: *mut FileTime,
-            user_time: *mut FileTime,
-        ) -> i32;
-    }
-
-    pub(super) fn available_bytes() -> io::Result<u64> {
-        let mut status = MemoryStatusEx {
-            length: u32::try_from(size_of::<MemoryStatusEx>())
-                .map_err(|_| io::Error::other("MEMORYSTATUSEX layout is too large"))?,
-            memory_load: 0,
-            total_physical: 0,
-            available_physical: 0,
-            total_page_file: 0,
-            available_page_file: 0,
-            total_virtual: 0,
-            available_virtual: 0,
-            available_extended_virtual: 0,
-        };
-
-        // SAFETY: `status` points to the initialized MEMORYSTATUSEX layout and
-        // its `length` field is set to the exact buffer size required by Win32.
-        let succeeded = unsafe { GlobalMemoryStatusEx(&mut status) };
-        if succeeded == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(status.available_physical)
-    }
-
-    pub(super) fn cpu_time_snapshot() -> io::Result<super::CpuTimeSnapshot> {
-        let mut idle = FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        };
-        let mut kernel = FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        };
-        let mut user = FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        };
-        // SAFETY: each pointer references an initialized FILETIME output value;
-        // GetSystemTimes only writes cumulative system CPU counters.
-        let succeeded = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
-        if succeeded == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut creation = FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        };
-        let mut exit = FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        };
-        let mut process_kernel = FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        };
-        let mut process_user = FileTime {
-            low_date_time: 0,
-            high_date_time: 0,
-        };
-        // SAFETY: GetCurrentProcess returns a pseudo-handle owned by the
-        // current process; GetProcessTimes writes four initialized FILETIMEs.
-        let succeeded = unsafe {
-            GetProcessTimes(
-                GetCurrentProcess(),
-                &mut creation,
-                &mut exit,
-                &mut process_kernel,
-                &mut process_user,
-            )
-        };
-        if succeeded == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let process_cpu = process_kernel
-            .ticks()
-            .checked_add(process_user.ticks())
-            .ok_or_else(|| io::Error::other("process CPU counter overflow"))?;
-        Ok(super::CpuTimeSnapshot::windows(
-            idle.ticks(),
-            kernel.ticks(),
-            user.ticks(),
-            process_cpu,
-        ))
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use super::io;
@@ -884,12 +730,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "windows",
-    target_os = "linux"
-)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
 mod platform {
     use super::io;
 
@@ -938,17 +779,8 @@ mod tests {
             Some(452)
         );
 
-        let before = super::CpuTimeSnapshot::windows(100, 400, 200, 50);
-        let after = super::CpuTimeSnapshot::windows(120, 480, 220, 60);
-        assert_eq!(after.busy_permille_since(before), Some(800));
-        assert_eq!(
-            after.busy_permille_excluding_process_since(before),
-            Some(700)
-        );
-
-        let same = super::CpuTimeSnapshot::windows(120, 500, 230, 60);
-        assert_eq!(same.busy_permille_since(same), None);
-        assert_eq!(same.busy_permille_excluding_process_since(same), None);
+        assert_eq!(after.busy_permille_since(after), None);
+        assert_eq!(after.busy_permille_excluding_process_since(after), None);
         assert_eq!(
             super::CpuTimeSnapshot::linux([1, 2, 3, 4, 5, 6, 7, 8], 1).busy_permille_since(before),
             None

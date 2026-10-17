@@ -38,6 +38,7 @@ hmac.workspace = true
 keyring.workspace = true
 prost.workspace = true
 reqwest.workspace = true
+rustix.workspace = true
 rusqlite.workspace = true
 sage-protocol = { path = "../sage-protocol" }
 sage-inference-protocol = { path = "../sage-inference-protocol" }
@@ -67,7 +68,3 @@ cap-fs-ext.workspace = true
 [dev-dependencies]
 ed25519-dalek.workspace = true
 tempfile.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-# Stable by-handle metadata without Rust's unstable windows_by_handle APIs.
-cap-primitives = "=3.4.6"

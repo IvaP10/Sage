@@ -3,30 +3,18 @@
 .vscode/
 
 # Rust
-/target/
+/target
 
 # Swift Package Manager / Xcode
-/apps/macos/.build/
+/apps/macos/.build
 /apps/macos/.swiftpm/
 /apps/macos/Package.resolved
 *.xcuserstate
 xcuserdata/
 
-# Visual Studio / .NET
-.vs/
-/apps/windows/**/bin/
-/apps/windows/**/obj/
-*.user
-*.suo
-
 # Native packages and generated release material
-/dist/
+/dist
 *.dmg
-*.msix
-*.msixbundle
-*.appinstaller
-*.pfx
-*.cer
 
 # Runtime data and credentials never belong in source
 *.db

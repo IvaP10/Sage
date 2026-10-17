@@ -29,7 +29,6 @@ nonisolated enum Sage_Ipc_V2_ClientKind: SwiftProtobuf.Enum, Swift.CaseIterable 
   typealias RawValue = Int
   case unspecified // = 0
   case macos // = 1
-  case windows // = 2
   case diagnostic // = 3
   case browser // = 4
   case UNRECOGNIZED(Int)
@@ -42,7 +41,6 @@ nonisolated enum Sage_Ipc_V2_ClientKind: SwiftProtobuf.Enum, Swift.CaseIterable 
     switch rawValue {
     case 0: self = .unspecified
     case 1: self = .macos
-    case 2: self = .windows
     case 3: self = .diagnostic
     case 4: self = .browser
     default: self = .UNRECOGNIZED(rawValue)
@@ -53,7 +51,6 @@ nonisolated enum Sage_Ipc_V2_ClientKind: SwiftProtobuf.Enum, Swift.CaseIterable 
     switch self {
     case .unspecified: return 0
     case .macos: return 1
-    case .windows: return 2
     case .diagnostic: return 3
     case .browser: return 4
     case .UNRECOGNIZED(let i): return i
@@ -64,7 +61,6 @@ nonisolated enum Sage_Ipc_V2_ClientKind: SwiftProtobuf.Enum, Swift.CaseIterable 
   static let allCases: [Sage_Ipc_V2_ClientKind] = [
     .unspecified,
     .macos,
-    .windows,
     .diagnostic,
     .browser,
   ]
@@ -1526,8 +1522,9 @@ nonisolated struct Sage_Ipc_V2_WorldModelState: Sendable {
   init() {}
 }
 
-/// User-triggered signed LAN discovery. The result contains candidate metadata
-/// only and cannot pair a device, create trust, or grant remote authority.
+/// User-triggered signed LAN discovery and separately negotiated pairing.
+/// Discovery yields candidate metadata only; only the typed pairing exchange
+/// can establish local identity trust, and that still grants no resource lease.
 nonisolated struct Sage_Ipc_V2_PeerCommand: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -2195,7 +2192,7 @@ nonisolated struct Sage_Ipc_V2_FilePair: Sendable {
 fileprivate nonisolated let _protobuf_package = "sage.ipc.v2"
 
 nonisolated extension Sage_Ipc_V2_ClientKind: SwiftProtobuf._ProtoNameProviding {
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0CLIENT_KIND_UNSPECIFIED\0\u{1}CLIENT_KIND_MACOS\0\u{1}CLIENT_KIND_WINDOWS\0\u{1}CLIENT_KIND_DIAGNOSTIC\0\u{1}CLIENT_KIND_BROWSER\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0CLIENT_KIND_UNSPECIFIED\0\u{1}CLIENT_KIND_MACOS\0\u{2}\u{2}CLIENT_KIND_DIAGNOSTIC\0\u{1}CLIENT_KIND_BROWSER\0")
 }
 
 nonisolated extension Sage_Ipc_V2_InputSource: SwiftProtobuf._ProtoNameProviding {

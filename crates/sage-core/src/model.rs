@@ -87,6 +87,13 @@ pub trait ModelProvider: Send + Sync {
     async fn create_plan(&self, context: PlanningContext) -> CoreResult<ActionGraph>;
     async fn replan(&self, context: ReplanContext) -> CoreResult<ActionGraph>;
 
+    /// Bytes that will be released to a remote provider for this turn. Remote
+    /// providers override this with their exact request body so the approval
+    /// digest covers the same payload sent on the wire.
+    fn data_release_payload(&self, context: &TurnContext) -> CoreResult<Vec<u8>> {
+        Ok(serde_json::to_vec(context)?)
+    }
+
     /// A nonempty destination is data-release scoped by the broker.
     fn data_destination(&self) -> CoreResult<Option<String>> {
         Ok(None)
@@ -115,6 +122,23 @@ pub trait ModelProvider: Send + Sync {
         _updates: tokio::sync::mpsc::Sender<String>,
     ) -> CoreResult<ModelTurn> {
         self.next_turn(context).await
+    }
+
+    /// Run the already approved external request. Remote providers must
+    /// consume these exact bytes; the default rejects remote providers that
+    /// have not implemented that contract.
+    async fn next_turn_stream_with_release_payload(
+        &self,
+        context: TurnContext,
+        updates: tokio::sync::mpsc::Sender<String>,
+        _approved_payload: Vec<u8>,
+    ) -> CoreResult<ModelTurn> {
+        if self.data_destination()?.is_some() {
+            return Err(CoreError::Model(
+                "Remote provider does not consume Core-approved request bytes".into(),
+            ));
+        }
+        self.next_turn_stream(context, updates).await
     }
 }
 

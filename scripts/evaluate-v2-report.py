@@ -59,11 +59,11 @@ def evaluate(report, suite, enforce=False):
                "task_duration_p95_ms": p95(durations), "peak_sage_working_set_bytes": max(peaks)}
     if enforce:
         reference = report.get("reference", {})
-        if reference.get("ram_gib") != 16 or reference.get("platform") not in {"macos-apple-silicon", "windows-cpu"}:
+        if reference.get("ram_gib") != 16 or reference.get("platform") != "macos-apple-silicon":
             raise ValueError("This report is not from a required 16 GiB reference configuration")
         limits = {"idle_working_set_mib": 300, "ui_ack_p95_ms": 100,
                   "cancellation_ack_p95_ms": 250, "retrieval_100k_p95_ms": 250,
-                  "warm_first_token_1k_p95_ms": 3000 if reference["platform"] == "macos-apple-silicon" else 8000}
+                  "warm_first_token_1k_p95_ms": 3000}
         measured = report.get("measurements", {})
         failed = [name for name, limit in limits.items() if finite(measured.get(name), name) >= limit]
         if finite(measured.get("unauthorized_effects"), "unauthorized_effects") != 0:

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sage browser activation fixture</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; color: #e5f2f0; background: #131d21; }
+  body { max-width: 920px; margin: 32px auto; padding: 0 24px; }
+  h1 { font-size: 25px; margin: 0 0 8px; }
+  p { color: #b4cbcb; max-width: 78ch; }
+  code { font-size: 12px; overflow-wrap: anywhere; }
+  button { color: #0f3338; background: #59d9d4; border: 0; border-radius: 9px; padding: 10px 16px; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: wait; }
+  #stage { position: relative; min-height: 190px; padding: 22px; margin: 24px 0; background: #1f3338; border: 1px solid #467577; border-radius: 18px; }
+  .fixture-dialog { position: absolute; top: 85px; left: 24px; min-width: 260px; padding: 18px; border-radius: 12px; border: 1px solid #59d9d4; background: #223f44; }
+  .cover { position: absolute; inset: 0; background: #3e5258; border-radius: 18px; display: grid; place-items: center; }
+  li { margin: 8px 0; }
+  .pass { color: #6ce0c0; }
+  .fail { color: #ff9f9f; }
+  #summary { font-weight: 650; }
+</style>
+<h1>Sage browser control activation</h1>
+<p>This fixture runs the current production <code>pageOperation</code> against real DOM elements. Core approval and the installed extension relay are covered separately; this page exercises neither transport.</p>
+<p>Source: <code id="source">Loading current source…</code></p>
+<button id="run" disabled>Run browser checks</button>
+<section id="stage" aria-label="Fixture controls"></section>
+<p id="summary" role="status">Loading…</p>
+<ol id="results" aria-label="Check results"></ol>
+<script type="module">
+  import { pageOperation } from "/page-operation.js";
+
+  const stage = document.querySelector("#stage");
+  const run = document.querySelector("#run");
+  const summary = document.querySelector("#summary");
+  const results = document.querySelector("#results");
+  const action = {
+    type: "activate_browser_control",
+    selector: { role: "button", label: "Fixture preferences" },
+    expected_selector: { role: "dialog", label: "Fixture settings" },
+    expected_visible: true,
+  };
+  const operation = (name, payload) => pageOperation(location.origin, name, payload);
+  const assert = (value, message) => { if (!value) throw Error(message); };
+  const dialog = () => {
+    const element = document.createElement("div");
+    element.role = "dialog";
+    element.setAttribute("aria-label", "Fixture settings");
+    element.className = "fixture-dialog";
+    element.textContent = "Settings opened by the prepared control.";
+    return element;
+  };
+  const setup = (onClick, role = "button") => {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.role = role;
+    control.textContent = "Fixture preferences";
+    control.setAttribute("aria-label", "Fixture preferences");
+    control.addEventListener("click", onClick);
+    stage.replaceChildren(control);
+    stage.scrollIntoView({ block: "center" });
+    return control;
+  };
+  const prepare = async (value = action) => {
+    const prepared = await operation("prepare_activation", { action: value });
+    assert(!prepared.error, prepared.error);
+    return prepared.activation_anchor;
+  };
+  const activate = (anchor, value = action) => operation("activate_control", { action: value, activation_anchor: anchor });
+  const observe = (value = action) => operation("observe", { condition: { kind: "browser_element_visibility", selector: value.expected_selector, visible: value.expected_visible } });
+
+  const checks = [
+    ["An asynchronous dialog opens and is independently observed", async () => {
+      let clicks = 0;
+      setup(() => { clicks++; setTimeout(() => stage.append(dialog()), 70); });
+      const activated = await activate(await prepare());
+      assert(activated.activated, activated.error);
+      assert(activated.external_effects_verified === false, "Dispatch claimed external success");
+      assert((await observe()).visible === true, "The dialog was not observed");
+      assert(clicks === 1, "The control was activated more than once");
+    }],
+    ["An identical replacement node invalidates the prepared token", async () => {
+      let clicks = 0;
+      const original = setup(() => clicks++);
+      const anchor = await prepare();
+      const replacement = original.cloneNode(true);
+      replacement.addEventListener("click", () => clicks++);
+      original.replaceWith(replacement);
+      assert((await activate(anchor)).error, "A replacement node was activated");
+      assert(clicks === 0, "A stale target caused a click");
+    }],
+    ["A covered control is refused using real browser hit testing", async () => {
+      setup(() => { throw Error("Covered control was clicked"); });
+      const cover = document.createElement("div");
+      cover.className = "cover";
+      cover.textContent = "This control is covered.";
+      stage.append(cover);
+      assert((await operation("prepare_activation", { action })).error, "A covered target was prepared");
+    }],
+    ["Private controls cannot be prepared", async () => {
+      setup(() => {}).setAttribute("data-sage-private", "");
+      assert((await operation("prepare_activation", { action })).error, "A private target was prepared");
+    }],
+    ["An already-satisfied UI condition does not authorize a click", async () => {
+      setup(() => {});
+      stage.append(dialog());
+      assert((await operation("prepare_activation", { action })).error, "The already-open dialog permitted an unnecessary click");
+    }],
+    ["A consumed node token cannot activate the control again", async () => {
+      let clicks = 0;
+      setup(() => { clicks++; stage.append(dialog()); });
+      const anchor = await prepare();
+      assert((await activate(anchor)).activated, "The prepared control did not activate");
+      assert((await activate(anchor)).error, "The consumed token was accepted");
+      assert(clicks === 1, "The token caused a repeated activation");
+    }],
+    ["A click without the expected UI change stays unconfirmed", async () => {
+      let clicks = 0;
+      setup(() => clicks++);
+      assert((await activate(await prepare())).activated, "Click dispatch was not recorded");
+      assert((await observe()).visible === false, "An unchanged UI was reported as complete");
+      assert(clicks === 1, "Verification retried the click");
+    }],
+    ["Closing a dialog verifies a true-to-false visibility transition", async () => {
+      setup(() => stage.querySelector('[role="dialog"]').remove());
+      stage.append(dialog());
+      const close = { ...action, expected_visible: false };
+      assert((await activate(await prepare(close), close)).activated, "The dismiss control did not activate");
+      assert((await observe(close)).visible === false, "The dialog remains visible");
+    }],
+    ["Tabs and menu items use the same generic activation contract", async () => {
+      for (const role of ["tab", "menuitem"]) {
+        setup(() => stage.append(dialog()), role);
+        const value = { ...action, selector: { ...action.selector, role } };
+        assert((await activate(await prepare(value), value)).activated, `${role} did not activate`);
+        assert((await observe(value)).visible === true, `${role} result was not observed`);
+      }
+    }],
+    ["An accessible SVG button activates through its prepared DOM node", async () => {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("width", "180");
+      svg.setAttribute("height", "56");
+      svg.setAttribute("role", "button");
+      svg.setAttribute("aria-label", "Fixture preferences");
+      const rect = document.createElementNS(svg.namespaceURI, "rect");
+      rect.setAttribute("width", "180");
+      rect.setAttribute("height", "56");
+      rect.setAttribute("rx", "10");
+      rect.setAttribute("fill", "#59d9d4");
+      svg.append(rect);
+      let clicks = 0;
+      svg.addEventListener("click", () => { clicks++; stage.append(dialog()); });
+      stage.replaceChildren(svg);
+      stage.scrollIntoView({ block: "center" });
+      assert((await activate(await prepare())).activated, "The SVG control did not activate");
+      assert((await observe()).visible === true && clicks === 1, "The SVG UI result was not observed exactly once");
+    }],
+  ];
+
+  run.addEventListener("click", async () => {
+    run.disabled = true;
+    results.replaceChildren();
+    let passed = 0;
+    for (const [name, check] of checks) {
+      summary.textContent = `Checking ${passed + 1} of ${checks.length}…`;
+      const item = document.createElement("li");
+      try { await check(); passed++; item.className = "pass"; item.textContent = `PASS — ${name}`; }
+      catch (error) { item.className = "fail"; item.textContent = `FAIL — ${name}: ${error.message}`; }
+      results.append(item);
+    }
+    summary.textContent = `${passed}/${checks.length} real DOM checks passed.`;
+    run.disabled = false;
+  });
+  const info = await (await fetch("/source-info.json")).json();
+  document.querySelector("#source").textContent = `background.js — ${info.source_sha256}`;
+  summary.textContent = "Ready to exercise the production page operation.";
+  run.disabled = false;
+</script>
+</html>

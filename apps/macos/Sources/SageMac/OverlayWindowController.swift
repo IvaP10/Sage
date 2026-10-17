@@ -1,42 +1,6 @@
 import AppKit
 import SwiftUI
 
-enum VoiceOverlayPhase {
-    case listening
-    case processing
-    case executing
-    case success
-    case error
-
-    var label: String {
-        switch self {
-        case .listening: "Listening…"
-        case .processing: "Understanding…"
-        case .executing: "Working…"
-        case .success: "Done"
-        case .error: "Something went wrong"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .listening: "waveform"
-        case .processing: "hourglass"
-        case .executing: "arrow.trianglehead.2.clockwise.rotate.90"
-        case .success: "checkmark"
-        case .error: "exclamationmark"
-        }
-    }
-
-    var hideDelay: Duration? {
-        switch self {
-        case .success: .milliseconds(1_500)
-        case .error: .milliseconds(2_500)
-        case .listening, .processing, .executing: nil
-        }
-    }
-}
-
 @MainActor
 final class OverlayWindowController {
     private var panel: NSPanel?
@@ -69,7 +33,7 @@ final class OverlayWindowController {
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 82),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 108),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -108,38 +72,174 @@ private struct OverlayView: View {
     @Bindable var status: OverlayStatus
 
     var body: some View {
-        HStack(spacing: 12) {
-            SageLogo(size: 32)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: status.phase.systemImage)
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(status.phase.label.replacingOccurrences(of: "…", with: ""))
-                        .font(.system(size: 10, weight: .semibold))
-                        .textCase(.uppercase)
-                        .tracking(0.55)
-                }
-                .foregroundStyle(.secondary)
-                Text(status.text)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 15)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(.regularMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.15), lineWidth: 1)
-                }
-        }
-        .padding(4)
+        SageNotificationView(phase: status.phase, text: status.text)
     }
 }
 
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
+}
+
+/// A short-lived, click-through overlay for a freshly grounded accessible
+/// control. The provider revalidates the same native target while it is shown.
+@MainActor
+final class ControlHighlightOverlayController {
+    private var panel: NSPanel?
+    private let status = ControlHighlightStatus()
+    private var refreshTask: Task<Void, Never>?
+
+    func show(
+        accessibilityFrame: CGRect,
+        label: String,
+        refresh: @escaping @MainActor () async -> CGRect?
+    ) {
+        refreshTask?.cancel()
+        guard present(accessibilityFrame: accessibilityFrame, label: label) else {
+            hide()
+            return
+        }
+        let deadline = ContinuousClock.now + .seconds(12)
+        refreshTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled, ContinuousClock.now < deadline {
+                guard let self else { return }
+                let frame = await refresh()
+                guard !Task.isCancelled else { return }
+                guard let frame else {
+                    self.hide()
+                    return
+                }
+                guard self.present(accessibilityFrame: frame, label: label) else {
+                    self.hide()
+                    return
+                }
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    return
+                }
+            }
+            self?.hide()
+        }
+    }
+
+    func hide() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        panel?.orderOut(nil)
+    }
+
+    private func present(accessibilityFrame: CGRect, label: String) -> Bool {
+        guard accessibilityFrame.minX.isFinite, accessibilityFrame.minY.isFinite,
+              accessibilityFrame.width.isFinite, accessibilityFrame.height.isFinite,
+              accessibilityFrame.width > 0, accessibilityFrame.height > 0,
+              let mainScreen = NSScreen.main else { return false }
+        let targetFrame = CGRect(
+            x: mainScreen.frame.minX + accessibilityFrame.minX,
+            y: mainScreen.frame.maxY - accessibilityFrame.maxY,
+            width: accessibilityFrame.width,
+            height: accessibilityFrame.height
+        )
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(targetFrame) }) ?? NSScreen.main else {
+            return false
+        }
+        let visibleTarget = targetFrame.intersection(screen.frame)
+        guard !visibleTarget.isNull, visibleTarget.width > 0, visibleTarget.height > 0 else { return false }
+
+        let visible = screen.visibleFrame
+        let panelWidth = min(
+            visible.width,
+            max(visibleTarget.width + 16, min(360, CGFloat(min(label.count, 44)) * 7 + 28))
+        )
+        let panelHeight = min(visible.height, visibleTarget.height + 48)
+        let proposed = CGRect(
+            x: visibleTarget.midX - panelWidth / 2,
+            y: visibleTarget.minY - 8,
+            width: panelWidth,
+            height: panelHeight
+        )
+        let frame = CGRect(
+            x: min(max(proposed.minX, visible.minX), visible.maxX - proposed.width),
+            y: min(max(proposed.minY, visible.minY), visible.maxY - proposed.height),
+            width: proposed.width,
+            height: proposed.height
+        )
+        let localTarget = CGRect(
+            x: visibleTarget.minX - frame.minX,
+            y: frame.maxY - visibleTarget.maxY,
+            width: visibleTarget.width,
+            height: visibleTarget.height
+        )
+        let displayLabel = String(label.prefix(128))
+        let changed = panel?.frame != frame
+            || status.targetFrame != localTarget
+            || status.label != displayLabel
+        status.label = displayLabel
+        status.targetFrame = localTarget
+        status.panelSize = frame.size
+        let panel = panel ?? makePanel()
+        if changed { panel.setFrame(frame, display: true) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
+        return true
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(
+            contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        panel.sharingType = .none
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = NSHostingView(rootView: ControlHighlightView(status: status))
+        self.panel = panel
+        return panel
+    }
+}
+
+@MainActor
+@Observable
+private final class ControlHighlightStatus {
+    var label = ""
+    var targetFrame = CGRect.zero
+    var panelSize = CGSize.zero
+}
+
+private struct ControlHighlightView: View {
+    @Bindable var status: ControlHighlightStatus
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(SageTheme.glassAccent.opacity(0.08))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(SageTheme.glassAccent, lineWidth: 3)
+                        .shadow(color: SageTheme.glassAccent.opacity(0.65), radius: 8)
+                }
+                .frame(width: status.targetFrame.width, height: status.targetFrame.height)
+                .offset(x: status.targetFrame.minX, y: status.targetFrame.minY)
+
+            Text(status.label)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(SageTheme.glassInk)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(SageTheme.glassAccent, in: Capsule())
+                .position(
+                    x: min(max(status.targetFrame.midX, 72), max(72, status.panelSize.width - 72)),
+                    y: max(15, status.targetFrame.minY - 13)
+                )
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
 }

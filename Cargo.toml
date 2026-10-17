@@ -13,6 +13,7 @@ members = [
   "crates/sage-metal",
   "crates/sage-browser-worker",
   "crates/sage-inference-worker",
+  "crates/sage-document-worker",
   "crates/sage-inference-protocol",
   "crates/sage-upnp-av",
   "crates/sage-peer",
@@ -35,11 +36,12 @@ chrono = { version = "0.4", features = ["serde"] }
 directories = "6.0"
 getrandom = "0.3"
 libc = "0.2"
+rustix = { version = "1.1.4", features = ["fs"] }
 hmac = "0.12"
-keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native"] }
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
 prost = "0.14"
 prost-build = "0.14"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl", "chrono", "uuid", "preupdate_hook"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -56,6 +58,10 @@ uuid = { version = "1.18", features = ["serde", "v4"] }
 url = "=2.5.0"
 zeroize = { version = "1.8", features = ["derive"] }
 notify = "8.2"
+calamine = "=0.36.1"
+pdf-extract = "=0.12.1"
+quick-xml = "=0.42.0"
+zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 
 cap-std = "=3.4.5"
 cap-fs-ext = "=3.4.5"

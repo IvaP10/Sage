@@ -2,7 +2,6 @@
 """Register Sage's native messaging host for one explicitly selected extension."""
 import argparse
 import json
-import os
 from pathlib import Path
 import platform
 import re
@@ -17,11 +16,8 @@ executable = args.executable.resolve(strict=True)
 if platform.system() == "Darwin":
     data = Path.home() / "Library/Application Support/Sage"
     roots = [Path.home() / "Library/Application Support" / name / "NativeMessagingHosts" for name in ["Google/Chrome", "Microsoft Edge", "BraveSoftware/Brave-Browser"]]
-elif platform.system() == "Windows":
-    data = Path(os.environ["LOCALAPPDATA"]) / "Sage"
-    roots = []
 else:
-    parser.error("This installer supports macOS and Windows")
+    parser.error("This installer supports macOS only")
 data.mkdir(parents=True, exist_ok=True)
 manifest = {"name": "com.ivanpadeliya.sage.browser", "description": "Sage local browser adapter", "path": str(executable), "type": "stdio", "allowed_origins": [f"chrome-extension://{args.extension_id}/"]}
 host = data / "browser-host.json"
@@ -32,9 +28,4 @@ for root in roots:
     destination = root / "com.ivanpadeliya.sage.browser.json"
     destination.write_text(host.read_text())
     destination.chmod(0o600)
-if platform.system() == "Windows":
-    import winreg
-    for browser in [r"Google\Chrome", r"Microsoft\Edge"]:
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\{browser}\NativeMessagingHosts\com.ivanpadeliya.sage.browser") as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(host))
 print("Registered the selected extension. Open Sage, then click its browser companion on the tab to pair.")

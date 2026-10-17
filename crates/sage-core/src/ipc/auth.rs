@@ -36,9 +36,6 @@ impl IpcAuthenticator {
             Ok(sage_protocol::sage::ipc::v2::ClientKind::Macos) if cfg!(target_os = "macos") => {
                 Ok(&self.secret)
             }
-            Ok(sage_protocol::sage::ipc::v2::ClientKind::Windows) if cfg!(windows) => {
-                Ok(&self.secret)
-            }
             #[cfg(test)]
             Ok(sage_protocol::sage::ipc::v2::ClientKind::Macos) => Ok(&self.secret),
             _ => Err(CoreError::AuthenticationFailed),
@@ -232,6 +229,20 @@ fn update_feature_transcript(mac: &mut HmacSha256, features: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_native_client_cannot_authenticate_with_the_root_secret() {
+        let authenticator = IpcAuthenticator::new(SecretBytes::new(vec![7; 32]));
+        // Wire value 2 is reserved, so an old native client cannot claim a new role.
+        assert!(sage_protocol::sage::ipc::v2::ClientKind::try_from(2).is_err());
+        let proof = authentication_proof(&[7; 32], &[1; 32], &[2; 32], 2, 2, "1.0.1").unwrap();
+        assert!(
+            authenticator
+                .verify(&[1; 32], &[2; 32], 2, 2, "1.0.1", &proof)
+                .is_err()
+        );
+        assert!(authenticator.server_proof(2, &proof, "retired").is_err());
+    }
 
     #[test]
     fn proof_is_bound_to_client_and_protocol() {

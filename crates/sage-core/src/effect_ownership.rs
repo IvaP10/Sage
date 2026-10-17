@@ -69,6 +69,16 @@ impl Footprint {
                 add(namespace_key(path), Access::Exclusive);
             }
             (
+                Action::SearchFiles { root, .. },
+                PreparedTarget::File {
+                    path: prepared_path,
+                    before,
+                },
+            ) if root == prepared_path => {
+                add(file_key(root, before.as_ref()), Access::Shared);
+                add(namespace_key(root), Access::Exclusive);
+            }
+            (
                 Action::WriteFile { path, .. },
                 PreparedTarget::File {
                     path: prepared_path,
@@ -91,6 +101,70 @@ impl Footprint {
                 add(add_parent_namespace(path)?, Access::Shared);
             }
             (
+                Action::DeleteFile { path },
+                PreparedTarget::File {
+                    path: prepared_path,
+                    before,
+                },
+            ) if path == prepared_path => {
+                add(file_key(path, before.as_ref()), Access::Exclusive);
+                add(add_parent_namespace(path)?, Access::Shared);
+            }
+            (
+                Action::CopyFile {
+                    source,
+                    destination,
+                },
+                PreparedTarget::FilePair {
+                    source: prepared_source,
+                    destination: prepared_destination,
+                    source_before,
+                    destination_before,
+                    ..
+                },
+            ) if source == prepared_source && destination == prepared_destination => {
+                add(file_key(source, Some(source_before)), Access::Shared);
+                add(
+                    file_key(destination, destination_before.as_ref()),
+                    Access::Exclusive,
+                );
+                add(add_parent_namespace(destination)?, Access::Shared);
+            }
+            (
+                Action::MoveFile {
+                    source,
+                    destination,
+                },
+                PreparedTarget::FilePair {
+                    source: prepared_source,
+                    destination: prepared_destination,
+                    source_before,
+                    destination_before,
+                    ..
+                },
+            ) if source == prepared_source && destination == prepared_destination => {
+                add(file_key(source, Some(source_before)), Access::Exclusive);
+                add(
+                    file_key(destination, destination_before.as_ref()),
+                    Access::Exclusive,
+                );
+                add(add_parent_namespace(source)?, Access::Shared);
+                add(add_parent_namespace(destination)?, Access::Shared);
+            }
+            (
+                Action::CompareFiles { first, second },
+                PreparedTarget::FilePair {
+                    source: prepared_first,
+                    destination: prepared_second,
+                    source_before,
+                    destination_before: Some(second_before),
+                    ..
+                },
+            ) if first == prepared_first && second == prepared_second => {
+                add(file_key(first, Some(source_before)), Access::Shared);
+                add(file_key(second, Some(second_before)), Access::Shared);
+            }
+            (
                 Action::FetchPublic {
                     url: requested_url, ..
                 },
@@ -109,15 +183,31 @@ impl Footprint {
                     Access::Shared,
                 );
             }
-            (Action::OpenApplication { application }, PreparedTarget::Application { identity })
-                if application == &identity.identifier =>
-            {
+            (
+                Action::OpenApplication { application }
+                | Action::SetApplicationControl { application, .. }
+                | Action::ActivateApplicationControl { application, .. }
+                | Action::TypeText { application, .. },
+                PreparedTarget::Application { identity },
+            ) if application == &identity.identifier => {
                 add(
                     format!("application:{}", identity.identifier),
                     Access::Exclusive,
                 );
+                // These operations depend on or change the shared foreground.
+                // Different application identities do not make them compatible.
+                add("desktop:foreground".into(), Access::Exclusive);
             }
-            (Action::NavigateUrl { .. }, PreparedTarget::Browser { document }) => {
+            (
+                Action::NavigateUrl { .. }
+                | Action::FollowBrowserLink { .. }
+                | Action::ActivateBrowserControl { .. }
+                | Action::SetBrowserControl { .. }
+                | Action::FillBrowserField { .. }
+                | Action::SelectBrowserOption { .. }
+                | Action::ScrollBrowserPage { .. },
+                PreparedTarget::Browser { document },
+            ) => {
                 add(
                     format!("browser:{}:{}", document.window_id, document.tab_id),
                     Access::Exclusive,
@@ -340,8 +430,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_activation_serializes_the_desktop_across_different_apps() {
+        let arbiter = EffectArbiter::default();
+        let mut first_target = crate::preparation::tests::target();
+        first_target.identifier = "com.example.First".into();
+        let mut second_target = first_target.clone();
+        second_target.identifier = "com.example.Second".into();
+        let first = prepared(
+            Action::OpenApplication {
+                application: first_target.identifier.clone(),
+            },
+            PreparedTarget::Application {
+                identity: first_target,
+            },
+            &[Effect::ControlApplication],
+        );
+        let selector = crate::domain::ElementSelector {
+            role: Some("button".into()),
+            label: Some("Preferences".into()),
+            automation_id: None,
+            browser_selector: None,
+        };
+        let second = prepared(
+            Action::ActivateApplicationControl {
+                application: second_target.identifier.clone(),
+                selector: selector.clone(),
+                expected_selector: selector,
+                expected_visible: false,
+            },
+            PreparedTarget::Application {
+                identity: second_target,
+            },
+            &[Effect::ControlApplication],
+        );
+        let lease = arbiter.acquire_action(&first).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), arbiter.acquire_action(&second))
+                .await
+                .is_err()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let independent = write(&directory.path().join("report.txt"), false);
+        let independent_lease = tokio::time::timeout(
+            Duration::from_millis(100),
+            arbiter.acquire_action(&independent),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(independent_lease);
+        drop(lease);
+        tokio::time::timeout(Duration::from_millis(100), arbiter.acquire_action(&second))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn disjoint_file_creations_overlap_but_directory_listing_waits() {
-        let directory = PathBuf::from(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let directory = PathBuf::from("/work");
         let first = write(&directory.join("a.txt"), false);
         let second = write(&directory.join("b.txt"), false);
         let list = listing(&directory);
@@ -367,7 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_file_read_waits_for_write_and_disjoint_read_does_not() {
-        let directory = PathBuf::from(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let directory = PathBuf::from("/work");
         let existing = directory.join("shared.txt");
         let writer = write(&existing, true);
         let reader = prepared(
@@ -425,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn aliases_with_the_same_verified_file_identity_share_one_lock() {
-        let directory = PathBuf::from(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let directory = PathBuf::from("/work");
         let writer_path = directory.join("Shared.txt");
         let alias_path = directory.join("SHARED.txt");
         let writer = write(&writer_path, true);
@@ -462,11 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn exclusive_compensation_fences_all_action_dispatch() {
-        let path = PathBuf::from(if cfg!(windows) {
-            r"C:\work\a.txt"
-        } else {
-            "/work/a.txt"
-        });
+        let path = PathBuf::from("/work/a.txt");
         let action = write(&path, true);
         let arbiter = EffectArbiter::default();
         let exclusive = arbiter.acquire_exclusive().await;

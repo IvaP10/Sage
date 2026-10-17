@@ -1,7 +1,10 @@
+import CoreGraphics
 import SwiftUI
 
 struct SettingsView: View {
     @Bindable var model: AppModel
+    @AppStorage("screenTextObservationEnabled") private var screenTextObservationEnabled = false
+    @AppStorage("excludedScreenObservationApps") private var excludedScreenObservationApps = ""
     @State private var wakePhraseDraft = "Hey Sage"
     @FocusState private var focusedField: Field?
 
@@ -19,7 +22,11 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     connectionCard
                     localInferenceCard
+                    screenObservationCard
+                    interactionModeCard
                     voiceCard
+                    companionCard
+                    dictationCard
                     MemorySettingsView(model: model)
                     WorkflowSettingsView(model: model)
                     permissionsCard
@@ -85,6 +92,82 @@ struct SettingsView: View {
         }
     }
 
+    private var interactionModeCard: some View {
+        SettingsCard(
+            title: "Interaction mode",
+            systemImage: "hand.point.up.left"
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("Mode", selection: Binding(
+                    get: { model.interactionMode },
+                    set: { model.setInteractionMode($0) }
+                )) {
+                    ForEach(SageInteractionMode.allCases) { mode in
+                        Text(mode.label).tag(mode.rawValue)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityLabel("Sage interaction mode")
+
+                if let mode = SageInteractionMode(rawValue: model.interactionMode) {
+                    Text(mode.description)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                StatusRow(
+                    title: "Core policy",
+                    value: model.interactionModeStatus,
+                    positive: model.interactionModeReady
+                )
+                Text("Changing mode never adds permissions. Assist and Autonomous continue to use the same task scopes, approvals, and verification.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var screenObservationCard: some View {
+        SettingsCard(
+            title: "Screen context",
+            systemImage: "viewfinder"
+        ) {
+            Toggle(
+                "Use local OCR when I ask about my screen",
+                isOn: $screenTextObservationEnabled
+            )
+            .accessibilityLabel("Use local OCR for explicit screen questions")
+
+            Text("When enabled, Sage captures one unambiguous window from the foreground app only for an explicit screen question, then reads its text on this Mac. Accessibility and Screen Recording access are required. Images are not saved. Screen text is untrusted context; any hosted model request still follows its separate approval.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Exclude apps from context observation")
+                .font(.system(size: 12, weight: .medium))
+            TextEditor(text: $excludedScreenObservationApps)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(height: 78)
+                .padding(5)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityLabel("Excluded app identifiers")
+            Text("Enter exact macOS bundle IDs, separated by commas or new lines. An excluded foreground app suppresses selection, control, OCR, and paired-page context.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !ScreenObservationExclusionPolicy.isValidConfiguration(excludedScreenObservationApps) {
+                Text("Exclusions are malformed or exceed the limit, so foreground context is paused until this list is corrected.")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("macOS may ask you to allow Screen Recording. Restart Sage if capture does not become available after granting access.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var voiceCard: some View {
         SettingsCard(
             title: "Voice",
@@ -100,6 +183,23 @@ struct SettingsView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                 }
+
+                Toggle("Speak responses to voice requests", isOn: Binding(
+                    get: { model.spokenRepliesEnabled },
+                    set: { enabled in model.setSpokenRepliesEnabled(enabled) }
+                ))
+                .toggleStyle(.switch)
+
+                Picker("Voice", selection: Binding(
+                    get: { model.speechVoicePreference },
+                    set: { identifier in model.setSpeechVoice(identifier) }
+                )) {
+                    ForEach(SpeechVoiceOption.available) { voice in
+                        Text(voice.label).tag(voice.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(!model.spokenRepliesEnabled)
 
                 if model.isSpeaking {
                     HStack(spacing: 8) {
@@ -137,6 +237,65 @@ struct SettingsView: View {
         }
     }
 
+    private var companionCard: some View {
+        SettingsCard(
+            title: "Desktop companion",
+            systemImage: "keyboard"
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                StatusRow(
+                    title: "Global shortcut",
+                    value: model.companionShortcutStatus,
+                    positive: model.companionShortcutStatus.contains("Unavailable") ? false : nil
+                )
+                Picker("Preferred shortcut", selection: Binding(
+                    get: { model.companionShortcutPreference },
+                    set: { model.setCompanionShortcutPreference($0) }
+                )) {
+                    ForEach(GlobalShortcutController.availableChoices) { choice in
+                        Text(choice.label).tag(choice.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityLabel("Preferred global shortcut")
+                Text("Sage tries the remaining shortcuts if another app already owns your preferred combination.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var dictationCard: some View {
+        SettingsCard(
+            title: "Universal dictation",
+            systemImage: "text.cursor"
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                StatusRow(title: "Status", value: model.dictationStatus, positive: nil)
+                StatusRow(
+                    title: "Shortcut",
+                    value: model.dictationShortcutStatus,
+                    positive: model.dictationShortcutStatus.contains("Unavailable") ? false : nil
+                )
+                Picker("Preferred dictation shortcut", selection: Binding(
+                    get: { model.dictationShortcutPreference },
+                    set: { model.setDictationShortcutPreference($0) }
+                )) {
+                    ForEach(GlobalShortcutController.dictationChoices) { choice in
+                        Text(choice.label).tag(choice.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityLabel("Preferred universal dictation shortcut")
+                Text("Dictation uses on-device speech recognition. Sage inserts only into a supported focused text field and refuses password fields or changed focus.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     private var permissionsCard: some View {
         SettingsCard(
             title: "Permissions",
@@ -162,8 +321,14 @@ struct SettingsView: View {
             Divider()
             StatusRow(
                 title: "Accessibility",
-                value: "On demand",
-                positive: nil
+                value: AccessibilityDictationTarget.isAccessibilityTrusted ? "Allowed" : "Not granted",
+                positive: AccessibilityDictationTarget.isAccessibilityTrusted
+            )
+            Divider()
+            StatusRow(
+                title: "Screen Recording",
+                value: CGPreflightScreenCaptureAccess() ? "Allowed" : "Not granted",
+                positive: CGPreflightScreenCaptureAccess()
             )
         }
     }

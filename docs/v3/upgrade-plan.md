@@ -1,13 +1,13 @@
 # Native runtime rebuild plan
 
-This checklist tracks the runtime rebuild against the current [Sage architecture](../architecture.md), including migration gates and sixteen acceptance capabilities. It describes the target and current evidence; it does not claim production qualification. Implementation progress belongs in the [ledger](implementation-ledger.md).
+This checklist tracks the runtime rebuild against the current [Sage architecture](../architecture.md), including migration gates and sixteen acceptance capabilities. It describes the target and current evidence; it does not claim production qualification. Current platform scope is macOS only; Windows code and release jobs have been removed, and Windows items below are historical/deferred. Implementation progress belongs in the [ledger](implementation-ledger.md).
 
 ## Checkpoint: 3 October
 
 The first implementation pass improves native presentation and several execution bottlenecks. It does **not** complete the target architecture or qualify the product for production.
 
 - macOS: searchable pinned/recent chats, separate conversation and collapsible activity, streamed replies, factual action progress, connection/review visibility, setup guidance, and a debounced single-flight refresh lane. Streaming renders at bounded intervals. Final stored replies take precedence over unfinished prefixes.
-- Windows: matching conversation/activity layout, stable row identities, search and keyboard controls, selected-folder indication/removal, connection/model state, batched streaming updates and single-flight snapshot refresh. These changes still require a Windows build and live acceptance.
+- Windows work was previously recorded for matching conversation/activity layout, stable row identities, search, keyboard controls, streaming updates and snapshot refresh. It is outside the current platform scope.
 - IPC: a single outbound transport owner, FIFO sequences, separate regular/control admission budgets, byte/count accounting including in-flight writes, and a five-second queue/write deadline. Socket backpressure does not block inbound Stop admission. A timed-out/overloaded peer is disconnected; this is not proof that an already dispatched OS effect stopped.
 - Reasoning: one answer, one ordinary action, or up to eight independent read actions per model turn. Local and compatible providers use the same parser rules. Mutations, questions, app actions and dependent reads cannot share a batch. Execution remains sequential and each action passes its own authorization and verification. This saves model turns; it is not parallel OS execution or a measured end-to-end latency claim.
 - Task graphs: later turns retain dependencies on previous verified actions so captured successful traces preserve causal ordering. This does not add result bindings or turn literal traces into the proposed procedure IR.
@@ -26,7 +26,7 @@ The first implementation pass improves native presentation and several execution
 | P1.2 procedures | Cross-turn ordering preserved | Typed value bindings, obligation ledger, resource conflicts/leases, replay on changed data, safe independent parallel execution |
 | P1.3 perception | Scoped directory discovery retained | Isolated scoped AX/UIA/DOM observations and semantic effects; freshness/target epochs, real native tasks and wrong-window tests |
 | P1.4 coding environments | Unsupported host execution remains disabled | Qualified isolated task environment, brokered import/export, quotas, persistent artifacts and real edit/build/debug flows |
-| P1.5 voice/UI | Native presentation and refresh changes; Mac build and limited live UI checks | Hardware voice/Stop/device-change tests; Windows voice and native build; paged history, large sessions and energy measurements |
+| P1.5 voice/UI | Native presentation and refresh changes; Mac build and limited live UI checks | Hardware voice/Stop/device-change tests; paged history, large sessions and energy measurements |
 | P2.1 background | Due queue and transient dirty-root retry | Durable watcher catch-up, bounded watch admission, lock/sleep/restart/clock/DST policy and live delivery |
 | P2.2 memory | Lookup/filter/collision fixes | Scoped hybrid retrieval at 100k records, evidence graph, purpose retention and reviewed portable procedure migration |
 | P2.3 adaptive services | Not implemented | Bounded speculation, calibrated routing/observation and attenuated specialists; quality/energy/tail-latency ablations |
@@ -57,7 +57,7 @@ These are acceptance items, not enabled feature announcements. Each must meet th
 
 ## Verification and local build
 
-See the [macOS accessibility capture](evidence/2026-10-03-native-runtime-upgrade/macos-live-accessibility.txt), [macOS preview image](evidence/2026-10-03-native-runtime-upgrade/macos-live-preview.png) and [Windows source check](evidence/2026-10-03-native-runtime-upgrade/windows-source-check.txt). Tests, source checks, native compilation and live interactions are separate evidence layers.
+See the [macOS accessibility capture](evidence/2026-10-03-native-runtime-upgrade/macos-live-accessibility.txt) and [macOS preview image](evidence/2026-10-03-native-runtime-upgrade/macos-live-preview.png). The older Windows source check is retained as historical evidence. Tests, source checks, native compilation and live interactions are separate evidence layers.
 
 The installed macOS 27 SDK requires a SwiftUI macro plugin absent from this machine's Command Line Tools. The available 26.5 SDK builds the current application:
 
@@ -67,4 +67,4 @@ swift build --package-path apps/macos \
   --build-system native
 ```
 
-Full Swift package tests require XCTest from Xcode; the standalone transport/cancellation/presentation checks run with `sh scripts/test-native-control.sh`. The development preview is an ad-hoc-signed local build, not a signed distribution release. No provider inference, microphone, Windows UI or installed browser acceptance is implied by the preview checks. Context/artifact budgeting remains a known limitation for large read batches.
+Full Swift package tests require XCTest from Xcode; the standalone transport/cancellation/presentation checks run with `sh scripts/test-native-control.sh`. The development preview is an ad-hoc-signed local build, not a signed distribution release. No provider inference, microphone or installed browser acceptance is implied by the preview checks. Context/artifact budgeting remains a known limitation for large read batches.

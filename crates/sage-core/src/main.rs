@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use sage_core::config::{CoreConfig, IpcEndpoint};
 use sage_core::ipc::{IpcAuthenticator, serve};
 use sage_core::model::{ModelProvider, UnconfiguredModelProvider};
+use sage_core::openai_provider::OpenAIResponsesProvider;
 use sage_core::secrets::{OsSecretStore, SecretBytes, SecretStore, load_or_create_ipc_secret};
 use sage_core::{CoreError, CoreResult, SageCore};
 use tracing_subscriber::EnvFilter;
@@ -50,9 +51,18 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
-    // Model generation stays unavailable until Sage's isolated first-party
-    // worker and signed package are qualified. Never select an external route.
-    let model: Arc<dyn ModelProvider> = Arc::new(UnconfiguredModelProvider);
+    // Remote inference is opt-in through an explicitly configured API key.
+    // Sage asks for exact per-turn data-release approval before every request;
+    // there is no cloud fallback when configuration is absent.
+    let model: Arc<dyn ModelProvider> = match OpenAIResponsesProvider::from_environment()? {
+        Some(provider) => {
+            tracing::info!(
+                "explicit OpenAI Responses provider configured; per-turn data approval is required"
+            );
+            Arc::new(provider)
+        }
+        None => Arc::new(UnconfiguredModelProvider),
+    };
     let core = SageCore::new_with_secret_store(config.clone(), model, secret_store)?;
     core.start_scheduler();
     serve(core, config.ipc_endpoint, authenticator).await?;
@@ -99,13 +109,6 @@ fn apply_arguments(config: &mut CoreConfig) -> CoreResult<LaunchOptions> {
                     ));
                 }
                 config.ipc_endpoint = IpcEndpoint::UnixSocket(path);
-            }
-            #[cfg(windows)]
-            Some("--pipe") => {
-                let value = arguments
-                    .next()
-                    .ok_or_else(|| CoreError::InvalidAction("--pipe requires a name".into()))?;
-                config.ipc_endpoint = IpcEndpoint::NamedPipe(value.to_string_lossy().into_owned());
             }
             Some("--version") => {
                 println!("sage-core {}", env!("CARGO_PKG_VERSION"));

@@ -1,6 +1,25 @@
 @preconcurrency import AVFoundation
 import Foundation
 
+struct SpeechVoiceOption: Identifiable, Hashable {
+    let id: String
+    let label: String
+
+    @MainActor static var available: [SpeechVoiceOption] {
+        let voices = AVSpeechSynthesisVoice.speechVoices()
+            .sorted {
+                let languageOrder = $0.language.localizedCaseInsensitiveCompare($1.language)
+                return languageOrder == .orderedSame
+                    ? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                    : languageOrder == .orderedAscending
+            }
+            .map { voice in
+                SpeechVoiceOption(id: voice.identifier, label: "\(voice.name) (\(voice.language))")
+            }
+        return [SpeechVoiceOption(id: "system", label: "System default")] + voices
+    }
+}
+
 @MainActor
 final class SpeechOutputController: NSObject, AVSpeechSynthesizerDelegate {
     private final class DelegateEvent: @unchecked Sendable {
@@ -12,6 +31,7 @@ final class SpeechOutputController: NSObject, AVSpeechSynthesizerDelegate {
     private var pending: [AVSpeechUtterance] = []
     private var current: AVSpeechUtterance?
     private var streamFinished = false
+    private var voiceIdentifier: String?
 
     var onPlaybackStateChange: ((Bool) -> Void)?
     var onStreamDrained: (() -> Void)?
@@ -30,8 +50,16 @@ final class SpeechOutputController: NSObject, AVSpeechSynthesizerDelegate {
     func enqueue(_ sentence: String) {
         let text = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        pending.append(AVSpeechUtterance(string: text))
+        let utterance = AVSpeechUtterance(string: text)
+        if let voiceIdentifier {
+            utterance.voice = AVSpeechSynthesisVoice(identifier: voiceIdentifier)
+        }
+        pending.append(utterance)
         speakNextIfNeeded()
+    }
+
+    func setVoice(identifier: String?) {
+        voiceIdentifier = identifier.flatMap { AVSpeechSynthesisVoice(identifier: $0)?.identifier }
     }
 
     func finishStream() {

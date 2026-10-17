@@ -16,6 +16,13 @@ pub enum ExecutionDomain {
     UserInteraction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserScrollDirection {
+    Up,
+    Down,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementSelector {
     pub role: Option<String>,
@@ -27,12 +34,44 @@ pub struct ElementSelector {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Condition {
-    FileExists { path: PathBuf },
-    FolderExists { path: PathBuf },
-    FileAbsent { path: PathBuf },
-    ApplicationRunning { application: String },
-    UrlEquals { url: String },
-    ElementPresent { selector: ElementSelector },
+    FileExists {
+        path: PathBuf,
+    },
+    FolderExists {
+        path: PathBuf,
+    },
+    FileAbsent {
+        path: PathBuf,
+    },
+    ApplicationRunning {
+        application: String,
+    },
+    UrlEquals {
+        url: String,
+    },
+    ElementPresent {
+        selector: ElementSelector,
+    },
+    BrowserControlValue {
+        target: crate::browser_target::BrowserTarget,
+        selector: ElementSelector,
+        value: bool,
+    },
+    BrowserFieldValue {
+        target: crate::browser_target::BrowserTarget,
+        selector: ElementSelector,
+        value_sha256: String,
+    },
+    BrowserSelectValue {
+        target: crate::browser_target::BrowserTarget,
+        selector: ElementSelector,
+        option_sha256: String,
+    },
+    BrowserElementVisibility {
+        target: crate::browser_target::BrowserTarget,
+        selector: ElementSelector,
+        visible: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,14 +90,57 @@ pub enum ExpectedOutcome {
         control_id: String,
         value: ApplicationControlValue,
     },
+    ApplicationTextValue {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        control_id: String,
+        value_sha256: String,
+        selection_location: u64,
+        selection_length: u64,
+    },
+    ApplicationElementVisibility {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        binding_id: String,
+        selector: ElementSelector,
+        visible: bool,
+    },
     PublicResource {
         url: String,
+    },
+    BrowserScrolled {
+        target: crate::browser_target::BrowserTarget,
+        start_y: f64,
+        direction: BrowserScrollDirection,
+        pixels: u16,
     },
     Condition {
         condition: Condition,
     },
     FileContains {
         path: PathBuf,
+        sha256: String,
+    },
+    FilesCompared {
+        first: PathBuf,
+        second: PathBuf,
+        first_sha256: String,
+        second_sha256: String,
+        first_parent_identity: String,
+        second_parent_identity: String,
+    },
+    FilesSearched {
+        root: PathBuf,
+        root_identity: crate::contracts::FileIdentity,
+        query_sha256: String,
+        max_results: u32,
+    },
+    FileMoved {
+        source: PathBuf,
+        destination: PathBuf,
+        identity: crate::contracts::FileIdentity,
+        source_parent_identity: String,
+        destination_parent_identity: String,
         sha256: String,
     },
     FileMatchesStream {
@@ -122,6 +204,36 @@ pub enum Action {
         control_id: String,
         value: ApplicationControlValue,
     },
+    ActivateApplicationControl {
+        application: String,
+        selector: ElementSelector,
+        expected_selector: ElementSelector,
+        expected_visible: bool,
+    },
+    SetBrowserControl {
+        selector: ElementSelector,
+        value: bool,
+    },
+    FillBrowserField {
+        selector: ElementSelector,
+        text: String,
+    },
+    SelectBrowserOption {
+        selector: ElementSelector,
+        option_label: String,
+    },
+    FollowBrowserLink {
+        selector: ElementSelector,
+    },
+    ActivateBrowserControl {
+        selector: ElementSelector,
+        expected_selector: ElementSelector,
+        expected_visible: bool,
+    },
+    ScrollBrowserPage {
+        direction: BrowserScrollDirection,
+        pixels: u16,
+    },
     CloseApplication {
         application: String,
     },
@@ -134,10 +246,23 @@ pub enum Action {
         page_size: u32,
         cursor: Option<String>,
     },
+    SearchFiles {
+        root: PathBuf,
+        query: String,
+        max_results: u32,
+    },
     WriteFile {
         path: PathBuf,
         content: String,
         overwrite: bool,
+    },
+    CopyFile {
+        source: PathBuf,
+        destination: PathBuf,
+    },
+    CompareFiles {
+        first: PathBuf,
+        second: PathBuf,
     },
     MoveFile {
         source: PathBuf,
@@ -214,10 +339,20 @@ impl Action {
             Self::FetchPublic { .. } => "fetch_public",
             Self::OpenApplication { .. } => "open_application",
             Self::SetApplicationControl { .. } => "set_application_control",
+            Self::ActivateApplicationControl { .. } => "activate_application_control",
+            Self::SetBrowserControl { .. } => "set_browser_control",
+            Self::FillBrowserField { .. } => "fill_browser_field",
+            Self::SelectBrowserOption { .. } => "select_browser_option",
+            Self::FollowBrowserLink { .. } => "follow_browser_link",
+            Self::ActivateBrowserControl { .. } => "activate_browser_control",
+            Self::ScrollBrowserPage { .. } => "scroll_browser_page",
             Self::CloseApplication { .. } => "close_application",
             Self::ReadFile { .. } => "read_file",
             Self::ListDirectory { .. } => "list_directory",
+            Self::SearchFiles { .. } => "search_files",
             Self::WriteFile { .. } => "write_file",
+            Self::CopyFile { .. } => "copy_file",
+            Self::CompareFiles { .. } => "compare_files",
             Self::MoveFile { .. } => "move_file",
             Self::DeleteFile { .. } => "delete_file",
             Self::CreateFolder { .. } => "create_folder",
@@ -245,6 +380,12 @@ impl Action {
                 ExecutionDomain::Browser
             }
             Self::NavigateUrl { .. }
+            | Self::SetBrowserControl { .. }
+            | Self::FillBrowserField { .. }
+            | Self::SelectBrowserOption { .. }
+            | Self::FollowBrowserLink { .. }
+            | Self::ActivateBrowserControl { .. }
+            | Self::ScrollBrowserPage { .. }
             | Self::DownloadFile { .. }
             | Self::UploadFile { .. }
             | Self::SubmitForm { .. } => ExecutionDomain::Browser,
@@ -260,6 +401,7 @@ impl Action {
         matches!(
             self,
             Self::WriteFile { .. }
+                | Self::CopyFile { .. }
                 | Self::MoveFile { .. }
                 | Self::DeleteFile { .. }
                 | Self::CreateFolder { .. }
@@ -309,6 +451,64 @@ impl Action {
                 application,
                 serde_json::to_string(value).unwrap_or_else(|_| "[invalid]".into())
             ),
+            Self::ActivateApplicationControl {
+                application,
+                selector,
+                expected_selector,
+                expected_visible,
+            } => format!(
+                "Activate {} labeled {} in {}; verify {} labeled {} becomes {} (application handlers may cause external effects)",
+                selector.role.as_deref().unwrap_or("control"),
+                selector.label.as_deref().unwrap_or("unlabeled"),
+                application,
+                expected_selector.role.as_deref().unwrap_or("element"),
+                expected_selector.label.as_deref().unwrap_or("unlabeled"),
+                if *expected_visible {
+                    "visible"
+                } else {
+                    "hidden"
+                }
+            ),
+            Self::SetBrowserControl { selector, value } => format!(
+                "set browser control {} on the paired browser to {value} (page handlers may run)",
+                selector.label.as_deref().unwrap_or("unlabeled control")
+            ),
+            Self::FillBrowserField { selector, text } => format!(
+                "fill browser field {} on the paired browser with {} characters (page handlers may run)",
+                selector.label.as_deref().unwrap_or("unlabeled field"),
+                text.chars().count()
+            ),
+            Self::SelectBrowserOption {
+                selector,
+                option_label,
+            } => format!(
+                "select an approved {} character option in browser field {} (page handlers may run)",
+                option_label.chars().count(),
+                selector.label.as_deref().unwrap_or("unlabeled field")
+            ),
+            Self::FollowBrowserLink { selector } => format!(
+                "follow exact same-origin browser link {} (page handlers may cause site effects)",
+                selector.label.as_deref().unwrap_or("unlabeled link")
+            ),
+            Self::ActivateBrowserControl {
+                selector,
+                expected_selector,
+                expected_visible,
+            } => format!(
+                "Activate the browser {} labeled {}; verify {} labeled {} becomes {}",
+                selector.role.as_deref().unwrap_or("control"),
+                selector.label.as_deref().unwrap_or("unlabeled"),
+                expected_selector.role.as_deref().unwrap_or("element"),
+                expected_selector.label.as_deref().unwrap_or("unlabeled"),
+                if *expected_visible {
+                    "visible"
+                } else {
+                    "hidden"
+                },
+            ),
+            Self::ScrollBrowserPage { direction, pixels } => {
+                format!("scroll the active paired browser page {direction:?} by {pixels} pixels")
+            }
             _ => self.kind().replace('_', " "),
         }
     }

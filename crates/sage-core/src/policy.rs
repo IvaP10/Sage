@@ -17,6 +17,18 @@ pub enum RiskLevel {
     Prohibited,
 }
 
+/// Text insertion and control activation need a fresh user decision even if
+/// a future task contract includes broad app-control authority.
+pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: RiskLevel) -> bool {
+    matches!(
+        action,
+        Action::TypeText { .. }
+            | Action::ActivateBrowserControl { .. }
+            | Action::ActivateApplicationControl { .. }
+    ) || !scoped
+        || risk >= RiskLevel::Destructive
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     Allow {
@@ -72,6 +84,14 @@ impl PolicyEngine {
             return Ok(PolicyDecision::Deny {
                 risk: RiskLevel::Prohibited,
                 reason,
+            });
+        }
+
+        if matches!(proposal.action, Action::TypeText { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Consequential,
+                explanation: "This inserts the exact text shown below into a focused application field. The application may react to the change; approval applies once to this signed app, field binding and text.".into(),
+                digest: approval_digest(proposal)?,
             });
         }
 
@@ -137,11 +157,15 @@ pub fn classify(action: &Action) -> RiskLevel {
         Action::AskUser { .. } => RiskLevel::Safe,
         Action::ReadFile { .. }
         | Action::ListDirectory { .. }
+        | Action::SearchFiles { .. }
+        | Action::CopyFile { .. }
+        | Action::CompareFiles { .. }
         | Action::WaitForCondition { .. } => RiskLevel::Sensitive,
         Action::WriteFile {
             overwrite: true, ..
         }
-        | Action::DeleteFile { .. } => RiskLevel::Destructive,
+        | Action::DeleteFile { .. }
+        | Action::MoveFile { .. } => RiskLevel::Destructive,
         Action::InstallApplication { .. } | Action::ChangeSetting { .. } => RiskLevel::Privileged,
         // UI gestures can commit an external effect, even if a model calls
         // them non-sensitive. Closing an app may discard unsaved user work.
@@ -157,18 +181,7 @@ fn prohibited_reason(action: &Action) -> Option<String> {
                 .and_then(|name| name.to_str())
                 .unwrap_or(program)
                 .to_ascii_lowercase();
-            let is_shell = matches!(
-                executable.as_str(),
-                "sh" | "bash"
-                    | "zsh"
-                    | "fish"
-                    | "cmd"
-                    | "cmd.exe"
-                    | "powershell"
-                    | "powershell.exe"
-                    | "pwsh"
-                    | "pwsh.exe"
-            );
+            let is_shell = matches!(executable.as_str(), "sh" | "bash" | "zsh" | "fish");
             if is_shell {
                 return Some(
                     "general-purpose shell interpreters are not valid structured command actions"
@@ -186,6 +199,14 @@ fn prohibited_reason(action: &Action) -> Option<String> {
         | Action::DeleteFile { path }
         | Action::CreateFolder { path }
         | Action::UploadFile { path, .. } => protected_path_reason(path),
+        Action::SearchFiles { root, .. } => protected_path_reason(root),
+        Action::CopyFile {
+            source,
+            destination,
+        } => protected_path_reason(source).or_else(|| protected_path_reason(destination)),
+        Action::CompareFiles { first, second } => {
+            protected_path_reason(first).or_else(|| protected_path_reason(second))
+        }
         Action::MoveFile {
             source,
             destination,
@@ -194,7 +215,7 @@ fn prohibited_reason(action: &Action) -> Option<String> {
     }
 }
 
-fn protected_path_reason(path: &Path) -> Option<String> {
+pub(crate) fn protected_path_reason(path: &Path) -> Option<String> {
     let protected = [
         ".ssh",
         "Library/Application Support/Sage",
@@ -229,6 +250,142 @@ pub fn approval_digest(proposal: &ActionProposal) -> CoreResult<String> {
 }
 
 pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
+    if let Action::SearchFiles {
+        root,
+        query,
+        max_results,
+    } = &proposal.action
+    {
+        return Ok(format!(
+            "Search filenames and UTF-8 text under {}\nQuery: {}\nMaximum results: {}\nThe scan is bounded, skips protected credential paths and does not follow symlinks. Matching excerpts are untrusted local content; provider disclosure requires its own approval.",
+            root.display(),
+            serde_json::to_string(query)?,
+            max_results,
+        ));
+    }
+    if let Action::CompareFiles { first, second } = &proposal.action {
+        let before = |key: &str, label: &str| -> CoreResult<crate::contracts::FileIdentity> {
+            let value = proposal.metadata.get(key).ok_or_else(|| {
+                CoreError::PermissionRequired(format!("{label} identity is unavailable"))
+            })?;
+            let identity: Option<crate::contracts::FileIdentity> = serde_json::from_str(value)?;
+            identity
+                .filter(|identity| !identity.directory)
+                .ok_or_else(|| {
+                    CoreError::PermissionRequired(format!("{label} is not a regular file"))
+                })
+        };
+        let first_identity = before("file_source_precondition", "First comparison target")?;
+        let second_identity = before("file_precondition", "Second comparison target")?;
+        let first_sha = proposal
+            .metadata
+            .get("file_sha256")
+            .filter(|value| crate::features::valid_lower_hex_digest(value))
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("First file fingerprint is unavailable".into())
+            })?;
+        let second_sha = proposal
+            .metadata
+            .get("file_second_sha256")
+            .filter(|value| crate::features::valid_lower_hex_digest(value))
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("Second file fingerprint is unavailable".into())
+            })?;
+        return Ok(format!(
+            "Compare file contents\nFirst: {} ({} bytes, SHA-256 {})\nSecond: {} ({} bytes, SHA-256 {})\nOnly the comparison result and hashes are returned",
+            first.display(),
+            first_identity.size,
+            first_sha,
+            second.display(),
+            second_identity.size,
+            second_sha,
+        ));
+    }
+    if let Action::CopyFile {
+        source,
+        destination,
+    } = &proposal.action
+    {
+        let before: Option<crate::contracts::FileIdentity> = proposal
+            .metadata
+            .get("file_source_precondition")
+            .and_then(|value| serde_json::from_str(value).ok())
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("Copy source identity is unavailable".into())
+            })?;
+        let before = before
+            .filter(|identity| !identity.directory)
+            .ok_or_else(|| CoreError::PermissionRequired("Copy source is not a file".into()))?;
+        let digest = proposal
+            .metadata
+            .get("file_sha256")
+            .filter(|value| crate::features::valid_lower_hex_digest(value))
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("Copy source fingerprint is unavailable".into())
+            })?;
+        return Ok(format!(
+            "Copy file {} to {}\nSize: {} bytes\nSHA-256: {}\nExisting destinations are never overwritten",
+            source.display(),
+            destination.display(),
+            before.size,
+            digest,
+        ));
+    }
+    if let Action::MoveFile {
+        source,
+        destination,
+    } = &proposal.action
+    {
+        let before: Option<crate::contracts::FileIdentity> = proposal
+            .metadata
+            .get("file_source_precondition")
+            .and_then(|value| serde_json::from_str(value).ok())
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("Move source identity is unavailable".into())
+            })?;
+        let before = before
+            .filter(|identity| !identity.directory)
+            .ok_or_else(|| CoreError::PermissionRequired("Move source is not a file".into()))?;
+        let digest = proposal
+            .metadata
+            .get("file_sha256")
+            .filter(|value| crate::features::valid_lower_hex_digest(value))
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("Move source fingerprint is unavailable".into())
+            })?;
+        return Ok(format!(
+            "Move file {} to {}\nSize: {} bytes\nSHA-256: {}\nThe destination must remain absent; an existing file will never be replaced",
+            source.display(),
+            destination.display(),
+            before.size,
+            digest,
+        ));
+    }
+    if let Action::DeleteFile { path } = &proposal.action {
+        let before: Option<crate::contracts::FileIdentity> = proposal
+            .metadata
+            .get("file_precondition")
+            .and_then(|value| serde_json::from_str(value).ok())
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("Delete target identity is unavailable".into())
+            })?;
+        let before = before
+            .filter(|identity| !identity.directory)
+            .ok_or_else(|| CoreError::PermissionRequired("Delete target is not a file".into()))?;
+        let digest = proposal
+            .metadata
+            .get("file_sha256")
+            .filter(|value| crate::features::valid_lower_hex_digest(value))
+            .ok_or_else(|| {
+                CoreError::PermissionRequired("Delete target fingerprint is unavailable".into())
+            })?;
+        return Ok(format!(
+            "Delete file {}\nSize: {} bytes\nSHA-256: {}\nPrivate undo copy: available for 24 hours",
+            path.display(),
+            before.size,
+            digest,
+        ));
+    }
     if matches!(proposal.action, Action::OpenApplication { .. }) {
         let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
         return Ok(format!(
@@ -261,6 +418,227 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
             target.signer,
             system_fingerprint,
             control_id,
+        ));
+    }
+    if let Action::ActivateApplicationControl {
+        selector,
+        expected_selector,
+        expected_visible,
+        ..
+    } = &proposal.action
+    {
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        let anchor =
+            crate::application_target::ApplicationActivationAnchor::from_proposal(proposal)?;
+        if proposal.target_resource != target.identifier {
+            return Err(CoreError::PermissionRequired(
+                "Native activation resource changed".into(),
+            ));
+        }
+        return Ok(format!(
+            "Bring {} forward and activate {} labeled {}\nWindow: {}\nBundle: {}\nSigner: {}\nCode identity: {}\nProcess: {}\nWindow binding: {}\nControl binding: {}\nVerify {} labeled {} becomes {}.\nThis activates the application's handler once and may change data or cause external effects. UI visibility does not verify a send, purchase, deletion or other external commitment.",
+            target.identifier,
+            selector.role.as_deref().unwrap_or("control"),
+            serde_json::to_string(&selector.label)?,
+            serde_json::to_string(&anchor.window_title)?,
+            target.bundle_path,
+            target.signer,
+            target.code_digest,
+            anchor.process_id,
+            anchor.window_id,
+            anchor.control_id,
+            expected_selector.role.as_deref().unwrap_or("element"),
+            serde_json::to_string(&expected_selector.label)?,
+            if *expected_visible {
+                "visible"
+            } else {
+                "hidden"
+            },
+        ));
+    }
+    if let Action::TypeText { text, .. } = &proposal.action {
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        let anchor: crate::application_target::ApplicationTextEntryAnchor = serde_json::from_str(
+            proposal
+                .metadata
+                .get("application_text_entry_anchor")
+                .ok_or_else(|| {
+                    CoreError::PermissionRequired(
+                        "Focused text-entry binding is unavailable".into(),
+                    )
+                })?,
+        )?;
+        anchor.validate()?;
+        if anchor.process_id == 0
+            || proposal.target_resource != target.identifier
+            || anchor.expected_selection_location
+                != anchor.selection_location + text.encode_utf16().count() as u64
+        {
+            return Err(CoreError::PermissionRequired(
+                "Focused text-entry approval does not match the prepared app and selection".into(),
+            ));
+        }
+        return Ok(format!(
+            "Enter text in the focused {} labeled {} in {}\nText: {}\nThe current field value stays on this Mac; approval binds its digest, cursor position, signed app identity and this exact text. The application may react to the change; Sage will not submit a form.",
+            anchor.role.replace('_', " "),
+            anchor.label,
+            target.identifier,
+            serde_json::to_string(text)?
+        ));
+    }
+    if let Action::SetBrowserControl { selector, value } = &proposal.action {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        if proposal.target_resource != target.origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the paired tab".into(),
+            ));
+        }
+        let role = selector.role.as_deref().unwrap_or("control");
+        let label = selector.label.as_deref().unwrap_or("unlabeled control");
+        return Ok(format!(
+            "Set the {role} labeled {label} to {value} in the active paired browser tab\nOrigin: {}\nThe page handler may cause website effects; Sage will verify the control state afterward.",
+            target.origin
+        ));
+    }
+    if let Action::FillBrowserField { selector, text } = &proposal.action {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        if proposal.target_resource != target.origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the paired tab".into(),
+            ));
+        }
+        let role = selector.role.as_deref().unwrap_or("textbox");
+        let label = selector.label.as_deref().unwrap_or("unlabeled field");
+        return Ok(format!(
+            "Enter text in the {role} labeled {label} in the active paired browser tab\nOrigin: {}\nText: {}\nSage will not invoke form submission; page handlers may cause website effects.",
+            target.origin,
+            serde_json::to_string(text)?
+        ));
+    }
+    if let Action::SelectBrowserOption {
+        selector,
+        option_label,
+    } = &proposal.action
+    {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        if proposal.target_resource != target.origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the paired tab".into(),
+            ));
+        }
+        let label = selector.label.as_deref().unwrap_or("unlabeled dropdown");
+        return Ok(format!(
+            "Select the option {} in the dropdown labeled {} in the active paired browser tab\nOrigin: {}\nSage will not invoke form submission; page handlers may cause website effects.",
+            serde_json::to_string(option_label)?,
+            label,
+            target.origin
+        ));
+    }
+    if let Action::ActivateBrowserControl {
+        selector,
+        expected_selector,
+        expected_visible,
+    } = &proposal.action
+    {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        crate::browser_target::BrowserActivationAnchor::from_proposal(proposal)?;
+        if proposal.target_resource != target.origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the paired tab".into(),
+            ));
+        }
+        return Ok(format!(
+            "Activate the {} labeled {} in the active paired browser tab\nOrigin: {}\nExpected UI change: the {} labeled {} becomes {}.\nThe page handler may submit information, change website data, or cause other external effects. Visibility verifies only the UI change; website commitments require separate evidence.",
+            selector.role.as_deref().unwrap_or("control"),
+            serde_json::to_string(selector.label.as_deref().unwrap_or("unlabeled"))?,
+            target.origin,
+            expected_selector.role.as_deref().unwrap_or("element"),
+            serde_json::to_string(expected_selector.label.as_deref().unwrap_or("unlabeled"))?,
+            if *expected_visible {
+                "visible"
+            } else {
+                "hidden"
+            },
+        ));
+    }
+    if let Action::FollowBrowserLink { selector } = &proposal.action {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        let destination = proposal.metadata.get("browser_link_url").ok_or_else(|| {
+            CoreError::PermissionRequired("Prepared link destination is unavailable".into())
+        })?;
+        let parsed = url::Url::parse(destination).map_err(|_| {
+            CoreError::PermissionRequired("Prepared link destination is invalid".into())
+        })?;
+        if proposal.target_resource != target.origin
+            || destination.len() > 4096
+            || parsed.origin().ascii_serialization() != target.origin
+            || !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.as_str() != destination
+            || destination == target.url.as_str()
+        {
+            return Err(CoreError::PermissionRequired(
+                "Prepared link destination differs from the paired page".into(),
+            ));
+        }
+        return Ok(format!(
+            "Follow the visible link labeled {} in the active paired browser tab\nOrigin: {}\nDestination: {}\nThe page handler may cause website effects; Sage does not submit forms or open a new tab.",
+            selector.label.as_deref().unwrap_or("unlabeled link"),
+            target.origin,
+            destination
+        ));
+    }
+    if let Action::ScrollBrowserPage { direction, pixels } = &proposal.action {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        if proposal.target_resource != target.origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the paired tab".into(),
+            ));
+        }
+        let start_y = proposal
+            .metadata
+            .get("browser_scroll_start_y")
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && (0.0..=10_000_000.0).contains(value))
+            .ok_or_else(|| {
+                CoreError::PermissionRequired(
+                    "Prepared browser scroll position is unavailable".into(),
+                )
+            })?;
+        let direction = match direction {
+            crate::domain::BrowserScrollDirection::Up => "up",
+            crate::domain::BrowserScrollDirection::Down => "down",
+        };
+        return Ok(format!(
+            "Scroll the active paired browser page {direction} by {pixels} pixels\nOrigin: {}\nPrepared vertical position: {start_y:.1}\nPage scroll handlers may run and load content; Sage will verify the position in the same document.",
+            target.origin
         ));
     }
     if let Action::ReadFile { path, max_bytes } = &proposal.action
@@ -426,6 +804,33 @@ mod tests {
     }
 
     #[test]
+    fn focused_native_text_entry_always_requires_explicit_approval() {
+        let action = Action::TypeText {
+            application: "com.example.Editor".into(),
+            selector: None,
+            text: "approved text".into(),
+            sensitive: false,
+        };
+        assert!(requires_explicit_user_approval(
+            &action,
+            true,
+            RiskLevel::Consequential
+        ));
+        assert!(requires_explicit_user_approval(
+            &action,
+            false,
+            RiskLevel::Consequential
+        ));
+        assert!(!requires_explicit_user_approval(
+            &Action::AskUser {
+                question: "?".into()
+            },
+            true,
+            RiskLevel::Safe
+        ));
+    }
+
+    #[test]
     fn shell_commands_are_prohibited_below_the_model() {
         let proposal = proposal(Action::RunCommand {
             program: "/bin/sh".into(),
@@ -445,5 +850,181 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(decision, PolicyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn browser_field_approval_binds_origin_and_shows_exact_text() {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/form".into(),
+        };
+        let text = "Requested form text\nsecond line";
+        let mut proposal = proposal(Action::FillBrowserField {
+            selector: crate::domain::ElementSelector {
+                role: Some("textbox".into()),
+                label: Some("Message".into()),
+                automation_id: None,
+                browser_selector: None,
+            },
+            text: text.into(),
+        });
+        proposal.target_resource = target.origin.clone();
+        proposal.metadata.insert(
+            "browser_target".into(),
+            serde_json::to_string(&target).unwrap(),
+        );
+
+        let preview = prepared_preview(&proposal).unwrap();
+        assert!(preview.contains("Origin: https://example.com"));
+        assert!(preview.contains(&serde_json::to_string(text).unwrap()));
+        assert!(preview.contains("will not invoke form submission"));
+
+        proposal.target_resource = "https://other.example".into();
+        assert!(prepared_preview(&proposal).is_err());
+    }
+
+    #[test]
+    fn browser_select_approval_binds_origin_and_exact_option() {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/form".into(),
+        };
+        let mut proposal = proposal(Action::SelectBrowserOption {
+            selector: crate::domain::ElementSelector {
+                role: Some("combobox".into()),
+                label: Some("Country".into()),
+                automation_id: None,
+                browser_selector: None,
+            },
+            option_label: "United States".into(),
+        });
+        proposal.target_resource = target.origin.clone();
+        proposal.metadata.insert(
+            "browser_target".into(),
+            serde_json::to_string(&target).unwrap(),
+        );
+        let preview = prepared_preview(&proposal).unwrap();
+        assert!(preview.contains("Origin: https://example.com"));
+        assert!(preview.contains("United States"));
+        assert!(preview.contains("will not invoke form submission"));
+        proposal.target_resource = "https://other.example".into();
+        assert!(prepared_preview(&proposal).is_err());
+    }
+
+    #[test]
+    fn browser_link_approval_shows_bound_same_origin_destination() {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/start".into(),
+        };
+        let mut proposal = proposal(Action::FollowBrowserLink {
+            selector: crate::domain::ElementSelector {
+                role: Some("link".into()),
+                label: Some("Application deadline".into()),
+                automation_id: None,
+                browser_selector: None,
+            },
+        });
+        proposal.target_resource = target.origin.clone();
+        proposal.metadata.insert(
+            "browser_target".into(),
+            serde_json::to_string(&target).unwrap(),
+        );
+        proposal.metadata.insert(
+            "browser_link_url".into(),
+            "https://example.com/deadlines".into(),
+        );
+        let preview = prepared_preview(&proposal).unwrap();
+        assert!(preview.contains("Application deadline"));
+        assert!(preview.contains("Destination: https://example.com/deadlines"));
+        assert!(preview.contains("does not submit forms"));
+        proposal
+            .metadata
+            .insert("browser_link_url".into(), "https://other.example/".into());
+        assert!(prepared_preview(&proposal).is_err());
+    }
+
+    #[test]
+    fn browser_activation_approval_binds_node_and_ui_transition_even_with_scoped_authority() {
+        let selector = |role: &str, label: &str| crate::domain::ElementSelector {
+            role: Some(role.into()),
+            label: Some(label.into()),
+            automation_id: None,
+            browser_selector: None,
+        };
+        let mut proposal = proposal(Action::ActivateBrowserControl {
+            selector: selector("button", "Preferences"),
+            expected_selector: selector("dialog", "Settings"),
+            expected_visible: true,
+        });
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/editor".into(),
+        };
+        let mut anchor = crate::browser_target::BrowserActivationAnchor {
+            token: uuid::Uuid::new_v4(),
+            expires_at_unix_ms: chrono::Utc::now().timestamp_millis() + 120_000,
+            before_visible: false,
+        };
+        proposal.target_resource = target.origin.clone();
+        proposal.metadata.insert(
+            "browser_target".into(),
+            serde_json::to_string(&target).unwrap(),
+        );
+        proposal.metadata.insert(
+            "browser_activation_anchor".into(),
+            serde_json::to_string(&anchor).unwrap(),
+        );
+        let preview = prepared_preview(&proposal).unwrap();
+        assert!(preview.contains("Preferences"));
+        assert!(preview.contains("Settings"));
+        assert!(preview.contains("becomes visible"));
+        assert!(preview.contains("Origin: https://example.com"));
+        assert!(requires_explicit_user_approval(
+            &proposal.action,
+            true,
+            RiskLevel::Safe
+        ));
+        let prepared =
+            crate::contracts::PreparedAction::new(&proposal, Default::default()).unwrap();
+        assert!(
+            prepared
+                .effects
+                .contains(&crate::contracts::Effect::ExternalCommitment)
+        );
+        assert!(
+            prepared
+                .effects
+                .contains(&crate::contracts::Effect::ReleaseData)
+        );
+        anchor.token = uuid::Uuid::new_v4();
+        proposal.metadata.insert(
+            "browser_activation_anchor".into(),
+            serde_json::to_string(&anchor).unwrap(),
+        );
+        assert_ne!(approval_digest(&proposal).unwrap(), prepared.action_digest);
+        let mut tampered = prepared;
+        tampered.intent.proposal = proposal;
+        assert!(tampered.validate().is_err());
     }
 }

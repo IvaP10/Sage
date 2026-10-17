@@ -212,7 +212,7 @@ final class SageCoreClient: @unchecked Sendable {
         }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let clientFeatures = challenge.supportedFeatures
-            .filter { ["world_model_v1", "application_control_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1"].contains($0) }
+            .filter { ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_activation_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1"].contains($0) }
             .sorted()
         var authentication = Sage_Ipc_V2_ClientAuthenticate()
         authentication.clientKind = .macos

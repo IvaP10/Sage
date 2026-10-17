@@ -42,6 +42,7 @@ final class VoiceInputController {
     var onStateChange: ((State) -> Void)?
     var onTranscript: ((String) -> Void)?
     var onCommand: ((String, Activation) -> Void)?
+    var onEmptyCommand: (() -> Void)?
     var onError: ((String) -> Void)?
     var onWakeWordUnavailable: (() -> Void)?
 
@@ -59,6 +60,7 @@ final class VoiceInputController {
     private var restartTask: Task<Void, Never>?
     private var wakeStartupTask: Task<Void, Never>?
     private var wakeStartupGeneration = UUID()
+    private var microphoneStartGeneration = UUID()
     private var wakeListeningPaused = false
     private var sessionGeneration = UUID()
     private var wakeDetector: LocalWakeWordDetector?
@@ -158,9 +160,19 @@ final class VoiceInputController {
     }
 
     func startFromMicrophoneButton() async {
+        microphoneStartGeneration = UUID()
+        let generation = microphoneStartGeneration
+        wakeTimeoutTask?.cancel()
+        wakeTimeoutTask = nil
+        silenceTask?.cancel()
+        silenceTask = nil
+        restartTask?.cancel()
+        restartTask = nil
         do {
             try await requestPermissionsForImmediateUse()
+            guard generation == microphoneStartGeneration else { return }
             let recognizer = try makeOnDeviceRecognizer()
+            guard generation == microphoneStartGeneration else { return }
             wakeListeningPaused = false
             wakeStartupGeneration = UUID()
             wakeStartupTask?.cancel()
@@ -173,6 +185,7 @@ final class VoiceInputController {
                 preRoll: []
             )
         } catch {
+            guard generation == microphoneStartGeneration else { return }
             stopCapture(nextState: .idle)
             onError?(error.localizedDescription)
             if wakeListeningEnabled { scheduleWakeRestart() }
@@ -185,6 +198,7 @@ final class VoiceInputController {
     }
 
     func cancelCurrentCommand() {
+        microphoneStartGeneration = UUID()
         stopCapture(nextState: .idle)
         onTranscript?("")
         scheduleWakeRestart()
@@ -209,6 +223,7 @@ final class VoiceInputController {
         wakeListeningEnabled = false
         wakeListeningPaused = false
         wakeStartupGeneration = UUID()
+        microphoneStartGeneration = UUID()
         wakeStartupTask?.cancel()
         wakeStartupTask = nil
         wakeDetector?.pause()
@@ -417,6 +432,7 @@ final class VoiceInputController {
         guard !command.isEmpty else {
             setState(.idle)
             onTranscript?("")
+            onEmptyCommand?()
             scheduleWakeRestart()
             return
         }

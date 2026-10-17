@@ -130,7 +130,7 @@ impl CapabilityBroker {
         {
             return Err(CoreError::Cancelled);
         }
-        let (resource, operations) = requirements(&proposal.action)?;
+        let (resource, operations) = requirements(&proposal.action, &proposal.metadata)?;
         let grant = CapabilityGrant {
             id: Uuid::new_v4(),
             task_id: proposal.task_id,
@@ -272,6 +272,7 @@ impl CapabilityBroker {
 
 fn requirements(
     action: &Action,
+    metadata: &std::collections::BTreeMap<String, String>,
 ) -> CoreResult<(CapabilityResource, BTreeSet<CapabilityOperation>)> {
     use CapabilityOperation as Op;
 
@@ -280,7 +281,9 @@ fn requirements(
             CapabilityResource::NetworkRoute { url: url.clone() },
             BTreeSet::from([Op::Read, Op::Network]),
         ),
-        Action::ReadFile { path, .. } | Action::ListDirectory { path, .. } => (
+        Action::ReadFile { path, .. }
+        | Action::ListDirectory { path, .. }
+        | Action::SearchFiles { root: path, .. } => (
             CapabilityResource::File {
                 canonical_path: path.to_string_lossy().into_owned(),
             },
@@ -292,6 +295,23 @@ fn requirements(
             },
             BTreeSet::from([Op::Write]),
         ),
+        Action::CopyFile {
+            source,
+            destination,
+        } => (
+            CapabilityResource::FilePair {
+                source: source.to_string_lossy().into_owned(),
+                destination: destination.to_string_lossy().into_owned(),
+            },
+            BTreeSet::from([Op::Read, Op::Create]),
+        ),
+        Action::CompareFiles { first, second } => (
+            CapabilityResource::FilePair {
+                source: first.to_string_lossy().into_owned(),
+                destination: second.to_string_lossy().into_owned(),
+            },
+            BTreeSet::from([Op::Read]),
+        ),
         Action::MoveFile {
             source,
             destination,
@@ -300,7 +320,7 @@ fn requirements(
                 source: source.to_string_lossy().into_owned(),
                 destination: destination.to_string_lossy().into_owned(),
             },
-            BTreeSet::from([Op::Read, Op::Write, Op::Delete]),
+            BTreeSet::from([Op::Read, Op::Create, Op::Delete]),
         ),
         Action::DeleteFile { path } => (
             CapabilityResource::File {
@@ -321,7 +341,30 @@ fn requirements(
                 CapabilityResource::BrowserOrigin {
                     origin: origin_from_url(&application[8..])?,
                 },
-                BTreeSet::from([Op::Observe, Op::Control]),
+                BTreeSet::from([Op::Observe, Op::Control, Op::Network]),
+            )
+        }
+        Action::SetBrowserControl { .. }
+        | Action::FillBrowserField { .. }
+        | Action::SelectBrowserOption { .. }
+        | Action::FollowBrowserLink { .. }
+        | Action::ActivateBrowserControl { .. }
+        | Action::ScrollBrowserPage { .. } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(metadata.get("browser_target").ok_or_else(|| {
+                    CoreError::CapabilityRejected("Paired browser target is missing".into())
+                })?)?;
+            target.validate()?;
+            if origin_from_url(&target.origin)? != target.origin {
+                return Err(CoreError::CapabilityRejected(
+                    "Paired browser origin is not canonical".into(),
+                ));
+            }
+            (
+                CapabilityResource::BrowserOrigin {
+                    origin: target.origin,
+                },
+                BTreeSet::from([Op::Observe, Op::Control, Op::Network]),
             )
         }
         // Keep CloseApplication in the persisted action schema for replay and
@@ -335,6 +378,7 @@ fn requirements(
         }
         Action::OpenApplication { application }
         | Action::SetApplicationControl { application, .. }
+        | Action::ActivateApplicationControl { application, .. }
         | Action::ClickElement { application, .. }
         | Action::TypeText { application, .. }
         | Action::PressShortcut { application, .. }
@@ -540,7 +584,7 @@ mod v2_tests {
             application: "com.example.browser".into(),
         };
         assert!(matches!(
-            requirements(&action),
+            requirements(&action, &std::collections::BTreeMap::new()),
             Err(CoreError::ExecutorUnavailable(_))
         ));
     }
@@ -883,5 +927,99 @@ mod v2_tests {
             .metadata
             .insert("browser_target".into(), "new-document".into());
         assert_ne!(original, crate::policy::approval_digest(&changed).unwrap());
+    }
+
+    #[tokio::test]
+    async fn browser_field_grant_uses_the_prepared_paired_origin() {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/form".into(),
+        };
+        let mut proposal = proposal();
+        proposal.action = Action::FillBrowserField {
+            selector: crate::domain::ElementSelector {
+                role: Some("textbox".into()),
+                label: Some("Message".into()),
+                automation_id: None,
+                browser_selector: None,
+            },
+            text: "Hello".into(),
+        };
+        proposal.target_resource = target.origin.clone();
+        proposal.metadata.insert(
+            "browser_target".into(),
+            serde_json::to_string(&target).unwrap(),
+        );
+        let prepared = PreparedAction::new(&proposal, BTreeSet::new()).unwrap();
+        let grant = CapabilityBroker::default()
+            .issue(&prepared, ExecutionDomain::Browser)
+            .await
+            .unwrap();
+        assert_eq!(
+            grant.resource,
+            CapabilityResource::BrowserOrigin {
+                origin: "https://example.com".into()
+            }
+        );
+        assert_eq!(
+            grant.operations,
+            BTreeSet::from([
+                CapabilityOperation::Observe,
+                CapabilityOperation::Control,
+                CapabilityOperation::Network,
+            ])
+        );
+
+        proposal.action = Action::SelectBrowserOption {
+            selector: crate::domain::ElementSelector {
+                role: Some("combobox".into()),
+                label: Some("Country".into()),
+                automation_id: None,
+                browser_selector: None,
+            },
+            option_label: "United States".into(),
+        };
+        let prepared = PreparedAction::new(&proposal, BTreeSet::new()).unwrap();
+        let select_grant = CapabilityBroker::default()
+            .issue(&prepared, ExecutionDomain::Browser)
+            .await
+            .unwrap();
+        assert_eq!(
+            select_grant.resource,
+            CapabilityResource::BrowserOrigin {
+                origin: "https://example.com".into()
+            }
+        );
+        assert_eq!(select_grant.operations, grant.operations);
+
+        proposal.action = Action::FollowBrowserLink {
+            selector: crate::domain::ElementSelector {
+                role: Some("link".into()),
+                label: Some("Application deadline".into()),
+                automation_id: None,
+                browser_selector: None,
+            },
+        };
+        proposal.metadata.insert(
+            "browser_link_url".into(),
+            "https://example.com/deadlines".into(),
+        );
+        let prepared = PreparedAction::new(&proposal, BTreeSet::new()).unwrap();
+        let link_grant = CapabilityBroker::default()
+            .issue(&prepared, ExecutionDomain::Browser)
+            .await
+            .unwrap();
+        assert_eq!(
+            link_grant.resource,
+            CapabilityResource::BrowserOrigin {
+                origin: "https://example.com".into()
+            }
+        );
+        assert_eq!(link_grant.operations, grant.operations);
     }
 }

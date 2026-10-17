@@ -1,0 +1,23 @@
+[package]
+name = "sage-document-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sage-document-worker"
+path = "src/main.rs"
+
+[dependencies]
+calamine.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+pdf-extract.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+

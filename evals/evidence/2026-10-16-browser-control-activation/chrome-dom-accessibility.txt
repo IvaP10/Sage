@@ -1,0 +1,48 @@
+Browser tab: 544692161, Title: "Sage browser activation fixture", URL: "http://127.0.0.1:59295/".
+1 AXWebArea Sage browser activation fixture, URL: 127.0.0.1:59295/
+	2 heading Sage browser control activation, Value: 1
+		3 text Sage browser control activation
+	4 container
+		5 text This fixture runs the current production  pageOperation  against real DOM elements. Core approval and the installed extension relay are covered separately; this page exercises neither transport.
+	6 container
+		7 text Source: 
+		13 text background.js — 7b4a256f3e5d83e5d59e34722c74e499b7f8be3548abc01b02b7aeb6d63227bb
+	9 button Run browser checks, ID: run
+	10 container Description: Fixture controls, ID: stage
+		34 button Fixture preferences
+		35 container Fixture settings
+			36 text Settings opened by the prepared control.
+	37 text 10/10 real DOM checks passed.
+	12 content list Description: Check results, ID: results
+		16 container
+			17 AXListMarker 1. 
+			18 text PASS — An asynchronous dialog opens and is independently observed
+		19 container
+			20 AXListMarker 2. 
+			21 text PASS — An identical replacement node invalidates the prepared token
+		22 container
+			23 AXListMarker 3. 
+			24 text PASS — A covered control is refused using real browser hit testing
+		25 container
+			26 AXListMarker 4. 
+			27 text PASS — Private controls cannot be prepared
+		28 container
+			29 AXListMarker 5. 
+			30 text PASS — An already-satisfied UI condition does not authorize a click
+		31 container
+			32 AXListMarker 6. 
+			33 text PASS — A consumed node token cannot activate the control again
+		38 container
+			39 AXListMarker 7. 
+			40 text PASS — A click without the expected UI change stays unconfirmed
+		41 container
+			42 AXListMarker 8. 
+			43 text PASS — Closing a dialog verifies a true-to-false visibility transition
+		44 container
+			45 AXListMarker 9. 
+			46 text PASS — Tabs and menu items use the same generic activation contract
+		47 container
+			48 AXListMarker 10. 
+			49 text PASS — An accessible SVG button activates through its prepared DOM node
+
+The focused UI element is 1 AXWebArea Sage browser activation fixture, URL: 127.0.0.1:59295/

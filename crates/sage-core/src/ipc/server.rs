@@ -21,6 +21,8 @@ use crate::policy::RiskLevel;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WORLD_MODEL_FEATURE: &str = "world_model_v1";
 const APPLICATION_CONTROL_FEATURE: &str = "application_control_v1";
+const APPLICATION_TEXT_ENTRY_FEATURE: &str = "application_text_entry_v1";
+const APPLICATION_ACTIVATION_FEATURE: &str = "application_activation_v1";
 const PROCEDURE_EXECUTION_FEATURE: &str = "procedure_execution_v1";
 const NATIVE_FILE_STREAM_FEATURE: &str = "native_file_stream_v1";
 const LAN_DEVICE_DISCOVERY_FEATURE: &str = "lan_device_discovery_v1";
@@ -82,6 +84,14 @@ fn requires_native_file_stream_feature(operation: &str) -> bool {
 
 fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<String> {
     let mut negotiated = Vec::new();
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == APPLICATION_ACTIVATION_FEATURE)
+    {
+        negotiated.push(APPLICATION_ACTIVATION_FEATURE.to_owned());
+    }
     if client_features
         .iter()
         .any(|feature| feature == WORLD_MODEL_FEATURE)
@@ -131,6 +141,14 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
             .any(|feature| feature == APPLICATION_CONTROL_FEATURE)
     {
         negotiated.push(APPLICATION_CONTROL_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == APPLICATION_TEXT_ENTRY_FEATURE)
+    {
+        negotiated.push(APPLICATION_TEXT_ENTRY_FEATURE.to_owned());
     }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
@@ -219,26 +237,6 @@ pub async fn serve(
                 });
             }
         }
-        #[cfg(windows)]
-        IpcEndpoint::NamedPipe(name) => {
-            use tokio::net::windows::named_pipe::ServerOptions;
-
-            let mut first = true;
-            loop {
-                let server = ServerOptions::new()
-                    .first_pipe_instance(first)
-                    .create(&name)?;
-                first = false;
-                server.connect().await?;
-                let core = Arc::clone(&core);
-                let authenticator = Arc::clone(&authenticator);
-                tokio::spawn(async move {
-                    if let Err(error) = handle_connection(server, core, authenticator).await {
-                        tracing::warn!(error = %error, "local IPC connection closed");
-                    }
-                });
-            }
-        }
     }
 }
 
@@ -269,6 +267,8 @@ where
                     core_instance_id: instance_id,
                     supported_features: vec![
                         APPLICATION_CONTROL_FEATURE.into(),
+                        APPLICATION_TEXT_ENTRY_FEATURE.into(),
+                        APPLICATION_ACTIVATION_FEATURE.into(),
                         NATIVE_FILE_STREAM_FEATURE.into(),
                         PROCEDURE_EXECUTION_FEATURE.into(),
                         WORLD_MODEL_FEATURE.into(),
@@ -1995,7 +1995,7 @@ mod protocol_v2_tests {
             WORLD_MODEL_FEATURE.to_owned(),
         ];
         assert_eq!(
-            negotiate_features(wire::ClientKind::Windows as i32, &features),
+            negotiate_features(wire::ClientKind::Diagnostic as i32, &features),
             vec![WORLD_MODEL_FEATURE.to_owned()]
         );
         assert_eq!(
@@ -2083,7 +2083,10 @@ mod protocol_v2_tests {
             LAN_RENDERER_OBSERVATION_FEATURE.to_owned()
         ]));
         assert_eq!(
-            negotiate_features(wire::ClientKind::Windows as i32, &lan_observation_features),
+            negotiate_features(
+                wire::ClientKind::Diagnostic as i32,
+                &lan_observation_features
+            ),
             vec![LAN_DEVICE_DISCOVERY_FEATURE.to_owned()]
         );
         assert_eq!(
@@ -2118,7 +2121,10 @@ mod protocol_v2_tests {
         );
         let peer_discovery_features = vec![SAGE_PEER_DISCOVERY_FEATURE.to_owned()];
         assert_eq!(
-            negotiate_features(wire::ClientKind::Windows as i32, &peer_discovery_features),
+            negotiate_features(
+                wire::ClientKind::Diagnostic as i32,
+                &peer_discovery_features
+            ),
             Vec::<String>::new()
         );
         assert_eq!(
@@ -2134,7 +2140,7 @@ mod protocol_v2_tests {
             SAGE_PEER_PAIRING_FEATURE.to_owned(),
         ];
         assert_eq!(
-            negotiate_features(wire::ClientKind::Windows as i32, &peer_pairing_features),
+            negotiate_features(wire::ClientKind::Diagnostic as i32, &peer_pairing_features),
             Vec::<String>::new()
         );
         assert_eq!(
@@ -2173,6 +2179,39 @@ mod protocol_v2_tests {
                 wire::GetState::default()
             )),
         }));
+    }
+
+    #[test]
+    fn native_text_entry_feature_is_negotiated_only_for_mac_clients() {
+        let feature = vec![APPLICATION_TEXT_ENTRY_FEATURE.to_owned()];
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Diagnostic as i32, &feature),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Macos as i32, &feature),
+            if cfg!(target_os = "macos") {
+                vec![APPLICATION_TEXT_ENTRY_FEATURE.to_owned()]
+            } else {
+                Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn native_activation_feature_requires_a_mac_adapter() {
+        let features = vec![APPLICATION_ACTIVATION_FEATURE.to_owned()];
+        for client in [wire::ClientKind::Diagnostic, wire::ClientKind::Browser] {
+            assert!(negotiate_features(client as i32, &features).is_empty());
+        }
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Macos as i32, &features),
+            if cfg!(target_os = "macos") {
+                features
+            } else {
+                vec![]
+            }
+        );
     }
 
     #[tokio::test]
@@ -2493,11 +2532,7 @@ mod protocol_v2_tests {
         let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
         let (mut client, server) = tokio::io::duplex(1024);
         let session = tokio::spawn(handle_connection(server, core.clone(), auth));
-        let kind = if cfg!(windows) {
-            wire::ClientKind::Windows
-        } else {
-            wire::ClientKind::Macos
-        };
+        let kind = wire::ClientKind::Macos;
         handshake(&mut client, kind, &[7; 32]).await;
         // This frame cannot fit in the client's unread buffer. The old server
         // awaited write_all here and never admitted the following Stop.
@@ -2570,11 +2605,7 @@ mod protocol_v2_tests {
         let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
         let (mut client, server) = tokio::io::duplex(8192);
         let session = tokio::spawn(handle_connection(server, core.clone(), auth));
-        let kind = if cfg!(windows) {
-            wire::ClientKind::Windows
-        } else {
-            wire::ClientKind::Macos
-        };
+        let kind = wire::ClientKind::Macos;
         handshake(&mut client, kind, &[7; 32]).await;
         write_frame(
             &mut client,
@@ -2773,11 +2804,7 @@ mod protocol_v2_tests {
         let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
         let (mut client, server) = tokio::io::duplex(8192);
         let session = tokio::spawn(handle_connection(server, core.clone(), auth));
-        let kind = if cfg!(windows) {
-            wire::ClientKind::Windows
-        } else {
-            wire::ClientKind::Macos
-        };
+        let kind = wire::ClientKind::Macos;
         timeout(Duration::from_secs(2), async {
             handshake(&mut client, kind, &[7; 32]).await;
             write_frame(
@@ -2911,11 +2938,7 @@ mod protocol_v2_tests {
         )
         .unwrap();
         let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
-        let kind = if cfg!(windows) {
-            wire::ClientKind::Windows
-        } else {
-            wire::ClientKind::Macos
-        };
+        let kind = wire::ClientKind::Macos;
         let command = wire::UiCommand {
             request_id: Uuid::new_v4().to_string(),
             command: Some(wire::ui_command::Command::SubmitTask(wire::SubmitTask {
@@ -3023,11 +3046,7 @@ mod protocol_v2_tests {
         let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
         let (mut client, server) = tokio::io::duplex(8192);
         let task = tokio::spawn(handle_connection(server, core, auth));
-        let kind = if cfg!(windows) {
-            wire::ClientKind::Windows
-        } else {
-            wire::ClientKind::Macos
-        };
+        let kind = wire::ClientKind::Macos;
         handshake(&mut client, kind, &[7; 32]).await;
         let ping = frame(2, wire::frame::Payload::Ping(wire::Ping { value: 19 }));
         write_frame(&mut client, &ping).await.unwrap();

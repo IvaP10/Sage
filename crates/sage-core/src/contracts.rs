@@ -88,6 +88,27 @@ impl RunContract {
         if self.validate(self.run_id).is_err() {
             return false;
         }
+        if let Action::CompareFiles { first, second } = action {
+            if crate::resources::validate_file_path(first).is_err()
+                || crate::resources::validate_file_path(second).is_err()
+            {
+                return false;
+            }
+            let covered = |path: &PathBuf| {
+                self.resources.iter().any(|scope| {
+                    scope.effects.contains(&Effect::Read) && path.starts_with(&scope.root)
+                })
+            };
+            return covered(first) && covered(second);
+        }
+        if let Action::SearchFiles { root, .. } = action {
+            if crate::resources::validate_file_path(root).is_err() {
+                return false;
+            }
+            return self.resources.iter().any(|scope| {
+                scope.effects.contains(&Effect::Read) && root.starts_with(&scope.root)
+            });
+        }
         let (path, effect) = match action {
             Action::ReadFile { path, .. } | Action::ListDirectory { path, .. } => {
                 (path, Effect::Read)
@@ -172,6 +193,16 @@ pub enum PreparedTarget {
         path: PathBuf,
         before: Option<FileIdentity>,
     },
+    FilePair {
+        source: PathBuf,
+        destination: PathBuf,
+        source_before: FileIdentity,
+        destination_before: Option<FileIdentity>,
+        source_parent_identity: String,
+        destination_parent_identity: String,
+        content_sha256: String,
+        destination_sha256: Option<String>,
+    },
     Browser {
         document: crate::browser_target::BrowserTarget,
     },
@@ -224,6 +255,21 @@ impl PreparedAction {
             Action::ReadFile { path, .. } | Action::ListDirectory { path, .. } => {
                 (file(path)?, BTreeSet::from([Effect::Read]))
             }
+            Action::SearchFiles { root, .. } => {
+                let target = file(root)?;
+                if !matches!(
+                    &target,
+                    PreparedTarget::File {
+                        before: Some(identity),
+                        ..
+                    } if identity.directory
+                ) {
+                    return Err(CoreError::CapabilityRejected(
+                        "Search preparation requires an existing directory identity".into(),
+                    ));
+                }
+                (target, BTreeSet::from([Effect::Read]))
+            }
             Action::WriteFile {
                 path, overwrite, ..
             } => (
@@ -235,6 +281,273 @@ impl PreparedAction {
                 }]),
             ),
             Action::CreateFolder { path } => (file(path)?, BTreeSet::from([Effect::Create])),
+            Action::DeleteFile { path } => {
+                let target = file(path)?;
+                let PreparedTarget::File {
+                    before: Some(before),
+                    ..
+                } = &target
+                else {
+                    return Err(CoreError::CapabilityRejected(
+                        "Delete preparation requires an existing regular file".into(),
+                    ));
+                };
+                if before.directory
+                    || !proposal
+                        .metadata
+                        .get("file_sha256")
+                        .is_some_and(|digest| crate::features::valid_lower_hex_digest(digest))
+                    || !proposal
+                        .metadata
+                        .get("file_parent_identity")
+                        .is_some_and(|identity| !identity.is_empty())
+                {
+                    return Err(CoreError::CapabilityRejected(
+                        "Delete preparation identity or content fingerprint is invalid".into(),
+                    ));
+                }
+                (target, BTreeSet::from([Effect::Delete]))
+            }
+            Action::CopyFile {
+                source,
+                destination,
+            } => {
+                let source_before: Option<FileIdentity> = serde_json::from_str(
+                    proposal
+                        .metadata
+                        .get("file_source_precondition")
+                        .ok_or_else(|| {
+                            CoreError::CapabilityRejected(
+                                "Copy source preparation identity is missing".into(),
+                            )
+                        })?,
+                )?;
+                let source_before = source_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy source must be an existing regular file".into(),
+                        )
+                    })?;
+                let destination_before: Option<FileIdentity> = serde_json::from_str(
+                    proposal.metadata.get("file_precondition").ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy destination preparation identity is missing".into(),
+                        )
+                    })?,
+                )?;
+                let content_sha256 = proposal
+                    .metadata
+                    .get("file_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy source content fingerprint is missing".into(),
+                        )
+                    })?
+                    .clone();
+                let source_parent_identity = proposal
+                    .metadata
+                    .get("file_source_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy source parent identity is missing".into(),
+                        )
+                    })?
+                    .clone();
+                let destination_parent_identity = proposal
+                    .metadata
+                    .get("file_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Copy destination parent identity is missing".into(),
+                        )
+                    })?
+                    .clone();
+                if destination_before.is_some() {
+                    return Err(CoreError::CapabilityRejected(
+                        "Copy destination must remain absent during preparation".into(),
+                    ));
+                }
+                (
+                    PreparedTarget::FilePair {
+                        source: source.clone(),
+                        destination: destination.clone(),
+                        source_before,
+                        destination_before,
+                        source_parent_identity,
+                        destination_parent_identity,
+                        content_sha256,
+                        destination_sha256: None,
+                    },
+                    BTreeSet::from([Effect::Read, Effect::Create]),
+                )
+            }
+            Action::MoveFile {
+                source,
+                destination,
+            } => {
+                let source_before: Option<FileIdentity> = serde_json::from_str(
+                    proposal
+                        .metadata
+                        .get("file_source_precondition")
+                        .ok_or_else(|| {
+                            CoreError::CapabilityRejected(
+                                "Move source preparation identity is missing".into(),
+                            )
+                        })?,
+                )?;
+                let source_before = source_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move source must be an existing regular file".into(),
+                        )
+                    })?;
+                let destination_before: Option<FileIdentity> = serde_json::from_str(
+                    proposal.metadata.get("file_precondition").ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move destination preparation identity is missing".into(),
+                        )
+                    })?,
+                )?;
+                let content_sha256 = proposal
+                    .metadata
+                    .get("file_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move source content fingerprint is missing".into(),
+                        )
+                    })?
+                    .clone();
+                let source_parent_identity = proposal
+                    .metadata
+                    .get("file_source_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move source parent identity is missing".into(),
+                        )
+                    })?
+                    .clone();
+                let destination_parent_identity = proposal
+                    .metadata
+                    .get("file_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Move destination parent identity is missing".into(),
+                        )
+                    })?
+                    .clone();
+                if destination_before.is_some() {
+                    return Err(CoreError::CapabilityRejected(
+                        "Move destination must remain absent during preparation".into(),
+                    ));
+                }
+                (
+                    PreparedTarget::FilePair {
+                        source: source.clone(),
+                        destination: destination.clone(),
+                        source_before,
+                        destination_before,
+                        source_parent_identity,
+                        destination_parent_identity,
+                        content_sha256,
+                        destination_sha256: None,
+                    },
+                    BTreeSet::from([Effect::Read, Effect::Delete, Effect::Create]),
+                )
+            }
+            Action::CompareFiles { first, second } => {
+                let first_before: Option<FileIdentity> = serde_json::from_str(
+                    proposal
+                        .metadata
+                        .get("file_source_precondition")
+                        .ok_or_else(|| {
+                            CoreError::CapabilityRejected(
+                                "First comparison file identity is missing".into(),
+                            )
+                        })?,
+                )?;
+                let first_before = first_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "First comparison target must be a regular file".into(),
+                        )
+                    })?;
+                let second_before: Option<FileIdentity> = serde_json::from_str(
+                    proposal.metadata.get("file_precondition").ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Second comparison file identity is missing".into(),
+                        )
+                    })?,
+                )?;
+                let second_before = second_before
+                    .filter(|identity| !identity.directory)
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Second comparison target must be a regular file".into(),
+                        )
+                    })?;
+                let first_sha256 = proposal
+                    .metadata
+                    .get("file_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "First comparison fingerprint is missing".into(),
+                        )
+                    })?
+                    .clone();
+                let second_sha256 = proposal
+                    .metadata
+                    .get("file_second_sha256")
+                    .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Second comparison fingerprint is missing".into(),
+                        )
+                    })?
+                    .clone();
+                let first_parent_identity = proposal
+                    .metadata
+                    .get("file_source_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "First comparison parent identity is missing".into(),
+                        )
+                    })?
+                    .clone();
+                let second_parent_identity = proposal
+                    .metadata
+                    .get("file_parent_identity")
+                    .filter(|identity| !identity.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Second comparison parent identity is missing".into(),
+                        )
+                    })?
+                    .clone();
+                (
+                    PreparedTarget::FilePair {
+                        source: first.clone(),
+                        destination: second.clone(),
+                        source_before: first_before,
+                        destination_before: Some(second_before),
+                        source_parent_identity: first_parent_identity,
+                        destination_parent_identity: second_parent_identity,
+                        content_sha256: first_sha256,
+                        destination_sha256: Some(second_sha256),
+                    },
+                    BTreeSet::from([Effect::Read]),
+                )
+            }
             Action::FetchPublic { url, .. } => (
                 PreparedTarget::Network { url: url.clone() },
                 BTreeSet::from([Effect::Read, Effect::ReleaseData]),
@@ -255,7 +568,35 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::ControlApplication]),
             ),
-            Action::NavigateUrl { .. } => {
+            Action::ActivateApplicationControl { .. } => {
+                crate::application_target::ApplicationActivationAnchor::from_proposal(proposal)?;
+                let identity =
+                    crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+                if proposal.target_resource != identity.identifier {
+                    return Err(CoreError::CapabilityRejected(
+                        "Native activation resource changed".into(),
+                    ));
+                }
+                (
+                    PreparedTarget::Application { identity },
+                    BTreeSet::from([Effect::ControlApplication, Effect::ExternalCommitment]),
+                )
+            }
+            Action::TypeText { .. } => (
+                PreparedTarget::Application {
+                    identity: crate::application_target::ApplicationTarget::from_proposal(
+                        proposal,
+                    )?,
+                },
+                BTreeSet::from([Effect::ControlApplication]),
+            ),
+            Action::NavigateUrl { .. }
+            | Action::FollowBrowserLink { .. }
+            | Action::ActivateBrowserControl { .. }
+            | Action::SetBrowserControl { .. }
+            | Action::FillBrowserField { .. }
+            | Action::SelectBrowserOption { .. }
+            | Action::ScrollBrowserPage { .. } => {
                 let document: crate::browser_target::BrowserTarget = serde_json::from_str(
                     proposal.metadata.get("browser_target").ok_or_else(|| {
                         CoreError::CapabilityRejected(
@@ -264,9 +605,37 @@ impl PreparedAction {
                     })?,
                 )?;
                 document.validate()?;
+                if matches!(proposal.action, Action::ActivateBrowserControl { .. }) {
+                    crate::browser_target::BrowserActivationAnchor::from_proposal(proposal)?;
+                }
+                if matches!(
+                    &proposal.action,
+                    Action::SetBrowserControl { .. }
+                        | Action::FillBrowserField { .. }
+                        | Action::SelectBrowserOption { .. }
+                        | Action::FollowBrowserLink { .. }
+                        | Action::ActivateBrowserControl { .. }
+                        | Action::ScrollBrowserPage { .. }
+                ) && proposal.target_resource != document.origin
+                {
+                    return Err(CoreError::CapabilityRejected(
+                        "Browser control resource differs from its prepared document".into(),
+                    ));
+                }
                 (
                     PreparedTarget::Browser { document },
-                    BTreeSet::from([Effect::ExternalCommitment, Effect::ReleaseData]),
+                    if matches!(
+                        &proposal.action,
+                        Action::NavigateUrl { .. } | Action::FollowBrowserLink { .. }
+                    ) {
+                        BTreeSet::from([Effect::ExternalCommitment, Effect::ReleaseData])
+                    } else {
+                        BTreeSet::from([
+                            Effect::ControlApplication,
+                            Effect::ExternalCommitment,
+                            Effect::ReleaseData,
+                        ])
+                    },
                 )
             }
             Action::AskUser { .. } => (PreparedTarget::User, BTreeSet::new()),
@@ -368,7 +737,7 @@ mod tests {
 
     #[test]
     fn scope_never_grants_overwrite_or_external_effects() {
-        let root = PathBuf::from(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let root = PathBuf::from("/work");
         let mut contract = RunContract::local(Uuid::new_v4());
         contract.resources.push(ResourceScope {
             root: root.clone(),

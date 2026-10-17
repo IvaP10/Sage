@@ -30,6 +30,8 @@
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Sage uses the microphone only when you activate voice input, push-to-talk, or wake-word listening.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Sage captures one foreground app window only when you ask about your screen and enable local OCR. Images are not saved.</string>
   <key>NSCameraUsageDescription</key>
   <string>Sage uses the camera only when you open the peer-pairing QR scanner. Video is not recorded or retained.</string>
   <key>NSSpeechRecognitionUsageDescription</key>

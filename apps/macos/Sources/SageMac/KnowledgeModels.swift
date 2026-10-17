@@ -30,6 +30,7 @@ struct KnowledgeData: Decodable {
     let messages: [ConversationMessage]
     let memories: [MemoryRecord]
     let memoryEnabled: Bool
+    let interactionMode: String
 }
 
 struct SkillRecord: Decodable, Identifiable {

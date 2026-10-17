@@ -12,6 +12,7 @@ pub mod config;
 pub mod context;
 pub mod contracts;
 pub mod decisions;
+pub mod document_worker_process;
 pub mod domain;
 pub(crate) mod effect_ownership;
 pub mod engine;
@@ -27,6 +28,7 @@ pub mod inference_worker_process;
 #[cfg(feature = "qwen35-worker-generate")]
 pub mod inference_worker_provider;
 pub mod intent;
+pub mod interaction_mode;
 pub mod ipc;
 pub mod journal;
 pub mod knowledge;
@@ -34,6 +36,7 @@ mod learning;
 pub mod model;
 pub mod network;
 pub mod observation;
+pub mod openai_provider;
 pub mod peer_compute;
 pub mod peer_discovery;
 mod peer_identity;
@@ -42,7 +45,6 @@ mod preparation;
 pub mod procedure_stream;
 #[cfg(feature = "qwen35-evaluation")]
 pub mod qwen35_loader;
-#[cfg(any(feature = "qwen35-evaluation", feature = "qwen35-worker-generate"))]
 pub mod qwen_prompt;
 mod receipts;
 mod reconciliation;

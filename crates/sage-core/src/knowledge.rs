@@ -82,6 +82,7 @@ pub struct KnowledgeSnapshot {
     pub messages: Vec<Message>,
     pub memories: Vec<MemoryRecord>,
     pub memory_enabled: bool,
+    pub interaction_mode: String,
 }
 
 pub fn clipped(text: &str, characters: usize) -> String {

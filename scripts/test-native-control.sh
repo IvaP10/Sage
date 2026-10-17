@@ -20,3 +20,7 @@ swiftc -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/PresentationRefreshCoordinator.swift" \
   "$repository_root/scripts/presentation-refresh-smoke.swift" -o "$scratch/presentation"
 "$scratch/presentation"
+swiftc -swift-version 6 -parse-as-library \
+  "$repository_root/apps/macos/Sources/SageMac/NativeControlActivation.swift" \
+  "$repository_root/scripts/native-activation-smoke.swift" -o "$scratch/native-activation"
+"$scratch/native-activation"

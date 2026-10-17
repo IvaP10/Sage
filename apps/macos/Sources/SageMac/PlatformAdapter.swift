@@ -21,6 +21,7 @@ private struct FocusedReferenceObservation: Sendable {
     var windowTitle: String
     var resource: String
     var hasFocusedElement: Bool
+    var focusedElementSecure: Bool
     var selectedText: String
     var role: String
     var label: String
@@ -37,10 +38,110 @@ private struct InterfaceControlObservation: Sendable {
     var label: String
     var enabled: Bool
     var ancestors: [String]
+    var bounds: NormalizedControlBounds?
+    var screenFrame: AccessibilityFrame?
     var value: InterfaceControlValue?
     var step: Double?
     var minimum: Double?
     var maximum: Double?
+}
+
+private struct NormalizedControlBounds: Sendable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    var json: [String: Double] {
+        ["x": x, "y": y, "width": width, "height": height]
+    }
+}
+
+private struct AccessibilityFrame: Sendable {
+    var x: CGFloat
+    var y: CGFloat
+    var width: CGFloat
+    var height: CGFloat
+
+    var rect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+}
+
+private func accessibilityFrame(_ element: AXUIElement) -> AccessibilityFrame? {
+    var rawPosition: CFTypeRef?
+    var rawSize: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &rawPosition) == .success,
+          AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &rawSize) == .success,
+          let rawPosition, let rawSize,
+          CFGetTypeID(rawPosition) == AXValueGetTypeID(),
+          CFGetTypeID(rawSize) == AXValueGetTypeID() else { return nil }
+    let position = unsafeDowncast(rawPosition, to: AXValue.self)
+    let size = unsafeDowncast(rawSize, to: AXValue.self)
+    var point = CGPoint.zero
+    var dimensions = CGSize.zero
+    guard AXValueGetValue(position, .cgPoint, &point),
+          AXValueGetValue(size, .cgSize, &dimensions),
+          point.x.isFinite, point.y.isFinite,
+          dimensions.width.isFinite, dimensions.height.isFinite,
+          dimensions.width > 0, dimensions.height > 0 else { return nil }
+    return AccessibilityFrame(
+        x: point.x,
+        y: point.y,
+        width: dimensions.width,
+        height: dimensions.height
+    )
+}
+
+private func normalizedControlBounds(
+    _ target: AccessibilityFrame,
+    within window: AccessibilityFrame
+) -> NormalizedControlBounds? {
+    let targetRect = target.rect
+    let windowRect = window.rect
+    let intersection = targetRect.intersection(windowRect)
+    guard !intersection.isNull,
+          !intersection.isInfinite,
+          window.width.isFinite,
+          window.height.isFinite,
+          window.width > 0,
+          window.height > 0,
+          intersection.width > 0,
+          intersection.height > 0 else { return nil }
+    let x = Double((intersection.minX - windowRect.minX) / window.width)
+    let y = Double((intersection.minY - windowRect.minY) / window.height)
+    let width = Double(intersection.width / window.width)
+    let height = Double(intersection.height / window.height)
+    guard [x, y, width, height].allSatisfy(\.isFinite),
+          x >= 0, y >= 0, width > 0, height > 0,
+          x + width <= 1.000_001, y + height <= 1.000_001 else { return nil }
+    return NormalizedControlBounds(x: x, y: y, width: width, height: height)
+}
+
+private func clippedAccessibilityFrame(
+    _ target: AccessibilityFrame,
+    within window: AccessibilityFrame
+) -> AccessibilityFrame? {
+    let clipped = target.rect.intersection(window.rect)
+    guard !clipped.isNull, !clipped.isInfinite,
+          [clipped.minX, clipped.minY, clipped.width, clipped.height].allSatisfy(\.isFinite),
+          clipped.width > 0, clipped.height > 0 else { return nil }
+    return AccessibilityFrame(x: clipped.minX, y: clipped.minY, width: clipped.width, height: clipped.height)
+}
+
+private func guidanceControlMatches(_ control: InterfaceControlObservation, query: String) -> Bool {
+    func words(_ value: String) -> [String] {
+        let folded = value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        return folded.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+    }
+    let requested = words(query)
+    guard !requested.isEmpty, requested.count <= 6 else { return false }
+    let available = Set(words(([control.label] + control.ancestors).joined(separator: " ")))
+    return requested.allSatisfy { term in
+        available.contains { candidate in
+            candidate == term
+                || (term.count >= 4 && candidate.hasPrefix(term))
+                || (candidate.count >= 4 && term.hasPrefix(candidate))
+        }
+    }
 }
 
 private struct InterfaceDiscoveryObservation: Sendable {
@@ -81,26 +182,35 @@ private struct InterfaceControlReadback: Sendable {
 /// Accessibility calls can block while another app is slow to answer. Keep
 /// them off SwiftUI's main actor and serialize the OS queries.
 private actor FocusedReferencePreparation {
-    func inspect(processID: pid_t) -> FocusedReferenceObservation {
+    func inspect(processID: pid_t, referenceKind: String) -> FocusedReferenceObservation {
         guard AXIsProcessTrusted() else {
             return FocusedReferenceObservation(
                 accessibilityAvailable: false, hasWindow: false, windowTitle: "", resource: "",
-                hasFocusedElement: false, selectedText: "", role: "", label: ""
+                hasFocusedElement: false, focusedElementSecure: false,
+                selectedText: "", role: "", label: ""
             )
         }
         let root = AXUIElementCreateApplication(processID)
         let window = element(root, kAXFocusedWindowAttribute)
-        let focused = element(root, kAXFocusedUIElementAttribute)
+        let focused = ["selection", "screen"].contains(referenceKind)
+            ? element(root, kAXFocusedUIElementAttribute)
+            : nil
+        let focusedIsSecure = focused.map(secure) ?? false
         let safeFocus = focused.flatMap { secure($0) ? nil : $0 }
         return FocusedReferenceObservation(
             accessibilityAvailable: true,
             hasWindow: window != nil,
             windowTitle: window.map { string($0, kAXTitleAttribute) } ?? "",
-            resource: window.map { string($0, kAXDocumentAttribute) } ?? "",
-            hasFocusedElement: safeFocus != nil,
-            selectedText: safeFocus.map { string($0, kAXSelectedTextAttribute) } ?? "",
-            role: safeFocus.map { string($0, kAXRoleAttribute) } ?? "",
-            label: safeFocus.map(label) ?? ""
+            resource: referenceKind == "file"
+                ? (window.map { string($0, kAXDocumentAttribute) } ?? "")
+                : "",
+            hasFocusedElement: referenceKind == "selection" && safeFocus != nil,
+            focusedElementSecure: focusedIsSecure,
+            selectedText: referenceKind == "selection"
+                ? (safeFocus.map { string($0, kAXSelectedTextAttribute) } ?? "")
+                : "",
+            role: referenceKind == "selection" ? (safeFocus.map { string($0, kAXRoleAttribute) } ?? "") : "",
+            label: referenceKind == "selection" ? (safeFocus.map(label) ?? "") : ""
         )
     }
 
@@ -158,6 +268,7 @@ private actor InterfaceDiscoveryPreparation {
             )
         }
         AXUIElementSetMessagingTimeout(window, 0.25)
+        let windowFrame = accessibilityFrame(window)
         let deadline = Date().addingTimeInterval(1.0)
         var queue: [(AXUIElement, [String], Int)] = [(window, [], 0)]
         var controls: [InterfaceControlObservation] = []
@@ -176,7 +287,8 @@ private actor InterfaceDiscoveryPreparation {
                     ? (ancestors + [role, name]).joined(separator: "|")
                     : identifier
                 let enabled = (attribute(item, "AXEnabled") as? NSNumber)?.boolValue ?? false
-                let value = attribute(item, "AXValue").flatMap { raw -> InterfaceControlValue? in
+                let value = ["switch", "checkbox", "slider"].contains(semanticRole)
+                    ? attribute(item, "AXValue").flatMap { raw -> InterfaceControlValue? in
                     guard let number = raw as? NSNumber else { return nil }
                     if CFGetTypeID(number) == CFBooleanGetTypeID() {
                         return semanticRole == "switch" || semanticRole == "checkbox"
@@ -189,7 +301,7 @@ private actor InterfaceDiscoveryPreparation {
                     guard semanticRole == "slider" else { return nil }
                     let value = number.doubleValue
                     return value.isFinite ? .number(value) : nil
-                }
+                } : nil
                 let stepValue = semanticRole == "slider"
                     ? (attribute(item, "AXValueIncrement") as? NSNumber)?.doubleValue : nil
                 let step = stepValue.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -199,12 +311,19 @@ private actor InterfaceDiscoveryPreparation {
                 let maximumValue = semanticRole == "slider"
                     ? (attribute(item, "AXMaxValue") as? NSNumber)?.doubleValue : nil
                 let maximum = maximumValue.flatMap { $0.isFinite ? $0 : nil }
+                let visibleFrame = windowFrame.flatMap { frame in
+                    accessibilityFrame(item).flatMap { clippedAccessibilityFrame($0, within: frame) }
+                }
                 controls.append(InterfaceControlObservation(
                     identifier: controlIdentityDigest(semanticIdentity),
                     role: semanticRole,
                     label: String(name.prefix(256)),
                     enabled: enabled,
                     ancestors: ancestors.suffix(4).map { String($0.prefix(64)) },
+                    bounds: windowFrame.flatMap { frame in
+                        visibleFrame.flatMap { normalizedControlBounds($0, within: frame) }
+                    },
+                    screenFrame: visibleFrame,
                     value: value,
                     step: step,
                     minimum: minimum,
@@ -228,6 +347,55 @@ private actor InterfaceDiscoveryPreparation {
         )
     }
 
+    func highlightFrame(
+        processID: pid_t,
+        windowTitle expectedWindowTitle: String,
+        controlID: String,
+        role expectedRole: String,
+        label expectedLabel: String
+    ) -> CGRect? {
+        guard AXIsProcessTrusted(), controlID.count == 64 else { return nil }
+        let root = AXUIElementCreateApplication(processID)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+        guard let window = element(root, kAXFocusedWindowAttribute),
+              string(window, kAXTitleAttribute) == expectedWindowTitle,
+              let windowFrame = accessibilityFrame(window) else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.25)
+        let deadline = Date().addingTimeInterval(0.75)
+        var queue: [(AXUIElement, [String], Int)] = [(window, [], 0)]
+        var visited = 0
+        var matches: [CGRect] = []
+        while !queue.isEmpty, visited < maxInterfaceDiscoveryNodes, Date() < deadline {
+            let (item, ancestors, depth) = queue.removeFirst()
+            visited += 1
+            AXUIElementSetMessagingTimeout(item, 0.25)
+            if !secure(item) {
+                let rawRole = string(item, kAXRoleAttribute)
+                let name = label(item)
+                if (attribute(item, "AXVisible") as? NSNumber)?.boolValue == true,
+                   discoverableRole(rawRole) == expectedRole,
+                   name == expectedLabel, !name.isEmpty {
+                    let identifier = string(item, kAXIdentifierAttribute)
+                    let semanticIdentity = identifier.isEmpty
+                        ? (ancestors + [rawRole, name]).joined(separator: "|")
+                        : identifier
+                    if controlIdentityDigest(semanticIdentity) == controlID,
+                       let frame = accessibilityFrame(item).flatMap({ clippedAccessibilityFrame($0, within: windowFrame) }) {
+                        matches.append(frame.rect)
+                    }
+                }
+            }
+            guard depth < 8,
+                  let children = attribute(item, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            let ancestorNames = (ancestors + [String(label(item).prefix(64))]).suffix(4)
+            for child in children.prefix(max(0, maxInterfaceDiscoveryNodes - visited)) {
+                queue.append((child, Array(ancestorNames), depth + 1))
+            }
+        }
+        guard Date() < deadline, queue.isEmpty, matches.count == 1 else { return nil }
+        return matches.first
+    }
+
     private func discoverableRole(_ role: String) -> String? {
         switch role {
         case "AXSlider": "slider"
@@ -241,6 +409,8 @@ private actor InterfaceDiscoveryPreparation {
         case "AXTab": "tab"
         case "AXLink": "link"
         case "AXDisclosureTriangle": "disclosure_triangle"
+        case "AXTextField": "text_field"
+        case "AXTextArea": "text_area"
         default: nil
         }
     }
@@ -564,7 +734,10 @@ private actor InterfaceDiscoveryPreparation {
 
     private func label(_ element: AXUIElement) -> String {
         let title = string(element, kAXTitleAttribute)
-        return title.isEmpty ? string(element, kAXDescriptionAttribute) : title
+        if !title.isEmpty { return title }
+        let description = string(element, kAXDescriptionAttribute)
+        if !description.isEmpty { return description }
+        return string(element, kAXPlaceholderValueAttribute)
     }
 
     private func secure(_ element: AXUIElement) -> Bool {
@@ -583,6 +756,10 @@ final class PlatformAdapter {
     private let applicationPreparation = ApplicationIdentityPreparation()
     private let referencePreparation = FocusedReferencePreparation()
     private let discoveryPreparation = InterfaceDiscoveryPreparation()
+    private let controlHighlightOverlay = ControlHighlightOverlayController()
+    private let textEntryPreparation = NativeTextEntryPreparation()
+    private let controlActivation = NativeControlActivation()
+    private let screenTextOCR = ScreenTextOCR()
 
     init() {
         previousApplication = NSWorkspace.shared.frontmostApplication
@@ -604,7 +781,7 @@ final class PlatformAdapter {
             let payload = try JSONSerialization.jsonObject(with: Data(request.json.utf8)) as? [String: Any] ?? [:]
             let data: [String: Any]
             switch request.operation {
-            case "reference": data = await reference()
+            case "reference": data = try await reference(payload)
             case "observe": data = try observe(payload)
             case "application_identity":
                 let identifier = payload["application"] as? String ?? ""
@@ -656,6 +833,157 @@ final class PlatformAdapter {
                     "ancestors": readback.ancestors,
                     "enabled": readback.enabled,
                     "value": interfaceValueJSON(readback.value),
+                    "observed_at": formatter.string(from: readback.observedAt),
+                ]
+            case "prepare_application_activation", "refresh_application_activation", "observe_application_activation":
+                guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
+                let target = request.applicationTarget
+                let app = try await activationApplication(target)
+                let processID = app.processIdentifier
+                let intent = try nativeActivationIntent(payload["action"] as? [String: Any] ?? payload)
+                if request.operation == "observe_application_activation" {
+                    guard let value = payload["activation_anchor"] else { throw failure("Missing native activation binding") }
+                    let anchor = try decodeActivationAnchor(value)
+                    let readback = try await controlActivation.read(processID: processID, anchor: anchor, intent: intent)
+                    try await validateActivationApplication(app, target: target)
+                    let formatter = ISO8601DateFormatter()
+                    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                    data = [
+                        "binding_id": readback.bindingID,
+                        "selector": ["role": readback.selector.role, "label": readback.selector.label],
+                        "visible": readback.visible,
+                        "observed_at": formatter.string(from: readback.observedAt),
+                    ]
+                } else {
+                    let prior = payload["prior_anchor"]
+                    let anchor: NativeActivationAnchor
+                    if request.operation == "refresh_application_activation" {
+                        guard let prior, !(prior is NSNull) else { throw failure("Missing prior native activation binding") }
+                        anchor = try await controlActivation.refresh(
+                            processID: processID, anchor: decodeActivationAnchor(prior), intent: intent
+                        )
+                    } else {
+                        guard prior == nil || prior is NSNull else { throw failure("Initial activation cannot reuse a binding") }
+                        anchor = try await controlActivation.prepare(processID: processID, intent: intent)
+                    }
+                    try await validateActivationApplication(app, target: target)
+                    guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+                        throw failure("Native activation preparation expired")
+                    }
+                    data = ["activation_anchor": try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
+            case "prepare_application_text_entry":
+                guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
+                let target = request.applicationTarget
+                guard let active = currentExternalApplication(),
+                      active.bundleIdentifier == target.identifier,
+                      active.processIdentifier > 0 else {
+                    throw failure("The requested application is not the current external target")
+                }
+                let app = try exactRunning(target)
+                let processID = app.processIdentifier
+                guard active.processIdentifier == processID else {
+                    throw failure("The foreground application's process changed during text preparation")
+                }
+                try await Task.detached(priority: .userInitiated) {
+                    try SignedApplicationIdentity.validateProcess(processID, target: target)
+                }.value
+                guard payload["prior_anchor"] == nil || payload["prior_anchor"] is NSNull else {
+                    throw failure("Initial focused text-entry preparation cannot reuse a prior binding")
+                }
+                let selector = try nativeTextEntrySelector(payload["selector"])
+                let text = payload["text"] as? String ?? ""
+                let anchor = try await textEntryPreparation.prepare(
+                    processID: processID,
+                    selector: selector,
+                    text: text
+                )
+                guard currentExternalApplication()?.processIdentifier == processID,
+                      NSRunningApplication(processIdentifier: processID)?.isTerminated == false,
+                      request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+                    throw failure("The signed foreground app changed during text preparation")
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
+                data = ["text_entry_anchor": try textEntryAnchorJSON(anchor)]
+            case "refresh_application_text_entry":
+                guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
+                let target = request.applicationTarget
+                guard let active = currentExternalApplication(),
+                      active.bundleIdentifier == target.identifier,
+                      active.processIdentifier > 0 else {
+                    throw failure("The requested application is no longer the current external target")
+                }
+                let app = try exactRunning(target)
+                let processID = app.processIdentifier
+                guard active.processIdentifier == processID else {
+                    throw failure("The foreground application's process changed during text refresh")
+                }
+                try await Task.detached(priority: .userInitiated) {
+                    try SignedApplicationIdentity.validateProcess(processID, target: target)
+                }.value
+                guard let priorValue = payload["prior_anchor"], !(priorValue is NSNull) else {
+                    throw failure("Focused text-entry refresh omitted the original binding")
+                }
+                let priorData = try JSONSerialization.data(withJSONObject: priorValue)
+                let priorAnchor = try JSONDecoder().decode(NativeTextEntryAnchor.self, from: priorData)
+                try validateTextEntryAnchor(priorAnchor)
+                let selector = try nativeTextEntrySelector(payload["selector"])
+                let text = payload["text"] as? String ?? ""
+                let anchor = try await textEntryPreparation.refresh(
+                    processID: processID,
+                    selector: selector,
+                    anchor: priorAnchor,
+                    text: text
+                )
+                guard currentExternalApplication()?.processIdentifier == processID,
+                      NSRunningApplication(processIdentifier: processID)?.isTerminated == false,
+                      request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+                    throw failure("The signed foreground app changed during text refresh")
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
+                data = ["text_entry_anchor": try textEntryAnchorJSON(anchor)]
+            case "observe_application_text_entry":
+                guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
+                let target = request.applicationTarget
+                let controlID = payload["control_id"] as? String ?? ""
+                let bindingID = payload["binding_id"] as? String ?? ""
+                guard let active = currentExternalApplication(),
+                      active.bundleIdentifier == target.identifier,
+                      active.processIdentifier > 0 else {
+                    throw failure("The focused text-field target is no longer active")
+                }
+                let app = try exactRunning(target)
+                let processID = app.processIdentifier
+                guard active.processIdentifier == processID else {
+                    throw failure("The focused text-field process changed before readback")
+                }
+                try await Task.detached(priority: .userInitiated) {
+                    try SignedApplicationIdentity.validateProcess(processID, target: target)
+                }.value
+                let readback = try await textEntryPreparation.read(
+                    processID: processID,
+                    controlID: controlID,
+                    bindingID: bindingID
+                )
+                guard currentExternalApplication()?.processIdentifier == processID,
+                      NSRunningApplication(processIdentifier: processID)?.isTerminated == false else {
+                    throw failure("The signed foreground app changed during text readback")
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                data = [
+                    "control_id": readback.controlID,
+                    "role": readback.role,
+                    "label": readback.label,
+                    "value_sha256": readback.valueSHA256,
+                    "selection_location": readback.selectionLocation,
+                    "selection_length": readback.selectionLength,
                     "observed_at": formatter.string(from: readback.observedAt),
                 ]
             case "discover_interface":
@@ -821,28 +1149,40 @@ final class PlatformAdapter {
         return nil
     }
 
-    /// Minimal foreground fields used only when the user's request explicitly
-    /// refers to a current selection, document, window, or page.
-    private func reference() async -> [String: Any] {
-        let front = NSWorkspace.shared.frontmostApplication
-        let app = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? previousApplication : front
+    /// Scoped foreground fields and (only for screen/window/app requests) a
+    /// bounded interactive-control summary. Called only for explicit references.
+    private func reference(_ payload: [String: Any]) async throws -> [String: Any] {
+        if payload["highlight_query"] != nil { controlHighlightOverlay.hide() }
+        let referenceKind = payload["reference_kind"] as? String ?? "selection"
+        guard ["selection", "file", "page", "window", "application", "screen"].contains(referenceKind) else {
+            return ["available": false, "reason": "The requested current-reference scope is invalid."]
+        }
+        let app = currentExternalApplication()
         guard let app else { return ["available": false, "reason": "No foreground application is available."] }
+        if let excluded = excludedReference(app) { return excluded }
         var result: [String: Any] = [
             "active_application": app.bundleIdentifier ?? "",
             "application_name": app.localizedName ?? "Current app",
-            "available": false,
+            "available": referenceKind == "application",
         ]
-        let observation = await referencePreparation.inspect(processID: app.processIdentifier)
-        guard observation.accessibilityAvailable else {
+        let processID = app.processIdentifier
+        let observation = await referencePreparation.inspect(
+            processID: processID,
+            referenceKind: referenceKind
+        )
+        if let excluded = excludedReference(app) { return excluded }
+        result["accessibility_available"] = observation.accessibilityAvailable
+        if !observation.accessibilityAvailable && referenceKind != "application" {
+            result["available"] = false
             result["reason"] = "Accessibility access is off."
             return result
         }
         if observation.hasWindow {
             result["active_window"] = observation.windowTitle
-            result["current_resource"] = observation.resource
+            if referenceKind == "file" { result["current_resource"] = observation.resource }
             result["available"] = true
         }
-        if observation.hasFocusedElement {
+        if referenceKind == "selection", observation.hasFocusedElement {
             result["selected_text"] = observation.selectedText
             result["selection"] = [
                 "role": observation.role,
@@ -850,7 +1190,172 @@ final class PlatformAdapter {
             ]
             result["available"] = true
         }
-        return result
+        if ["screen", "window", "application"].contains(referenceKind), observation.hasWindow {
+            let controls = await discoveryPreparation.inspect(processID: processID)
+            let stillForeground = currentExternalApplication()?.processIdentifier == processID
+                && NSRunningApplication(processIdentifier: processID)?.isTerminated == false
+            guard stillForeground else {
+                return [
+                    "available": false,
+                    "target_changed": true,
+                    "reason": "The foreground application changed during observation.",
+                ]
+            }
+            if let excluded = excludedReference(app) { return excluded }
+            result["accessibility_available"] = controls.accessibilityAvailable
+            result["observation_truncated"] = controls.truncated
+            result["visible_controls"] = controls.controls.map { control in
+                var value: [String: Any] = [
+                    "id": control.identifier,
+                    "role": control.role,
+                    "label": control.label,
+                    "enabled": control.enabled,
+                    "ancestors": control.ancestors,
+                ]
+                if let bounds = control.bounds {
+                    value["bounds"] = bounds.json
+                }
+                return value
+            }
+            result["control_coordinate_space"] = "window_normalized_top_left"
+            if referenceKind == "screen",
+               let query = payload["highlight_query"] as? String,
+               !query.isEmpty {
+                let target = controls.truncated || controls.windowTitle != observation.windowTitle
+                    ? []
+                    : controls.controls.filter {
+                        control in
+                        control.bounds != nil
+                            && control.screenFrame != nil
+                            && guidanceControlMatches(control, query: query)
+                    }
+                if !observation.focusedElementSecure, target.count == 1,
+                   let matched = target.first, let frame = matched.screenFrame?.rect {
+                    let targetID = matched.identifier
+                    let targetRole = matched.role
+                    let targetLabel = matched.label
+                    let windowTitle = controls.windowTitle
+                    controlHighlightOverlay.show(accessibilityFrame: frame, label: targetLabel) { [weak self] in
+                        await self?.freshHighlightFrame(
+                            processID: processID,
+                            windowTitle: windowTitle,
+                            controlID: targetID,
+                            role: targetRole,
+                            label: targetLabel
+                        )
+                    }
+                    result["visual_guidance"] = [
+                        "status": "shown",
+                        "target_label": targetLabel,
+                        "target_role": targetRole,
+                        "expires_in_ms": 12_000,
+                        "coordinate_space": "accessibility_screen_top_left",
+                    ]
+                } else {
+                    result["visual_guidance"] = [
+                        "status": "unavailable",
+                        "reason": observation.focusedElementSecure
+                            ? "Visual guidance is disabled while a secure field has focus."
+                            : "No unique visible accessibility control matched the requested location.",
+                    ]
+                    controlHighlightOverlay.hide()
+                }
+            }
+        }
+        if referenceKind == "screen",
+           UserDefaults.standard.bool(forKey: "screenTextObservationEnabled") {
+            if let excluded = excludedReference(app) { return excluded }
+            let capture = try await screenTextOCR.inspect(
+                processID: processID,
+                windowTitle: observation.hasWindow ? observation.windowTitle : "",
+                focusedElementSecure: observation.focusedElementSecure
+            )
+            guard UserDefaults.standard.bool(forKey: "screenTextObservationEnabled") else {
+                result["screen_text_available"] = false
+                result["screen_text_truncated"] = false
+                result["screen_text_reason"] = "Local screen OCR was turned off during observation."
+                return result
+            }
+            let refreshedWindow = await referencePreparation.inspect(
+                processID: processID,
+                referenceKind: "screen"
+            )
+            guard refreshedWindow.accessibilityAvailable,
+                  refreshedWindow.hasWindow == observation.hasWindow,
+                  refreshedWindow.windowTitle == observation.windowTitle,
+                  !refreshedWindow.focusedElementSecure,
+                  currentExternalApplication()?.processIdentifier == processID,
+                  NSRunningApplication(processIdentifier: processID)?.isTerminated == false else {
+                return [
+                    "available": false,
+                    "target_changed": true,
+                    "reason": "The foreground application changed during screen OCR.",
+                ]
+            }
+            if let excluded = excludedReference(app) { return excluded }
+            result["screen_text_available"] = capture.available
+            result["screen_text_truncated"] = capture.truncated
+            if capture.available {
+                result["screen_text"] = capture.text
+                result["screen_text_coordinate_space"] = "captured_window_image_normalized_bottom_left"
+                result["screen_text_regions"] = capture.regions.map { region in
+                    [
+                        "text": region.text,
+                        "confidence": region.confidence,
+                        "x": region.x,
+                        "y": region.y,
+                        "width": region.width,
+                        "height": region.height,
+                    ] as [String: Any]
+                }
+                result["available"] = true
+            } else if let reason = capture.reason {
+                result["screen_text_reason"] = reason
+            }
+        }
+        return excludedReference(app) ?? result
+    }
+
+    private func freshHighlightFrame(
+        processID: pid_t,
+        windowTitle: String,
+        controlID: String,
+        role: String,
+        label: String
+    ) async -> CGRect? {
+        guard let app = currentExternalApplication(),
+              app.processIdentifier == processID,
+              !app.isTerminated,
+              excludedReference(app) == nil else { return nil }
+        let frame = await discoveryPreparation.highlightFrame(
+            processID: processID,
+            windowTitle: windowTitle,
+            controlID: controlID,
+            role: role,
+            label: label
+        )
+        guard let frame,
+              currentExternalApplication()?.processIdentifier == processID,
+              NSRunningApplication(processIdentifier: processID)?.isTerminated == false,
+              let current = currentExternalApplication(), excludedReference(current) == nil else { return nil }
+        return frame
+    }
+
+    private func excludedReference(_ app: NSRunningApplication) -> [String: Any]? {
+        let configuration = UserDefaults.standard.string(
+            forKey: ScreenObservationExclusionPolicy.settingsKey
+        ) ?? ""
+        guard ScreenObservationExclusionPolicy.excludes(
+            identifier: app.bundleIdentifier,
+            configuration: configuration
+        ) else { return nil }
+        return [
+            "available": false,
+            "active_application": app.bundleIdentifier ?? "",
+            "application_name": app.localizedName ?? "Current app",
+            "screen_observation_excluded": true,
+            "reason": "Context observation is disabled for this application.",
+        ]
     }
 
     private func observe(_ payload: [String: Any]) throws -> [String: Any] {
@@ -905,7 +1410,7 @@ final class PlatformAdapter {
               grant.operations.count == 2, Set(grant.operations) == ["observe", "control"],
               grant.actionDigest.utf8.count == 64,
               grant.actionDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              ["open_application", "set_application_control"].contains(actionKind),
+              ["open_application", "set_application_control", "type_text", "activate_application_control"].contains(actionKind),
               action["application"] as? String == target.identifier,
               target.identifier != Bundle.main.bundleIdentifier,
               case .application(let identifier) = grant.resource, identifier == target.identifier else {
@@ -922,6 +1427,37 @@ final class PlatformAdapter {
         }
         if actionKind == "set_application_control" {
             return try await executeApplicationControl(request, payload, action, target, expires)
+        }
+        if actionKind == "type_text" {
+            return try await executeApplicationTextEntry(request, payload, action, target, expires)
+        }
+        if actionKind == "activate_application_control" {
+            let app = try await activationApplication(target)
+            guard let value = payload["application_activation_anchor"] else { throw failure("Missing prepared native activation") }
+            let anchor = try decodeActivationAnchor(value)
+            let intent = try nativeActivationIntent(action)
+            let deadline = min(expires, Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+            _ = try await controlActivation.refresh(processID: app.processIdentifier, anchor: anchor, intent: intent)
+            try Task.checkCancellation()
+            guard deadline > Date(), !app.isTerminated,
+                  currentExternalApplication()?.processIdentifier == app.processIdentifier,
+                  excludedReference(app) == nil, app.activate() else {
+                throw failure("The approved application could not be activated")
+            }
+            let activationDeadline = min(deadline, Date().addingTimeInterval(0.5))
+            while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+                try Task.checkCancellation()
+                guard Date() < activationDeadline,
+                      currentExternalApplication()?.processIdentifier == app.processIdentifier else {
+                    throw failure("The foreground application changed before native activation")
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await controlActivation.activate(
+                processID: app.processIdentifier, anchor: anchor, intent: intent, deadline: deadline
+            )
+            try await validateActivationApplication(app, target: target)
+            return (app, ["activated": true, "external_effects_verified": false])
         }
         if !NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier).isEmpty {
             let app = try exactRunning(target)
@@ -1018,6 +1554,156 @@ final class PlatformAdapter {
             "control_id": controlID,
             "set_call_succeeded": setSucceeded,
         ])
+    }
+
+    private func executeApplicationTextEntry(
+        _ request: Sage_Ipc_V2_AdapterRequest,
+        _ payload: [String: Any],
+        _ action: [String: Any],
+        _ target: Sage_Ipc_V2_ApplicationTarget,
+        _ grantExpiry: Date
+    ) async throws -> (NSRunningApplication, [String: Any]) {
+        guard action["sensitive"] as? Bool == false,
+              let text = action["text"] as? String,
+              !text.isEmpty,
+              text.utf8.count <= 4_096,
+              !text.contains("\0"),
+              let anchorObject = payload["application_text_entry_anchor"] else {
+            throw failure("Focused text-entry action or binding is malformed")
+        }
+        let anchorData = try JSONSerialization.data(withJSONObject: anchorObject)
+        let anchor = try JSONDecoder().decode(NativeTextEntryAnchor.self, from: anchorData)
+        try validateTextEntryAnchor(anchor)
+        guard anchor.expectedSelectionLocation
+                == anchor.selectionLocation + UInt64((text as NSString).length) else {
+            throw failure("Focused text-entry binding is malformed")
+        }
+        let selector = try nativeTextEntrySelector(action["selector"])
+        if let selector, (selector.role != anchor.role || selector.label != anchor.label) {
+            throw failure("Focused field differs from the approved selector")
+        }
+        guard let active = currentExternalApplication(),
+              active.bundleIdentifier == target.identifier,
+              active.processIdentifier == pid_t(anchor.processID),
+              active.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            throw failure("The approved signed application is no longer the external target")
+        }
+        let app = try exactRunning(target)
+        let processID = app.processIdentifier
+        guard active.processIdentifier == processID,
+              !app.isTerminated,
+              !Task.isCancelled,
+              grantExpiry > Date(),
+              request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+            throw failure("The approved app or one-use text-entry grant changed before dispatch")
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try SignedApplicationIdentity.validateProcess(processID, target: target)
+        }.value
+        guard currentExternalApplication()?.processIdentifier == processID,
+              grantExpiry > Date(),
+              request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+            throw failure("The approved application changed during target validation")
+        }
+        try await textEntryPreparation.insert(processID: processID, anchor: anchor, text: text)
+        guard currentExternalApplication()?.processIdentifier == processID,
+              NSRunningApplication(processIdentifier: processID)?.isTerminated == false else {
+            throw failure("The signed foreground target changed during text insertion")
+        }
+        return (app, [
+            "control_id": anchor.controlID,
+            "value_sha256": anchor.expectedValueSHA256,
+            "selection_location": anchor.expectedSelectionLocation,
+        ])
+    }
+
+    private func activationApplication(_ target: Sage_Ipc_V2_ApplicationTarget) async throws -> NSRunningApplication {
+        let app = try exactRunning(target)
+        try await validateActivationApplication(app, target: target)
+        return app
+    }
+
+    private func validateActivationApplication(_ app: NSRunningApplication, target: Sage_Ipc_V2_ApplicationTarget) async throws {
+        let processID = app.processIdentifier
+        guard processID > 0, !app.isTerminated,
+              let active = currentExternalApplication(), active.processIdentifier == processID,
+              active.bundleIdentifier == target.identifier, excludedReference(active) == nil else {
+            throw failure("The native activation target changed or is excluded from observation")
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try SignedApplicationIdentity.validateProcess(processID, target: target)
+        }.value
+        try Task.checkCancellation()
+        guard currentExternalApplication()?.processIdentifier == processID,
+              !app.isTerminated, excludedReference(app) == nil else {
+            throw failure("The native activation application changed during identity validation")
+        }
+    }
+
+    private func nativeActivationIntent(_ value: [String: Any]) throws -> NativeActivationIntent {
+        func selector(_ key: String, activation: Bool) throws -> NativeActivationSelector {
+            guard let raw = value[key] as? [String: Any],
+                  Set(raw.keys).isSubset(of: ["role", "label", "automation_id", "browser_selector"]),
+                  raw["automation_id"] == nil || raw["automation_id"] is NSNull,
+                  raw["browser_selector"] == nil || raw["browser_selector"] is NSNull,
+                  let role = raw["role"] as? String, let label = raw["label"] as? String else {
+                throw NativeActivationError.invalidSelector
+            }
+            let result = NativeActivationSelector(role: role, label: label)
+            try result.validate(activation: activation)
+            return result
+        }
+        guard let rawVisible = value["expected_visible"] as? NSNumber,
+              CFGetTypeID(rawVisible) == CFBooleanGetTypeID() else { throw NativeActivationError.invalidSelector }
+        return NativeActivationIntent(
+            selector: try selector("selector", activation: true),
+            expectedSelector: try selector("expected_selector", activation: false),
+            expectedVisible: rawVisible.boolValue
+        )
+    }
+
+    private func decodeActivationAnchor(_ value: Any) throws -> NativeActivationAnchor {
+        try JSONDecoder().decode(NativeActivationAnchor.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+
+    private func textEntryAnchorJSON(_ anchor: NativeTextEntryAnchor) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(anchor)
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw failure("Could not encode focused text-entry binding")
+        }
+        return value
+    }
+
+    private func nativeTextEntrySelector(_ value: Any?) throws -> NativeTextEntrySelector? {
+        guard let value, !(value is NSNull) else { return nil }
+        guard let selector = value as? [String: Any],
+              Set(selector.keys) == Set(["role", "label"]),
+              let role = selector["role"] as? String,
+              let label = selector["label"] as? String,
+              ["text_field", "text_area"].contains(role),
+              !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              label.utf8.count <= 160,
+              !label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw failure("Focused text-entry selector is malformed")
+        }
+        return NativeTextEntrySelector(role: role, label: label)
+    }
+
+    private func validateTextEntryAnchor(_ anchor: NativeTextEntryAnchor) throws {
+        guard UUID(uuidString: anchor.bindingID) != nil,
+              anchor.processID > 0,
+              validControlDigest(anchor.controlID),
+              validControlDigest(anchor.originalValueSHA256),
+              validControlDigest(anchor.expectedValueSHA256),
+              ["text_field", "text_area"].contains(anchor.role),
+              !anchor.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              anchor.label.utf8.count <= 256,
+              !anchor.label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              anchor.selectionLocation <= 1_048_576,
+              anchor.selectionLength <= 1_048_576,
+              anchor.expectedSelectionLocation <= 1_052_672 else {
+            throw failure("Focused text-entry binding is malformed")
+        }
     }
 
     private func validControlDigest(_ value: String) -> Bool {

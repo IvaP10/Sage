@@ -18,6 +18,29 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
             page_size: *page_size,
             cursor: cursor.clone(),
         },
+        Action::SearchFiles {
+            root,
+            query,
+            max_results,
+        } => {
+            let root_identity = proposal
+                .metadata
+                .get("file_precondition")
+                .and_then(|value| {
+                    serde_json::from_str::<Option<crate::contracts::FileIdentity>>(value).ok()
+                })
+                .flatten()
+                .filter(|identity| identity.directory)
+                .ok_or_else(|| {
+                    CoreError::InvalidAction("Search root identity is unavailable".into())
+                })?;
+            ExpectedOutcome::FilesSearched {
+                root: root.clone(),
+                root_identity,
+                query_sha256: format!("{:x}", Sha256::digest(query.as_bytes())),
+                max_results: *max_results,
+            }
+        }
         Action::FetchPublic { url, .. } => ExpectedOutcome::PublicResource { url: url.clone() },
         Action::ReadFile { path, max_bytes }
             if proposal.metadata.contains_key("procedure_stream_output") =>
@@ -162,6 +185,98 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
             path: path.clone(),
             sha256: format!("{:x}", Sha256::digest(content.as_bytes())),
         },
+        Action::CopyFile { destination, .. } => match proposal
+            .metadata
+            .get("file_sha256")
+            .filter(|value| crate::features::valid_lower_hex_digest(value))
+        {
+            Some(sha256) => ExpectedOutcome::FileContains {
+                path: destination.clone(),
+                sha256: sha256.clone(),
+            },
+            None => proposal.expected_outcome.clone(),
+        },
+        Action::CompareFiles { first, second } => {
+            let first_sha = proposal
+                .metadata
+                .get("file_sha256")
+                .filter(|value| crate::features::valid_lower_hex_digest(value));
+            let second_sha = proposal
+                .metadata
+                .get("file_second_sha256")
+                .filter(|value| crate::features::valid_lower_hex_digest(value));
+            let first_parent = proposal
+                .metadata
+                .get("file_source_parent_identity")
+                .filter(|value| !value.is_empty());
+            let second_parent = proposal
+                .metadata
+                .get("file_parent_identity")
+                .filter(|value| !value.is_empty());
+            match (first_sha, second_sha, first_parent, second_parent) {
+                (Some(first_sha), Some(second_sha), Some(first_parent), Some(second_parent)) => {
+                    ExpectedOutcome::FilesCompared {
+                        first: first.clone(),
+                        second: second.clone(),
+                        first_sha256: first_sha.clone(),
+                        second_sha256: second_sha.clone(),
+                        first_parent_identity: first_parent.clone(),
+                        second_parent_identity: second_parent.clone(),
+                    }
+                }
+                _ => proposal.expected_outcome.clone(),
+            }
+        }
+        Action::MoveFile {
+            source,
+            destination,
+        } => {
+            let identity = proposal
+                .metadata
+                .get("file_source_precondition")
+                .and_then(|value| {
+                    serde_json::from_str::<Option<crate::contracts::FileIdentity>>(value).ok()
+                })
+                .flatten()
+                .filter(|identity| !identity.directory)
+                .ok_or_else(|| {
+                    CoreError::InvalidAction("Move source identity is unavailable".into())
+                })?;
+            let source_parent_identity = proposal
+                .metadata
+                .get("file_source_parent_identity")
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    CoreError::InvalidAction("Move source parent identity is unavailable".into())
+                })?
+                .clone();
+            let destination_parent_identity = proposal
+                .metadata
+                .get("file_parent_identity")
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    CoreError::InvalidAction(
+                        "Move destination parent identity is unavailable".into(),
+                    )
+                })?
+                .clone();
+            let sha256 = proposal
+                .metadata
+                .get("file_sha256")
+                .filter(|value| crate::features::valid_lower_hex_digest(value))
+                .ok_or_else(|| {
+                    CoreError::InvalidAction("Move source fingerprint is unavailable".into())
+                })?
+                .clone();
+            ExpectedOutcome::FileMoved {
+                source: source.clone(),
+                destination: destination.clone(),
+                identity,
+                source_parent_identity,
+                destination_parent_identity,
+                sha256,
+            }
+        }
         Action::CreateFolder { path } => ExpectedOutcome::Condition {
             condition: Condition::FolderExists { path: path.clone() },
         },
@@ -178,6 +293,188 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
             control_id: control_id.clone(),
             value: value.clone(),
         },
+        Action::ActivateApplicationControl {
+            expected_selector,
+            expected_visible,
+            ..
+        } => {
+            let anchor =
+                crate::application_target::ApplicationActivationAnchor::from_proposal(proposal)?;
+            ExpectedOutcome::ApplicationElementVisibility {
+                target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+                process_id: anchor.process_id,
+                binding_id: anchor.binding_id,
+                selector: expected_selector.clone(),
+                visible: *expected_visible,
+            }
+        }
+        Action::TypeText { .. } => {
+            let anchor: crate::application_target::ApplicationTextEntryAnchor =
+                serde_json::from_str(
+                    proposal
+                        .metadata
+                        .get("application_text_entry_anchor")
+                        .ok_or_else(|| {
+                            CoreError::InvalidAction(
+                                "Focused text-entry binding is unavailable".into(),
+                            )
+                        })?,
+                )?;
+            anchor.validate()?;
+            ExpectedOutcome::ApplicationTextValue {
+                target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+                process_id: anchor.process_id,
+                control_id: anchor.control_id,
+                value_sha256: anchor.expected_value_sha256,
+                selection_location: anchor.expected_selection_location,
+                selection_length: 0,
+            }
+        }
+        Action::SetBrowserControl { selector, value } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            if proposal.target_resource != target.origin {
+                return Err(CoreError::InvalidAction(
+                    "Browser control resource does not match the paired tab".into(),
+                ));
+            }
+            ExpectedOutcome::Condition {
+                condition: Condition::BrowserControlValue {
+                    target,
+                    selector: selector.clone(),
+                    value: *value,
+                },
+            }
+        }
+        Action::FillBrowserField { selector, text } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            if proposal.target_resource != target.origin {
+                return Err(CoreError::InvalidAction(
+                    "Browser field resource does not match the paired tab".into(),
+                ));
+            }
+            ExpectedOutcome::Condition {
+                condition: Condition::BrowserFieldValue {
+                    target,
+                    selector: selector.clone(),
+                    value_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                },
+            }
+        }
+        Action::SelectBrowserOption {
+            selector,
+            option_label,
+        } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            if proposal.target_resource != target.origin {
+                return Err(CoreError::InvalidAction(
+                    "Browser dropdown resource does not match the paired tab".into(),
+                ));
+            }
+            ExpectedOutcome::Condition {
+                condition: Condition::BrowserSelectValue {
+                    target,
+                    selector: selector.clone(),
+                    option_sha256: format!("{:x}", Sha256::digest(option_label.as_bytes())),
+                },
+            }
+        }
+        Action::ActivateBrowserControl {
+            expected_selector,
+            expected_visible,
+            ..
+        } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            crate::browser_target::BrowserActivationAnchor::from_proposal(proposal)?;
+            if proposal.target_resource != target.origin {
+                return Err(CoreError::InvalidAction(
+                    "Browser activation resource differs from the paired tab".into(),
+                ));
+            }
+            ExpectedOutcome::Condition {
+                condition: Condition::BrowserElementVisibility {
+                    target,
+                    selector: expected_selector.clone(),
+                    visible: *expected_visible,
+                },
+            }
+        }
+        Action::FollowBrowserLink { .. } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            let destination = proposal.metadata.get("browser_link_url").ok_or_else(|| {
+                CoreError::InvalidAction("Prepared browser link destination is unavailable".into())
+            })?;
+            let parsed = url::Url::parse(destination).map_err(|_| {
+                CoreError::InvalidAction("Prepared browser link destination is invalid".into())
+            })?;
+            if proposal.target_resource != target.origin
+                || destination.len() > 4096
+                || parsed.origin().ascii_serialization() != target.origin
+                || !matches!(parsed.scheme(), "http" | "https")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || parsed.as_str() != destination
+                || destination == target.url.as_str()
+            {
+                return Err(CoreError::InvalidAction(
+                    "Prepared browser link differs from the paired origin".into(),
+                ));
+            }
+            ExpectedOutcome::Condition {
+                condition: Condition::UrlEquals {
+                    url: destination.clone(),
+                },
+            }
+        }
+        Action::ScrollBrowserPage { direction, pixels } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            let start_y = proposal
+                .metadata
+                .get("browser_scroll_start_y")
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && (0.0..=10_000_000.0).contains(value))
+                .ok_or_else(|| {
+                    CoreError::InvalidAction(
+                        "Prepared browser scroll position is unavailable".into(),
+                    )
+                })?;
+            if proposal.target_resource != target.origin || !(100..=1_000).contains(pixels) {
+                return Err(CoreError::InvalidAction(
+                    "Browser scroll scope or distance is invalid".into(),
+                ));
+            }
+            ExpectedOutcome::BrowserScrolled {
+                target,
+                start_y,
+                direction: *direction,
+                pixels: *pixels,
+            }
+        }
         Action::NavigateUrl {
             url,
             new_tab: false,
@@ -230,6 +527,46 @@ impl Verifier {
                             && observed_value == value
                     ))
             }
+            ExpectedOutcome::ApplicationElementVisibility { target, process_id, binding_id, selector, visible } => {
+                target.validate().is_ok()
+                    && *process_id > 0
+                    && uuid::Uuid::parse_str(binding_id).is_ok_and(|id| id.get_version_num() == 4)
+                    && observation.evidence.iter().any(|evidence| matches!(
+                        evidence,
+                        Evidence::ApplicationElementVisibility {
+                            target: observed_target,
+                            process_id: observed_process,
+                            binding_id: observed_binding,
+                            selector: observed_selector,
+                            visible: observed_visible,
+                        } if observed_target == target
+                            && observed_process == process_id
+                            && observed_binding == binding_id
+                            && observed_selector == selector
+                            && observed_visible == visible
+                    ))
+            }
+            ExpectedOutcome::ApplicationTextValue { target, process_id, control_id, value_sha256, selection_location, selection_length } => {
+                target.validate().is_ok()
+                    && *process_id > 0
+                    && crate::features::valid_lower_hex_digest(value_sha256)
+                    && observation.evidence.iter().any(|evidence| matches!(
+                        evidence,
+                        Evidence::ApplicationTextValue {
+                            target: observed_target,
+                            process_id: observed_process_id,
+                            control_id: observed_control,
+                            value_sha256: observed_digest,
+                            selection_location: observed_selection,
+                            selection_length: observed_selection_length,
+                        } if observed_target == target
+                            && observed_process_id == process_id
+                            && observed_control == control_id
+                            && observed_digest == value_sha256
+                            && observed_selection == selection_location
+                            && observed_selection_length == selection_length
+                    ))
+            }
             ExpectedOutcome::PublicResource {url}=>observation.evidence.iter().any(|evidence|matches!(evidence,Evidence::FetchedResource{url:observed,status,sha256} if observed==url && (200..300).contains(status) && sha256.len()==64)),
             ExpectedOutcome::Condition { condition } => match condition {
                 Condition::FolderExists { path } => observation.evidence.iter().any(|evidence| {
@@ -251,10 +588,155 @@ impl Verifier {
                     .evidence
                     .iter()
                     .any(|evidence| matches!(evidence, Evidence::ElementState { description, present: true } if description == &format!("{selector:?}"))),
+                Condition::BrowserControlValue {
+                    target,
+                    selector,
+                    value,
+                } => observation.evidence.iter().any(|evidence| matches!(
+                    evidence,
+                    Evidence::BrowserControlValue {
+                        target: observed_target,
+                        selector: observed_selector,
+                        value: observed_value,
+                    } if observed_target == target
+                        && observed_selector == selector
+                        && observed_value == value
+                )),
+                Condition::BrowserFieldValue {
+                    target,
+                    selector,
+                    value_sha256,
+                } => observation.evidence.iter().any(|evidence| matches!(
+                    evidence,
+                    Evidence::BrowserFieldValue {
+                        target: observed_target,
+                        selector: observed_selector,
+                        value_sha256: observed_sha256,
+                    } if observed_target == target
+                        && observed_selector == selector
+                        && observed_sha256 == value_sha256
+                )),
+                Condition::BrowserSelectValue {
+                    target,
+                    selector,
+                    option_sha256,
+                } => observation.evidence.iter().any(|evidence| matches!(
+                    evidence,
+                    Evidence::BrowserSelectValue {
+                        target: observed_target,
+                        selector: observed_selector,
+                        option_sha256: observed_sha256,
+                    } if observed_target == target
+                        && observed_selector == selector
+                        && observed_sha256 == option_sha256
+                )),
+                Condition::BrowserElementVisibility { target, selector, visible } => observation.evidence.iter().any(|evidence| matches!(
+                    evidence,
+                    Evidence::BrowserElementVisibility { target: observed_target, selector: observed_selector, visible: observed_visible }
+                        if observed_target == target && observed_selector == selector && observed_visible == visible
+                )),
             },
             ExpectedOutcome::FileContains { path, sha256 } => observation.evidence.iter().any(
                 |evidence| matches!(evidence, Evidence::FileHash { path: observed_path, sha256: observed_hash } if observed_path == &path.to_string_lossy() && observed_hash.eq_ignore_ascii_case(sha256)),
             ),
+            ExpectedOutcome::FilesCompared {
+                first,
+                second,
+                first_sha256,
+                second_sha256,
+                ..
+            } => observation.evidence.iter().any(|evidence| {
+                matches!(
+                    evidence,
+                    Evidence::FilesCompared {
+                        first: observed_first,
+                        second: observed_second,
+                        first_sha256: observed_first_sha,
+                        second_sha256: observed_second_sha,
+                        identical,
+                    } if observed_first == &first.to_string_lossy()
+                        && observed_second == &second.to_string_lossy()
+                        && observed_first_sha == first_sha256
+                        && observed_second_sha == second_sha256
+                        && *identical == (first_sha256 == second_sha256)
+                )
+            }),
+            ExpectedOutcome::FilesSearched {
+                root,
+                root_identity,
+                query_sha256,
+                max_results,
+            } => observation.evidence.iter().any(|evidence| matches!(
+                evidence,
+                Evidence::FilesSearched {
+                    root: observed_root,
+                    root_identity: observed_identity,
+                    query_sha256: observed_query,
+                    report_sha256,
+                    result_count,
+                    max_results: observed_max_results,
+                    ..
+                } if observed_root == &root.to_string_lossy()
+                    && observed_identity == root_identity
+                    && observed_query == query_sha256
+                    && crate::features::valid_lower_hex_digest(report_sha256)
+                    && *result_count <= *max_results
+                    && observed_max_results == max_results
+                    && (1..=crate::execution::search::MAX_RESULTS).contains(max_results)
+            )),
+            ExpectedOutcome::BrowserScrolled {
+                target,
+                start_y,
+                direction,
+                pixels,
+            } => observation.evidence.iter().any(|evidence| {
+                let Evidence::BrowserScrollPosition {
+                    target: observed_target,
+                    scroll_y,
+                    ..
+                } = evidence
+                else {
+                    return false;
+                };
+                if observed_target != target
+                    || !start_y.is_finite()
+                    || !scroll_y.is_finite()
+                    || !(0.0..=10_000_000.0).contains(start_y)
+                    || !(0.0..=10_000_000.0).contains(scroll_y)
+                    || !(100..=1_000).contains(pixels)
+                {
+                    return false;
+                }
+                let delta = scroll_y - start_y;
+                delta.abs() <= f64::from(*pixels) + 2.0
+                    && match direction {
+                        crate::domain::BrowserScrollDirection::Up => delta < 0.0,
+                        crate::domain::BrowserScrollDirection::Down => delta > 0.0,
+                    }
+            }),
+            ExpectedOutcome::FileMoved {
+                source,
+                destination,
+                identity,
+                source_parent_identity,
+                destination_parent_identity,
+                sha256,
+            } => observation.evidence.iter().any(|evidence| matches!(
+                evidence,
+                Evidence::FileMoved {
+                    source: observed_source,
+                    destination: observed_destination,
+                    identity: observed_identity,
+                    source_parent_identity: observed_source_parent,
+                    destination_parent_identity: observed_destination_parent,
+                    sha256: observed_sha256,
+                } if observed_source == &source.to_string_lossy()
+                    && observed_destination == &destination.to_string_lossy()
+                    && observed_identity == identity
+                    && observed_source_parent == source_parent_identity
+                    && observed_destination_parent == destination_parent_identity
+                    && observed_sha256 == sha256
+            )),
             ExpectedOutcome::FileMatchesStream {
                 path,
                 channel_id,
@@ -517,5 +999,408 @@ mod tests {
             evidence: vec![evidence(target, 42, control_id, value)],
         };
         assert!(Verifier.verify(&expected, &stale).is_err());
+    }
+
+    #[test]
+    fn native_text_verification_requires_exact_signed_field_digest_and_cursor() {
+        let target = crate::application_target::ApplicationTarget {
+            platform: "macos".into(),
+            bundle_path: "/Applications/Example.app".into(),
+            identifier: "com.example.App".into(),
+            code_digest: crate::application_target::ApplicationTarget::code_set_digest(&[
+                "ab".repeat(20)
+            ]),
+            code_digests: vec!["ab".repeat(20)],
+            signer: "TEAM".into(),
+        };
+        let expected = ExpectedOutcome::ApplicationTextValue {
+            target: target.clone(),
+            process_id: 42,
+            control_id: "a".repeat(64),
+            value_sha256: "b".repeat(64),
+            selection_location: 7,
+            selection_length: 0,
+        };
+        let observation = |evidence| Observation {
+            observed_at: chrono::Utc::now(),
+            provenance: crate::domain::Provenance::external(
+                crate::domain::ProvenanceSource::OperatingSystem,
+                "test",
+            ),
+            summary: "text field digest readback".into(),
+            evidence: vec![evidence],
+        };
+        let evidence = |process_id, control_id: String, value_sha256: String, cursor, selection| {
+            Evidence::ApplicationTextValue {
+                target: target.clone(),
+                process_id,
+                control_id,
+                value_sha256,
+                selection_location: cursor,
+                selection_length: selection,
+            }
+        };
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(evidence(42, "a".repeat(64), "b".repeat(64), 7, 0))
+                )
+                .is_ok()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(evidence(43, "a".repeat(64), "b".repeat(64), 7, 0))
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(evidence(42, "c".repeat(64), "b".repeat(64), 7, 0))
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(evidence(42, "a".repeat(64), "c".repeat(64), 7, 0))
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(evidence(42, "a".repeat(64), "b".repeat(64), 8, 0))
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(evidence(42, "a".repeat(64), "b".repeat(64), 7, 1))
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn browser_field_verification_requires_exact_target_selector_and_value_digest() {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/form".into(),
+        };
+        let selector = crate::domain::ElementSelector {
+            role: Some("textbox".into()),
+            label: Some("Message".into()),
+            automation_id: None,
+            browser_selector: None,
+        };
+        let digest = "a".repeat(64);
+        let expected = ExpectedOutcome::Condition {
+            condition: Condition::BrowserFieldValue {
+                target: target.clone(),
+                selector: selector.clone(),
+                value_sha256: digest.clone(),
+            },
+        };
+        let observation = |target, selector, value_sha256| Observation {
+            observed_at: chrono::Utc::now(),
+            provenance: crate::domain::Provenance::external(
+                crate::domain::ProvenanceSource::Browser,
+                "paired_browser",
+            ),
+            summary: "browser field digest readback".into(),
+            evidence: vec![Evidence::BrowserFieldValue {
+                target,
+                selector,
+                value_sha256,
+            }],
+        };
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(target.clone(), selector.clone(), digest.clone())
+                )
+                .is_ok()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(target.clone(), selector.clone(), "b".repeat(64))
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(
+                        crate::browser_target::BrowserTarget {
+                            document_id: "other-document".into(),
+                            ..target.clone()
+                        },
+                        selector.clone(),
+                        digest.clone()
+                    )
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(
+                        target,
+                        crate::domain::ElementSelector {
+                            label: Some("Other".into()),
+                            ..selector
+                        },
+                        digest
+                    )
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn browser_select_verification_requires_exact_target_selector_and_option_digest() {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/form".into(),
+        };
+        let selector = crate::domain::ElementSelector {
+            role: Some("combobox".into()),
+            label: Some("Country".into()),
+            automation_id: None,
+            browser_selector: None,
+        };
+        let digest = "a".repeat(64);
+        let expected = ExpectedOutcome::Condition {
+            condition: Condition::BrowserSelectValue {
+                target: target.clone(),
+                selector: selector.clone(),
+                option_sha256: digest.clone(),
+            },
+        };
+        let observation = |target, selector, option_sha256| Observation {
+            observed_at: chrono::Utc::now(),
+            provenance: crate::domain::Provenance::external(
+                crate::domain::ProvenanceSource::Browser,
+                "paired_browser",
+            ),
+            summary: "browser dropdown digest readback".into(),
+            evidence: vec![Evidence::BrowserSelectValue {
+                target,
+                selector,
+                option_sha256,
+            }],
+        };
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(target.clone(), selector.clone(), digest.clone())
+                )
+                .is_ok()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(target.clone(), selector.clone(), "b".repeat(64))
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(
+                        crate::browser_target::BrowserTarget {
+                            document_id: "other-document".into(),
+                            ..target.clone()
+                        },
+                        selector.clone(),
+                        digest.clone()
+                    )
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(
+                        target,
+                        crate::domain::ElementSelector {
+                            label: Some("Other".into()),
+                            ..selector
+                        },
+                        digest
+                    )
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn browser_link_outcome_uses_only_the_prepared_same_origin_destination() {
+        let task_id = uuid::Uuid::new_v4();
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/start".into(),
+        };
+        let mut proposal = ActionProposal {
+            id: uuid::Uuid::new_v4(),
+            task_id,
+            action: Action::FollowBrowserLink {
+                selector: crate::domain::ElementSelector {
+                    role: Some("link".into()),
+                    label: Some("Application deadline".into()),
+                    automation_id: None,
+                    browser_selector: None,
+                },
+            },
+            expected_outcome: ExpectedOutcome::Condition {
+                condition: Condition::UrlEquals {
+                    url: "https://forged.example/".into(),
+                },
+            },
+            target_resource: target.origin.clone(),
+            provenance: crate::domain::Provenance::model(Vec::new()),
+            metadata: std::collections::BTreeMap::from([
+                (
+                    "browser_target".into(),
+                    serde_json::to_string(&target).unwrap(),
+                ),
+                (
+                    "browser_link_url".into(),
+                    "https://example.com/deadlines".into(),
+                ),
+            ]),
+        };
+        bind_required_outcome(&mut proposal).unwrap();
+        assert_eq!(
+            proposal.expected_outcome,
+            ExpectedOutcome::Condition {
+                condition: Condition::UrlEquals {
+                    url: "https://example.com/deadlines".into(),
+                },
+            }
+        );
+
+        proposal
+            .metadata
+            .insert("browser_link_url".into(), "https://other.example/".into());
+        assert!(bind_required_outcome(&mut proposal).is_err());
+    }
+
+    #[test]
+    fn activation_verification_requires_the_prepared_document_selector_and_visibility() {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "document-1".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/editor".into(),
+        };
+        let selector = crate::domain::ElementSelector {
+            role: Some("dialog".into()),
+            label: Some("Settings".into()),
+            automation_id: None,
+            browser_selector: None,
+        };
+        let expected = ExpectedOutcome::Condition {
+            condition: Condition::BrowserElementVisibility {
+                target: target.clone(),
+                selector: selector.clone(),
+                visible: true,
+            },
+        };
+        let observation = |target, selector, visible| Observation {
+            observed_at: chrono::Utc::now(),
+            provenance: crate::domain::Provenance::external(
+                crate::domain::ProvenanceSource::Browser,
+                "paired_browser",
+            ),
+            summary: "Independent visibility readback".into(),
+            evidence: vec![Evidence::BrowserElementVisibility {
+                target,
+                selector,
+                visible,
+            }],
+        };
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(target.clone(), selector.clone(), true)
+                )
+                .is_ok()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(target.clone(), selector.clone(), false)
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(
+                        crate::browser_target::BrowserTarget {
+                            document_id: "replacement".into(),
+                            ..target.clone()
+                        },
+                        selector.clone(),
+                        true
+                    )
+                )
+                .is_err()
+        );
+        assert!(
+            Verifier
+                .verify(
+                    &expected,
+                    &observation(
+                        target,
+                        crate::domain::ElementSelector {
+                            label: Some("Other".into()),
+                            ..selector
+                        },
+                        true
+                    )
+                )
+                .is_err()
+        );
     }
 }

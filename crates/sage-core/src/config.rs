@@ -6,8 +6,6 @@ use crate::error::{CoreError, CoreResult};
 pub enum IpcEndpoint {
     #[cfg(unix)]
     UnixSocket(PathBuf),
-    #[cfg(windows)]
-    NamedPipe(String),
 }
 
 #[derive(Debug, Clone)]
@@ -28,17 +26,13 @@ impl CoreConfig {
         })?;
         #[cfg(target_os = "macos")]
         let data_dir = base.home_dir().join("Library/Application Support/Sage");
-        #[cfg(target_os = "windows")]
-        let data_dir = base.data_local_dir().join("Sage");
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "macos"))]
         let data_dir = base.data_local_dir().join("sage");
         let database_path = data_dir.join("sage.db");
         let recovery_dir = data_dir.join("recovery");
 
         #[cfg(unix)]
         let ipc_endpoint = IpcEndpoint::UnixSocket(data_dir.join("sage-core.sock"));
-        #[cfg(windows)]
-        let ipc_endpoint = IpcEndpoint::NamedPipe(r"\\.\pipe\sage-core-v2".into());
 
         Ok(Self {
             data_dir,
@@ -58,11 +52,6 @@ impl CoreConfig {
             recovery_dir: root.join("recovery"),
             #[cfg(unix)]
             ipc_endpoint: IpcEndpoint::UnixSocket(root.join("sage-core.sock")),
-            #[cfg(windows)]
-            ipc_endpoint: IpcEndpoint::NamedPipe(format!(
-                r"\\.\pipe\sage-core-test-{}",
-                uuid::Uuid::new_v4()
-            )),
             maximum_replans: 1,
             protected_paths: Vec::new(),
         }

@@ -11,6 +11,20 @@ for obsolete in package.json package-lock.json electron.vite.config.ts electron-
   fi
 done
 
+for obsolete in apps/windows crates/sage-windows-fs crates/sage-worker-job scripts/package-windows.ps1 scripts/Sage.iss assets/icon.ico; do
+  if [ -e "$obsolete" ]; then
+    echo "unsupported Windows implementation remains in the macOS workspace: $obsolete" >&2
+    exit 1
+  fi
+done
+
+if rg -n --glob '*.rs' --glob '*.toml' \
+  '(target_os = "windows"|cfg\(windows\)|cfg!\(windows\)|os::windows|windows-sys|named_pipe|NamedPipe)' \
+  Cargo.toml crates >/dev/null; then
+  echo "Windows platform implementation remains in the macOS workspace" >&2
+  exit 1
+fi
+
 if rg -n -i --glob '!Cargo.lock' --glob '!apps/macos/Package.resolved' --glob '!check-repository.sh' \
   '(electron-vite|nodeIntegration|contextBridge|BrowserWindow)' \
   Cargo.toml crates apps proto scripts >/dev/null; then

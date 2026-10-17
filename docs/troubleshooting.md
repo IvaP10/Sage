@@ -2,9 +2,9 @@
 
 ## Build and protocol
 
-Use Rust 1.89.0 or newer and the committed lockfile. Build the core with `cargo build --workspace --locked`; build the Mac client with `swift build --package-path apps/macos`. Windows requires its Windows SDK/.NET/WinUI environment. A Mac build does not establish Windows runtime acceptance.
+Use Rust 1.89.0 or newer and the committed lockfile. Build the core with `cargo build --workspace --locked`; build the macOS client with `swift build --package-path apps/macos`. macOS is the only supported desktop platform.
 
-Protocol v2 is required on both ends. Regenerate Swift using `PROTOC_GEN_SWIFT=/absolute/path/to/protoc-gen-swift ./scripts/generate-protocol.sh`; C# and Rust generate from `proto/sage/ipc/v2/sage.proto`. Rebuild/re-pair matching clients and browser hosts. Never downgrade authentication after a mismatch.
+Protocol v2 is required on both ends. Regenerate Swift using `PROTOC_GEN_SWIFT=/absolute/path/to/protoc-gen-swift ./scripts/generate-protocol.sh`; Rust generates from `proto/sage/ipc/v2/sage.proto`. Rebuild/re-pair the client and browser host. Never downgrade authentication after a mismatch.
 
 ## Protected storage and credentials
 

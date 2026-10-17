@@ -14,6 +14,57 @@ pub struct BrowserTarget {
     pub origin: String,
     pub url: String,
 }
+
+/// A short-lived reference to one DOM node in the paired document's isolated world.
+/// It is preparation data; execution still needs a separately consumed browser grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserActivationAnchor {
+    pub token: uuid::Uuid,
+    pub expires_at_unix_ms: i64,
+    pub before_visible: bool,
+}
+
+impl BrowserActivationAnchor {
+    pub fn validate(&self, expected_visible: bool) -> CoreResult<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        if self.token.is_nil()
+            || self.token.get_version_num() != 4
+            || self.expires_at_unix_ms <= now
+            || self.expires_at_unix_ms > now.saturating_add(125_000)
+            || self.before_visible == expected_visible
+        {
+            return Err(CoreError::CapabilityRejected(
+                "Browser activation preparation is stale or does not describe a UI transition"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn from_proposal(proposal: &crate::domain::ActionProposal) -> CoreResult<Self> {
+        let crate::domain::Action::ActivateBrowserControl {
+            expected_visible, ..
+        } = &proposal.action
+        else {
+            return Err(CoreError::InvalidAction(
+                "Action is not a browser activation".into(),
+            ));
+        };
+        let anchor: Self = serde_json::from_str(
+            proposal
+                .metadata
+                .get("browser_activation_anchor")
+                .ok_or_else(|| {
+                    CoreError::CapabilityRejected(
+                        "Browser activation node binding is missing".into(),
+                    )
+                })?,
+        )?;
+        anchor.validate(*expected_visible)?;
+        Ok(anchor)
+    }
+}
 impl BrowserTarget {
     pub fn validate(&self) -> CoreResult<()> {
         let url = url::Url::parse(&self.url)
@@ -60,5 +111,37 @@ impl BrowserTarget {
         };
         target.validate()?;
         Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn activation_anchor_requires_a_live_bounded_nonvacuous_transition() {
+        let anchor = BrowserActivationAnchor {
+            token: uuid::Uuid::new_v4(),
+            expires_at_unix_ms: chrono::Utc::now().timestamp_millis() + 120_000,
+            before_visible: false,
+        };
+        assert!(anchor.validate(true).is_ok());
+        assert!(anchor.validate(false).is_err());
+        for invalid in [
+            BrowserActivationAnchor {
+                token: uuid::Uuid::nil(),
+                ..anchor.clone()
+            },
+            BrowserActivationAnchor {
+                expires_at_unix_ms: 1,
+                ..anchor.clone()
+            },
+            BrowserActivationAnchor {
+                expires_at_unix_ms: chrono::Utc::now().timestamp_millis() + 180_000,
+                ..anchor
+            },
+        ] {
+            assert!(invalid.validate(true).is_err());
+        }
     }
 }

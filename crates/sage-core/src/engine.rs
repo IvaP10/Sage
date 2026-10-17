@@ -3599,7 +3599,7 @@ impl SageCore {
         }
         let kind = crate::context::live_reference_kind(request);
         let include_page_text = crate::context::requests_page_text(request);
-        let observed = self.adapters.reference(include_page_text).await;
+        let observed = self.adapters.reference(include_page_text, kind, None).await;
         let reference = crate::context::bind_live_reference_kind(
             crate::context::select_live_reference(observed),
             kind,
@@ -5361,7 +5361,16 @@ impl SageCore {
                             reference_kind,
                         ));
                     } else {
-                        let observed = self.adapters.reference(include_page_text).await;
+                        let highlight_query =
+                            crate::context::screen_guidance_query(&initial.request);
+                        let observed = self
+                            .adapters
+                            .reference(
+                                include_page_text,
+                                reference_kind,
+                                highlight_query.as_deref(),
+                            )
+                            .await;
                         reference_observation = Some(crate::context::bind_live_reference_kind(
                             crate::context::select_live_reference(observed),
                             reference_kind,
@@ -5404,7 +5413,9 @@ impl SageCore {
                 {
                     let refreshed = crate::context::refresh_live_reference(
                         &previous,
-                        self.adapters.reference(include_page_text).await,
+                        self.adapters
+                            .reference(include_page_text, reference_kind, None)
+                            .await,
                         reference_kind,
                     );
                     let target_changed = refreshed
@@ -5482,13 +5493,16 @@ impl SageCore {
                     .collect(),
                 destination: destination.clone(),
             };
+            let release_payload = self.model.data_release_payload(&context)?;
             if let Some(destination) = &destination {
-                self.approve_data_release(&task, destination, &context)
+                self.approve_data_release(&task, destination, &context, &release_payload)
                     .await?;
             }
             self.wait_until_runnable(task_id).await?;
             let (updates, mut prefixes) = tokio::sync::mpsc::channel(8);
-            let response = self.model.next_turn_stream(context, updates);
+            let response =
+                self.model
+                    .next_turn_stream_with_release_payload(context, updates, release_payload);
             tokio::pin!(response);
             let turn = loop {
                 let changed = self.control_changed.notified();
@@ -5554,9 +5568,9 @@ impl SageCore {
         task: &Task,
         destination: &str,
         context: &TurnContext,
+        payload: &[u8],
     ) -> CoreResult<()> {
         use sha2::{Digest, Sha256};
-        let payload = serde_json::to_vec(context)?;
         let sources = context
             .planning
             .untrusted_context
@@ -5569,7 +5583,7 @@ impl SageCore {
             "Send this request and selected context to {destination}? Sources: {sources}; {} verified tool results; {} bytes. This endpoint may process data outside this device.\n\nExact data selected for release:\n{}",
             context.results.len(),
             payload.len(),
-            String::from_utf8_lossy(&payload)
+            String::from_utf8_lossy(payload)
         );
         let proposal = crate::domain::ActionProposal {
             id: Uuid::new_v4(),
@@ -5582,7 +5596,7 @@ impl SageCore {
             provenance: crate::domain::Provenance::user(),
             metadata: std::collections::BTreeMap::from([(
                 "payload_sha256".into(),
-                format!("{:x}", Sha256::digest(&payload)),
+                format!("{:x}", Sha256::digest(payload)),
             )]),
         };
         self.await_approval(
@@ -5895,6 +5909,7 @@ impl SageCore {
         let resolver = self.resolver.clone();
         let mut proposal =
             crate::execution::io::bounded_read(move |_| resolver.prepare_proposal(&raw)).await?;
+        self.enforce_interaction_mode(&proposal.action)?;
         self.compiler
             .compile(proposal.clone(), &self.current_availability().await)?;
         if proposal.action.domain() == crate::domain::ExecutionDomain::Browser {
@@ -5904,9 +5919,109 @@ impl SageCore {
                     .await?,
             )?;
             target.validate()?;
+            if matches!(
+                &proposal.action,
+                Action::SetBrowserControl { .. }
+                    | Action::FillBrowserField { .. }
+                    | Action::SelectBrowserOption { .. }
+                    | Action::FollowBrowserLink { .. }
+                    | Action::ActivateBrowserControl { .. }
+                    | Action::ScrollBrowserPage { .. }
+            ) {
+                proposal.target_resource = target.origin.clone();
+            }
             proposal
                 .metadata
                 .insert("browser_target".into(), serde_json::to_string(&target)?);
+            if let Action::ActivateBrowserControl {
+                expected_visible, ..
+            } = &proposal.action
+            {
+                let prepared = self
+                    .adapters
+                    .request(
+                        "browser",
+                        "prepare_activation",
+                        json!({"browser_target":target,"action":proposal.action}),
+                    )
+                    .await?;
+                let prepared_target: crate::browser_target::BrowserTarget =
+                    serde_json::from_value(prepared["browser_target"].clone())?;
+                let anchor: crate::browser_target::BrowserActivationAnchor =
+                    serde_json::from_value(prepared["activation_anchor"].clone())?;
+                if prepared_target != target {
+                    return Err(CoreError::CapabilityRejected(
+                        "Paired document changed during activation preparation".into(),
+                    ));
+                }
+                anchor.validate(*expected_visible)?;
+                proposal.metadata.insert(
+                    "browser_activation_anchor".into(),
+                    serde_json::to_string(&anchor)?,
+                );
+            }
+            if let Action::FollowBrowserLink { selector } = &proposal.action {
+                let resolved = self
+                    .adapters
+                    .request(
+                        "browser",
+                        "prepare_link",
+                        json!({"browser_target":target,"selector":selector}),
+                    )
+                    .await?;
+                let resolved_target: crate::browser_target::BrowserTarget =
+                    serde_json::from_value(resolved["browser_target"].clone())?;
+                let destination = resolved["url"].as_str().ok_or_else(|| {
+                    CoreError::InvalidAction("Browser did not resolve the selected link".into())
+                })?;
+                let parsed = url::Url::parse(destination).map_err(|_| {
+                    CoreError::InvalidAction("Browser link destination is invalid".into())
+                })?;
+                if resolved_target != target
+                    || destination.len() > 4096
+                    || destination == target.url.as_str()
+                    || parsed.origin().ascii_serialization() != target.origin
+                    || !matches!(parsed.scheme(), "http" | "https")
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                    || parsed.as_str() != destination
+                {
+                    return Err(CoreError::PolicyDenied(
+                        "The selected link is not a stable same-origin destination".into(),
+                    ));
+                }
+                proposal
+                    .metadata
+                    .insert("browser_link_url".into(), destination.into());
+            }
+            if matches!(proposal.action, Action::ScrollBrowserPage { .. }) {
+                let prepared = self
+                    .adapters
+                    .request(
+                        "browser",
+                        "prepare_scroll",
+                        json!({"browser_target":target}),
+                    )
+                    .await?;
+                let prepared_target: crate::browser_target::BrowserTarget =
+                    serde_json::from_value(prepared["browser_target"].clone())?;
+                let start_y = prepared["scroll_y"].as_f64().ok_or_else(|| {
+                    CoreError::InvalidAction("Browser omitted its scroll position".into())
+                })?;
+                if prepared_target != target
+                    || !start_y.is_finite()
+                    || !(0.0..=10_000_000.0).contains(&start_y)
+                {
+                    return Err(CoreError::PolicyDenied(
+                        "The paired browser document or scroll position is invalid".into(),
+                    ));
+                }
+                proposal
+                    .metadata
+                    .insert("browser_scroll_start_y".into(), start_y.to_string());
+            }
         }
         if let Action::OpenApplication { application } = &proposal.action {
             let target = self.prepared_application(application).await?;
@@ -5921,8 +6036,16 @@ impl SageCore {
         } else if matches!(proposal.action, Action::SetApplicationControl { .. }) {
             self.prepare_application_control(&mut proposal, None)
                 .await?;
+        } else if matches!(proposal.action, Action::TypeText { .. }) {
+            self.prepare_application_text_entry(&mut proposal, None)
+                .await?;
+        } else if matches!(proposal.action, Action::ActivateApplicationControl { .. }) {
+            self.prepare_application_activation(&mut proposal, None)
+                .await?;
         }
-        crate::verification::bind_required_outcome(&mut proposal)?;
+        if !matches!(proposal.action, Action::SearchFiles { .. }) {
+            crate::verification::bind_required_outcome(&mut proposal)?;
+        }
         self.files.prepare(&mut proposal).await?;
         let prepared = crate::contracts::PreparedAction::new(
             &proposal,
@@ -5965,7 +6088,7 @@ impl SageCore {
                 explanation,
                 digest,
             } => {
-                if !scoped || risk >= RiskLevel::Destructive {
+                if crate::policy::requires_explicit_user_approval(&proposal.action, scoped, risk) {
                     let explanation = format!("{explanation}\n\n{}", prepared.preview);
                     self.await_approval(&proposal, risk, explanation, digest)
                         .await?;
@@ -6009,8 +6132,37 @@ impl SageCore {
         let mut refreshed =
             crate::execution::io::bounded_read(move |_| resolver.prepare_proposal(&proposed))
                 .await?;
-        if matches!(refreshed.action, Action::SetApplicationControl { .. }) {
+        if refreshed.action.domain() == crate::domain::ExecutionDomain::Browser {
+            let expected: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::ApprovalRejected("Approved browser identity is missing".into()),
+                )?)?;
+            expected.validate()?;
+            let current: crate::browser_target::BrowserTarget = serde_json::from_value(
+                self.adapters
+                    .request("browser", "binding", json!({}))
+                    .await?,
+            )?;
+            current.validate()?;
+            if current != expected {
+                return Err(CoreError::ApprovalRejected(
+                    "The paired browser document changed while awaiting approval".into(),
+                ));
+            }
+            // The filesystem resolver has no live browser identity and uses a
+            // placeholder for these actions. Restore only the freshly checked
+            // approved origin before comparing the complete proposal.
+            if !matches!(refreshed.action, Action::NavigateUrl { .. }) {
+                refreshed.target_resource = current.origin;
+            }
+        } else if matches!(refreshed.action, Action::SetApplicationControl { .. }) {
             self.prepare_application_control(&mut refreshed, Some(&proposal))
+                .await?;
+        } else if matches!(refreshed.action, Action::TypeText { .. }) {
+            self.prepare_application_text_entry(&mut refreshed, Some(&proposal))
+                .await?;
+        } else if matches!(refreshed.action, Action::ActivateApplicationControl { .. }) {
+            self.prepare_application_activation(&mut refreshed, Some(&proposal))
                 .await?;
         }
         if refreshed != proposal {
@@ -6018,6 +6170,7 @@ impl SageCore {
                 "Resource changed while awaiting approval.".into(),
             ));
         }
+        self.enforce_interaction_mode(&refreshed.action)?;
         let availability = self.current_availability().await;
         let compiled = self.compiler.compile(proposal.clone(), &availability)?;
         let implementation = self.broker.select(&compiled)?.clone();
@@ -7069,6 +7222,7 @@ impl SageCore {
                 .unwrap_or_default(),
             memories: self.store.memories(None, false, 500)?,
             memory_enabled: self.store.memory_enabled()?,
+            interaction_mode: self.interaction_mode().as_str().into(),
         })
     }
 
@@ -7135,6 +7289,18 @@ impl SageCore {
             "configure" => {
                 self.store
                     .save_setting("memory.enabled", &command.enabled)?;
+            }
+            "interaction_mode" => {
+                let mode = crate::interaction_mode::InteractionMode::parse(&command.content)
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "Interaction mode must be guide, assist, or autonomous".into(),
+                        )
+                    })?;
+                self.store.save_setting(
+                    crate::interaction_mode::InteractionMode::SETTING_KEY,
+                    &mode.as_str(),
+                )?;
             }
             "conversation" => {
                 if command.archived
@@ -7585,6 +7751,248 @@ impl SageCore {
         if expected_preparation.is_none() {
             proposal.metadata.extend(expected_metadata);
         }
+        Ok(())
+    }
+
+    async fn prepare_application_activation(
+        &self,
+        proposal: &mut crate::domain::ActionProposal,
+        previous: Option<&crate::domain::ActionProposal>,
+    ) -> CoreResult<()> {
+        let Action::ActivateApplicationControl {
+            application,
+            selector,
+            expected_selector,
+            expected_visible,
+        } = proposal.action.clone()
+        else {
+            return Ok(());
+        };
+        crate::features::validate(&proposal.action)?;
+        let session = self.adapters.session_id("native").await.ok_or_else(|| {
+            CoreError::ExecutorUnavailable(
+                "Connect the native adapter before activating controls".into(),
+            )
+        })?;
+        if !self
+            .adapters
+            .supports_feature("native", "application_activation_v1")
+            .await
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter does not support prepared activation".into(),
+            ));
+        }
+        let target = self.prepared_application(&application).await?;
+        let prior = previous
+            .map(crate::application_target::ApplicationActivationAnchor::from_proposal)
+            .transpose()?;
+        let response = self
+            .adapters
+            .request_in_session(
+                "native",
+                &session,
+                if prior.is_some() {
+                    "refresh_application_activation"
+                } else {
+                    "prepare_application_activation"
+                },
+                json!({
+                    "application_target":target,
+                    "selector":selector,
+                    "expected_selector":expected_selector,
+                    "expected_visible":expected_visible,
+                    "prior_anchor":prior,
+                }),
+            )
+            .await?;
+        if self.adapters.session_id("native").await.as_deref() != Some(session.as_str()) {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter changed during activation preparation".into(),
+            ));
+        }
+        let observed: crate::application_target::ApplicationTarget =
+            serde_json::from_value(response["application_target"].clone())?;
+        let anchor: crate::application_target::ApplicationActivationAnchor =
+            serde_json::from_value(response["activation_anchor"].clone())?;
+        observed.validate()?;
+        anchor.validate(expected_visible)?;
+        if observed != target
+            || response["observed_process_id"].as_u64() != Some(u64::from(anchor.process_id))
+            || prior.as_ref().is_some_and(|prior| prior != &anchor)
+        {
+            return Err(CoreError::ApprovalRejected(
+                "The signed application, window or control changed during activation preparation"
+                    .into(),
+            ));
+        }
+        proposal.action = Action::ActivateApplicationControl {
+            application: target.identifier.clone(),
+            selector,
+            expected_selector,
+            expected_visible,
+        };
+        proposal.target_resource = target.identifier.clone();
+        let metadata = BTreeMap::from([
+            ("application_target".into(), serde_json::to_string(&target)?),
+            (
+                "application_activation_anchor".into(),
+                serde_json::to_string(&anchor)?,
+            ),
+            ("application_activation_session".into(), session),
+        ]);
+        if previous.is_some_and(|previous| {
+            metadata
+                .iter()
+                .any(|(key, value)| previous.metadata.get(key) != Some(value))
+        }) {
+            return Err(CoreError::ApprovalRejected(
+                "The signed app or native control changed while awaiting approval".into(),
+            ));
+        }
+        proposal.metadata.extend(metadata);
+        Ok(())
+    }
+
+    /// Bind native text entry to the exact focused, non-secure AX field and
+    /// the value/selection observed before approval. The adapter returns only
+    /// hashes and semantic identity; existing field contents never enter Core.
+    async fn prepare_application_text_entry(
+        &self,
+        proposal: &mut crate::domain::ActionProposal,
+        expected_preparation: Option<&crate::domain::ActionProposal>,
+    ) -> CoreResult<()> {
+        let Action::TypeText {
+            application,
+            selector,
+            text,
+            sensitive,
+        } = proposal.action.clone()
+        else {
+            return Ok(());
+        };
+        crate::features::validate(&proposal.action)?;
+        if sensitive {
+            return Err(CoreError::PolicyDenied(
+                "Sensitive native text entry is unavailable".into(),
+            ));
+        }
+        let session = self.adapters.session_id("native").await.ok_or_else(|| {
+            CoreError::ExecutorUnavailable("Connect Sage's Mac adapter before typing text".into())
+        })?;
+        if !self
+            .adapters
+            .supports_feature("native", "application_text_entry_v1")
+            .await
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The connected Mac adapter does not support focused text entry".into(),
+            ));
+        }
+        let target = self.prepared_application(&application).await?;
+        let prior_anchor = match expected_preparation {
+            Some(previous) => Some(serde_json::from_str::<
+                crate::application_target::ApplicationTextEntryAnchor,
+            >(
+                previous
+                    .metadata
+                    .get("application_text_entry_anchor")
+                    .ok_or_else(|| {
+                        CoreError::VerificationFailed(
+                            "Prior focused text-field binding is unavailable".into(),
+                        )
+                    })?,
+            )?),
+            None => None,
+        };
+        if let Some(anchor) = &prior_anchor {
+            anchor.validate()?;
+        }
+        let operation = if prior_anchor.is_some() {
+            "refresh_application_text_entry"
+        } else {
+            "prepare_application_text_entry"
+        };
+        let response = self
+            .adapters
+            .request_in_session(
+                "native",
+                &session,
+                operation,
+                json!({
+                    "application_target": target,
+                    "selector": selector,
+                    "text": text,
+                    "prior_anchor": prior_anchor,
+                }),
+            )
+            .await?;
+        if self.adapters.session_id("native").await.as_deref() != Some(&session) {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter changed during text-entry preparation".into(),
+            ));
+        }
+        let observed_target: crate::application_target::ApplicationTarget =
+            serde_json::from_value(response.get("application_target").cloned().ok_or_else(
+                || CoreError::VerificationFailed("Adapter omitted signed app identity".into()),
+            )?)?;
+        let observed_process_id = response
+            .get("observed_process_id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                CoreError::VerificationFailed("Adapter omitted the focused app process".into())
+            })?;
+        let anchor: crate::application_target::ApplicationTextEntryAnchor = serde_json::from_value(
+            response.get("text_entry_anchor").cloned().ok_or_else(|| {
+                CoreError::VerificationFailed(
+                    "Adapter omitted the focused text-field binding".into(),
+                )
+            })?,
+        )?;
+        observed_target.validate()?;
+        anchor.validate()?;
+        if observed_target != target
+            || observed_target.identifier != application
+            || observed_target.code_digest != target.code_digest
+            || anchor.process_id != observed_process_id
+            || anchor.expected_selection_location
+                != anchor.selection_location + text.encode_utf16().count() as u64
+            || selector.as_ref().is_some_and(|selector| {
+                selector.role.as_deref() != Some(anchor.role.as_str())
+                    || selector.label.as_deref() != Some(anchor.label.as_str())
+            })
+        {
+            return Err(CoreError::VerificationFailed(
+                "The focused field differs from the requested signed application target".into(),
+            ));
+        }
+        proposal.action = Action::TypeText {
+            application: target.identifier.clone(),
+            selector,
+            text,
+            sensitive: false,
+        };
+        proposal.target_resource = target.identifier.clone();
+        let expected_metadata = BTreeMap::from([
+            ("application_target".into(), serde_json::to_string(&target)?),
+            (
+                "application_text_entry_anchor".into(),
+                serde_json::to_string(&anchor)?,
+            ),
+        ]);
+        if let Some(previous) = expected_preparation
+            && expected_metadata
+                .iter()
+                .any(|(key, value)| previous.metadata.get(key) != Some(value))
+        {
+            return Err(CoreError::ApprovalRejected(
+                "The signed app, focused field, value or cursor changed while approval was pending"
+                    .into(),
+            ));
+        }
+        proposal.metadata.extend(expected_metadata);
         Ok(())
     }
 
@@ -9159,6 +9567,7 @@ impl SageCore {
                 for node in &skill.graph.nodes {
                     let mut proposal = self.resolver.prepare_proposal(&node.proposal)?;
                     crate::verification::bind_required_outcome(&mut proposal)?;
+                    self.enforce_interaction_mode(&proposal.action)?;
                     self.compiler
                         .compile(proposal, &self.current_availability().await)?;
                 }
@@ -9268,23 +9677,61 @@ impl SageCore {
             .adapters
             .supports_feature("native", "application_control_v1")
             .await;
+        availability.native_text_entry = self
+            .adapters
+            .supports_feature("native", "application_text_entry_v1")
+            .await;
+        availability.native_activation = self
+            .adapters
+            .supports_feature("native", "application_activation_v1")
+            .await;
         availability.browser_dom = self.adapters.available("browser").await;
         availability
     }
 
     async fn available_tools(&self) -> Vec<ToolDescriptor> {
         let availability = self.current_availability().await;
+        let interaction_mode = self.interaction_mode();
         default_tools()
             .into_iter()
+            .filter(|tool| interaction_mode.permits_tool(&tool.name))
             .filter(|tool| match tool.executor.as_str() {
                 "browser" => availability.browser_dom,
                 "native" if tool.name == "open_application" => availability.accessibility,
                 "native" if tool.name == "set_application_control" => {
                     availability.accessibility && availability.learned_application_control
                 }
+                "native" if tool.name == "type_text" => {
+                    availability.accessibility && availability.native_text_entry
+                }
+                "native" if tool.name == "activate_application_control" => {
+                    availability.accessibility && availability.native_activation
+                }
                 _ => true,
             })
             .collect()
+    }
+
+    fn interaction_mode(&self) -> crate::interaction_mode::InteractionMode {
+        match self
+            .store
+            .load_setting::<String>(crate::interaction_mode::InteractionMode::SETTING_KEY)
+        {
+            Ok(Some(value)) => crate::interaction_mode::InteractionMode::parse(&value)
+                .unwrap_or(crate::interaction_mode::InteractionMode::Guide),
+            Ok(None) => crate::interaction_mode::InteractionMode::default(),
+            Err(_) => crate::interaction_mode::InteractionMode::Guide,
+        }
+    }
+
+    fn enforce_interaction_mode(&self, action: &Action) -> CoreResult<()> {
+        let mode = self.interaction_mode();
+        if mode.permits_action(action) {
+            return Ok(());
+        }
+        Err(CoreError::PermissionRequired(
+            "Guide mode is read-only. Switch to Assist to let Sage perform this operation; normal approvals still apply.".into(),
+        ))
     }
 
     async fn resume_interrupted(self: &Arc<Self>, task_id: Uuid) -> CoreResult<()> {
@@ -9443,22 +9890,44 @@ impl SageCore {
                     crate::domain::ExpectedOutcome::Condition { .. }
                         | crate::domain::ExpectedOutcome::FileContains { .. }
                         | crate::domain::ExpectedOutcome::DirectoryPage { .. }
+                        | crate::domain::ExpectedOutcome::FilesSearched { .. }
                 ) {
                     return Err(CoreError::VerificationFailed("An executed action has no independently observable recovery outcome; review it before starting a new task.".into()));
                 }
+                let confirmed_output = task
+                    .tool_results
+                    .iter()
+                    .rev()
+                    .find(|result| {
+                        result.action_id == state.proposal.id
+                            && result.verdict == crate::contracts::Verdict::Confirmed
+                    })
+                    .map(|result| result.output.clone());
+                let transient_data = if let Action::SearchFiles {
+                    root,
+                    query,
+                    max_results,
+                } = &state.proposal.action
+                {
+                    if let Some(output) = confirmed_output {
+                        output
+                    } else {
+                        let report = crate::execution::search::inspect(
+                            None,
+                            root.clone(),
+                            query.clone(),
+                            *max_results,
+                        )
+                        .await?;
+                        serde_json::to_value(report)?
+                    }
+                } else {
+                    confirmed_output.unwrap_or_else(|| json!({"recovered":true}))
+                };
                 let receipt = ExecutionReceipt {
                     executor: "recovery".into(),
                     summary: "Verified the current state during recovery.".into(),
-                    transient_data: task
-                        .tool_results
-                        .iter()
-                        .rev()
-                        .find(|result| {
-                            result.action_id == state.proposal.id
-                                && result.verdict == crate::contracts::Verdict::Confirmed
-                        })
-                        .map(|result| result.output.clone())
-                        .unwrap_or_else(|| json!({"recovered":true})),
+                    transient_data,
                     rollback: None,
                 };
                 let observation = self.observer.observe(&state.proposal, &receipt).await?;
@@ -9484,6 +9953,7 @@ impl SageCore {
                 )? {
                     return Err(CoreError::PolicyDenied(reason));
                 }
+                self.enforce_interaction_mode(&proposal.action)?;
                 self.compiler.compile(proposal, &availability)?;
             }
         }
@@ -9872,6 +10342,75 @@ mod tests {
     use crate::secrets::testing::MemorySecretStore;
 
     use super::*;
+
+    #[tokio::test]
+    async fn interaction_mode_restricts_guide_tools_and_checks_actions_again_at_execution() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        assert_eq!(
+            core.interaction_mode(),
+            crate::interaction_mode::InteractionMode::Assist
+        );
+        let guide = sage_protocol::sage::ipc::v2::KnowledgeCommand {
+            operation: "interaction_mode".into(),
+            content: "guide".into(),
+            ..Default::default()
+        };
+        core.knowledge_command(guide).await.unwrap();
+        assert_eq!(
+            core.knowledge_snapshot(None).unwrap().interaction_mode,
+            "guide"
+        );
+
+        let tools = core.available_tools().await;
+        assert!(tools.iter().any(|tool| tool.name == "read_file"));
+        assert!(tools.iter().any(|tool| tool.name == "ask_user"));
+        assert!(!tools.iter().any(|tool| tool.name == "write_file"));
+        assert!(!tools.iter().any(|tool| tool.name == "navigate_url"));
+        let write = Action::WriteFile {
+            path: "report.txt".into(),
+            content: "updated".into(),
+            overwrite: true,
+        };
+        assert!(matches!(
+            core.enforce_interaction_mode(&write),
+            Err(CoreError::PermissionRequired(_))
+        ));
+
+        let assist = sage_protocol::sage::ipc::v2::KnowledgeCommand {
+            operation: "interaction_mode".into(),
+            content: "assist".into(),
+            ..Default::default()
+        };
+        core.knowledge_command(assist).await.unwrap();
+        assert!(core.enforce_interaction_mode(&write).is_ok());
+
+        let invalid = sage_protocol::sage::ipc::v2::KnowledgeCommand {
+            operation: "interaction_mode".into(),
+            content: "root".into(),
+            ..Default::default()
+        };
+        assert!(core.knowledge_command(invalid).await.is_err());
+        core.store
+            .save_setting(
+                crate::interaction_mode::InteractionMode::SETTING_KEY,
+                &"root",
+            )
+            .unwrap();
+        assert_eq!(
+            core.interaction_mode(),
+            crate::interaction_mode::InteractionMode::Guide,
+            "corrupt persisted mode must fail closed"
+        );
+        assert!(matches!(
+            core.enforce_interaction_mode(&write),
+            Err(CoreError::PermissionRequired(_))
+        ));
+    }
 
     #[tokio::test]
     async fn peer_compute_cancellation_tracks_the_active_core_run_generation() {
@@ -12486,7 +13025,9 @@ mod tests {
         );
         tokio::task::yield_now().await;
         assert_eq!(native_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(browser_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The native adapter identified Finder, so paired browser page content
+        // must not be fetched for this foreground reference.
+        assert_eq!(browser_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         native.abort();
         browser.abort();
     }
@@ -14445,6 +14986,447 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    struct NativeActivationFixture;
+
+    #[cfg(target_os = "macos")]
+    #[async_trait]
+    impl ModelProvider for NativeActivationFixture {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            if context.results.is_empty() {
+                let selector = |role: &str, label: &str| crate::domain::ElementSelector {
+                    role: Some(role.into()),
+                    label: Some(label.into()),
+                    automation_id: None,
+                    browser_selector: None,
+                };
+                Ok(proposal_turn(
+                    context.planning.task_id,
+                    Action::ActivateApplicationControl {
+                        application: "com.example.ActivationFixture".into(),
+                        selector: selector("button", "Preferences"),
+                        expected_selector: selector("group", "Fixture settings"),
+                        expected_visible: true,
+                    },
+                ))
+            } else {
+                Ok(ModelTurn::Answer(
+                    "The native UI transition was observed.".into(),
+                ))
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_activation_requires_exact_approval_and_independent_readback() {
+        use sage_protocol::sage::ipc::v2 as wire;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Success, unchanged UI, replaced window, rejected approval, wrong readback process.
+        for case in 0..5 {
+            let data = tempdir().unwrap();
+            let core = SageCore::new(
+                CoreConfig::for_test(data.path()),
+                Arc::new(NativeActivationFixture),
+            )
+            .unwrap();
+            let session = Uuid::new_v4().to_string();
+            let (requests, mut rx) = tokio::sync::mpsc::channel(8);
+            core.adapters
+                .register(
+                    "native",
+                    &session,
+                    wire::ClientKind::Macos as i32,
+                    crate::execution::bridge::AdapterEndpoint {
+                        requests,
+                        cancellations: None,
+                        terminate: tokio::sync::watch::channel(false).0,
+                    },
+                    &["application_activation_v1".into()],
+                )
+                .await
+                .unwrap();
+            let digests = vec!["a".repeat(40)];
+            let target = crate::application_target::ApplicationTarget {
+                platform: "macos".into(),
+                bundle_path: "/Applications/ActivationFixture.app".into(),
+                identifier: "com.example.ActivationFixture".into(),
+                signer: "adhoc".into(),
+                code_digest: crate::application_target::ApplicationTarget::code_set_digest(
+                    &digests,
+                ),
+                code_digests: digests,
+            };
+            let anchor = crate::application_target::ApplicationActivationAnchor {
+                binding_id: Uuid::new_v4().to_string(),
+                process_id: 42,
+                window_id: "b".repeat(64),
+                window_title: "Fixture document".into(),
+                control_id: "c".repeat(64),
+                expires_at_unix_ms: Utc::now().timestamp_millis() + 120_000,
+                before_visible: false,
+            };
+            let executions = Arc::new(AtomicUsize::new(0));
+            let observations = Arc::new(AtomicUsize::new(0));
+            let worker_core = Arc::clone(&core);
+            let worker_executions = Arc::clone(&executions);
+            let worker_observations = Arc::clone(&observations);
+            let worker_session = session.clone();
+            let worker = tokio::spawn(async move {
+                while let Some(request) = rx.recv().await {
+                    let payload: serde_json::Value = serde_json::from_str(&request.json).unwrap();
+                    let mut observed_process_id = 42;
+                    let result = match request.operation.as_str() {
+                        "reference" => json!({"available":false}),
+                        "application_identity" => json!({}),
+                        "prepare_application_activation" => {
+                            assert_eq!(
+                                request.application_target.as_ref().unwrap().identifier,
+                                target.identifier
+                            );
+                            assert_eq!(payload["selector"]["label"], "Preferences");
+                            assert!(payload["prior_anchor"].is_null());
+                            json!({"activation_anchor":anchor})
+                        }
+                        "refresh_application_activation" => {
+                            assert_eq!(
+                                payload["prior_anchor"],
+                                serde_json::to_value(&anchor).unwrap()
+                            );
+                            let mut current = anchor.clone();
+                            if case == 2 {
+                                current.window_id = "d".repeat(64);
+                            }
+                            json!({"activation_anchor":current})
+                        }
+                        "execute" => {
+                            assert_eq!(
+                                payload["application_activation_anchor"],
+                                serde_json::to_value(&anchor).unwrap()
+                            );
+                            let grant = request.grant.as_ref().expect("native activation grant");
+                            assert_eq!(grant.worker_session, worker_session);
+                            assert_eq!(grant.domain, "native");
+                            assert_eq!(grant.operations.len(), 2);
+                            assert!(grant.operations.contains(&"control".into()));
+                            worker_executions.fetch_add(1, Ordering::SeqCst);
+                            // Only the independent read may prove the transition.
+                            json!({"activated":true, "visible":true, "external_effects_verified":false})
+                        }
+                        "observe_application_activation" => {
+                            assert_eq!(
+                                payload["activation_anchor"],
+                                serde_json::to_value(&anchor).unwrap()
+                            );
+                            worker_observations.fetch_add(1, Ordering::SeqCst);
+                            if case == 4 {
+                                observed_process_id = 43;
+                            }
+                            json!({"binding_id":anchor.binding_id, "selector":payload["action"]["expected_selector"],
+                                "visible":case != 1, "observed_at":Utc::now().to_rfc3339()})
+                        }
+                        operation => panic!("Unexpected native operation: {operation}"),
+                    };
+                    worker_core
+                        .adapters
+                        .complete(
+                            &worker_session,
+                            wire::AdapterResult {
+                                request_id: request.request_id,
+                                success: true,
+                                json: result.to_string(),
+                                application_target: Some(target.to_wire()),
+                                observed_process_id,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut events = core.events().subscribe();
+            let task_id = core
+                .submit_task("Activate the Preferences button and show fixture settings")
+                .await
+                .unwrap();
+            let (approval_id, action_id, digest) = timeout(Duration::from_secs(10), async {
+                loop {
+                    if let CoreEventKind::ApprovalRequested {
+                        approval_id,
+                        action_id,
+                        digest,
+                        ..
+                    } = events.recv().await.unwrap().kind
+                    {
+                        break (approval_id, action_id, digest);
+                    }
+                }
+            })
+            .await
+            .expect("native activation approval was not requested");
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+            core.resolve_approval(
+                approval_id,
+                task_id,
+                action_id,
+                &digest,
+                if case == 3 {
+                    ApprovalResolution::Denied
+                } else {
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            let task = completed(&core, task_id).await;
+            worker.abort();
+            if case == 2 || case == 3 {
+                assert_eq!(executions.load(Ordering::SeqCst), 0);
+                assert_eq!(observations.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(
+                    executions.load(Ordering::SeqCst),
+                    1,
+                    "case={case}, task={task:?}"
+                );
+                assert_eq!(observations.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(
+                task.status == TaskStatus::Succeeded,
+                case == 0,
+                "case={case}, task={task:?}"
+            );
+            assert_eq!(task.completed_count(), usize::from(case == 0));
+        }
+    }
+
+    struct BrowserActivationFixture;
+
+    #[async_trait]
+    impl ModelProvider for BrowserActivationFixture {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            if context.results.is_empty() {
+                let selector = |role: &str, label: &str| crate::domain::ElementSelector {
+                    role: Some(role.into()),
+                    label: Some(label.into()),
+                    automation_id: None,
+                    browser_selector: None,
+                };
+                Ok(proposal_turn(
+                    context.planning.task_id,
+                    Action::ActivateBrowserControl {
+                        selector: selector("button", "Preferences"),
+                        expected_selector: selector("dialog", "Settings"),
+                        expected_visible: true,
+                    },
+                ))
+            } else {
+                Ok(ModelTurn::Answer(
+                    "The UI transition has been verified.".into(),
+                ))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_activation_requires_approval_and_independent_postcondition_before_completion()
+    {
+        use sage_protocol::sage::ipc::v2 as wire;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (observed_visible, change_document) in [(true, false), (false, false), (true, true)] {
+            let data = tempdir().unwrap();
+            let core = SageCore::new(
+                CoreConfig::for_test(data.path()),
+                Arc::new(BrowserActivationFixture),
+            )
+            .unwrap();
+            let (requests, mut request_rx) = tokio::sync::mpsc::channel(8);
+            core.adapters
+                .register(
+                    "browser",
+                    "browser-activation-fixture",
+                    wire::ClientKind::Browser as i32,
+                    crate::execution::bridge::AdapterEndpoint {
+                        requests,
+                        cancellations: None,
+                        terminate: tokio::sync::watch::channel(false).0,
+                    },
+                    &[],
+                )
+                .await
+                .unwrap();
+            let executions = Arc::new(AtomicUsize::new(0));
+            let observations = Arc::new(AtomicUsize::new(0));
+            let target = crate::browser_target::BrowserTarget {
+                tab_id: 7,
+                window_id: 4,
+                frame_id: 0,
+                document_id: "activation-document".into(),
+                navigation_generation: 1,
+                origin: "https://example.com".into(),
+                url: "https://example.com/editor".into(),
+            };
+            let anchor = crate::browser_target::BrowserActivationAnchor {
+                token: Uuid::new_v4(),
+                expires_at_unix_ms: Utc::now().timestamp_millis() + 120_000,
+                before_visible: false,
+            };
+            let worker_core = Arc::clone(&core);
+            let worker_executions = Arc::clone(&executions);
+            let worker_observations = Arc::clone(&observations);
+            let worker = tokio::spawn(async move {
+                let mut bindings = 0;
+                while let Some(request) = request_rx.recv().await {
+                    let payload: serde_json::Value = serde_json::from_str(&request.json).unwrap();
+                    let result = match request.operation.as_str() {
+                        "binding" => {
+                            bindings += 1;
+                            let mut current = target.clone();
+                            if change_document && bindings > 1 {
+                                current.document_id = "replacement-document".into();
+                            }
+                            serde_json::to_value(&current).unwrap()
+                        }
+                        "prepare_activation" => {
+                            assert_eq!(payload["action"]["type"], "activate_browser_control");
+                            json!({"browser_target": target, "activation_anchor": anchor})
+                        }
+                        "execute" => {
+                            assert_eq!(
+                                payload["browser_activation_anchor"],
+                                serde_json::to_value(&anchor).unwrap()
+                            );
+                            let grant = request.grant.as_ref().expect("consumed browser grant");
+                            assert_eq!(grant.domain, "browser");
+                            assert_eq!(grant.worker_session, "browser-activation-fixture");
+                            assert!(grant.operations.contains(&"control".to_owned()));
+                            assert_eq!(
+                                request.browser_target.as_ref().unwrap().document_id,
+                                target.document_id
+                            );
+                            worker_executions.fetch_add(1, Ordering::SeqCst);
+                            json!({"activated":true,"external_effects_verified":false,"browser_target":target})
+                        }
+                        "observe" => {
+                            assert_eq!(payload["condition"]["kind"], "browser_element_visibility");
+                            assert_eq!(payload["condition"]["selector"]["label"], "Settings");
+                            worker_observations.fetch_add(1, Ordering::SeqCst);
+                            json!({"browser_target":target,"visible":observed_visible})
+                        }
+                        operation => panic!("Unexpected browser operation: {operation}"),
+                    };
+                    worker_core
+                        .adapters
+                        .complete(
+                            "browser-activation-fixture",
+                            wire::AdapterResult {
+                                request_id: request.request_id,
+                                success: true,
+                                json: result.to_string(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut events = core.events().subscribe();
+            let task_id = core.submit_task("Show the settings dialog").await.unwrap();
+            let approval = timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if let CoreEventKind::ApprovalRequested {
+                        approval_id,
+                        action_id,
+                        digest,
+                        ..
+                    } = event.kind
+                    {
+                        break (approval_id, action_id, digest);
+                    }
+                }
+            })
+            .await
+            .expect("activation approval was not requested");
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+            let pending = core.get_task(task_id).await.unwrap();
+            assert_eq!(
+                pending.actions[&approval.1].proposal.target_resource,
+                "https://example.com"
+            );
+            core.resolve_approval(
+                approval.0,
+                task_id,
+                approval.1,
+                &approval.2,
+                ApprovalResolution::Approved {
+                    native_authentication_satisfied: false,
+                },
+            )
+            .await
+            .unwrap();
+            let task = completed(&core, task_id).await;
+            worker.abort();
+            if change_document {
+                assert_eq!(executions.load(Ordering::SeqCst), 0);
+                assert_eq!(observations.load(Ordering::SeqCst), 0);
+                assert_ne!(task.status, TaskStatus::Succeeded);
+                continue;
+            }
+            assert_eq!(
+                executions.load(Ordering::SeqCst),
+                1,
+                "status={:?}, outcome={:?}, actions={:?}",
+                task.status,
+                task.final_outcome,
+                task.actions
+            );
+            assert_eq!(observations.load(Ordering::SeqCst), 1);
+            if observed_visible {
+                assert_eq!(
+                    task.status,
+                    TaskStatus::Succeeded,
+                    "{:?}",
+                    task.final_outcome
+                );
+                assert_eq!(task.completed_count(), 1);
+                assert_eq!(
+                    task.tool_results[0].verdict,
+                    crate::contracts::Verdict::Confirmed
+                );
+            } else {
+                assert_ne!(
+                    task.status,
+                    TaskStatus::Succeeded,
+                    "{:?}",
+                    task.final_outcome
+                );
+                assert_eq!(task.completed_count(), 0);
+            }
+        }
+    }
+
     struct ResultLoopProvider {
         source: PathBuf,
         destination: PathBuf,
@@ -15352,6 +16334,128 @@ mod tests {
         );
         assert_eq!(completed(&core, id).await.status, TaskStatus::Failed);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    struct ExactReleaseProvider {
+        payload: Vec<u8>,
+        sent_payloads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ExactReleaseProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+
+        fn data_destination(&self) -> CoreResult<Option<String>> {
+            Ok(Some("https://provider.example/v1/responses".into()))
+        }
+
+        fn data_release_payload(&self, _: &crate::model::TurnContext) -> CoreResult<Vec<u8>> {
+            Ok(self.payload.clone())
+        }
+
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+
+        async fn next_turn(&self, _: crate::model::TurnContext) -> CoreResult<ModelTurn> {
+            self.sent_payloads
+                .lock()
+                .unwrap()
+                .push(self.payload.clone());
+            Ok(ModelTurn::Answer("Approved mock response".into()))
+        }
+
+        async fn next_turn_stream_with_release_payload(
+            &self,
+            _: crate::model::TurnContext,
+            _: tokio::sync::mpsc::Sender<String>,
+            approved_payload: Vec<u8>,
+        ) -> CoreResult<ModelTurn> {
+            assert_eq!(approved_payload, self.payload);
+            self.sent_payloads.lock().unwrap().push(approved_payload);
+            Ok(ModelTurn::Answer("Approved mock response".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_data_release_digest_and_preview_cover_exact_provider_payload() {
+        let data = tempdir().unwrap();
+        let payload =
+            br#"{"model":"mock-model","store":false,"input":"selected context"}"#.to_vec();
+        let sent_payloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(ExactReleaseProvider {
+                payload: payload.clone(),
+                sent_payloads: sent_payloads.clone(),
+            }),
+        )
+        .unwrap();
+        let mut events = core.events().subscribe();
+        let task_id = core
+            .submit_task("Use this private project context")
+            .await
+            .unwrap();
+        let (approval_id, action_id, digest, explanation) =
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let CoreEventKind::ApprovalRequested {
+                        approval_id,
+                        action_id,
+                        digest,
+                        explanation,
+                        ..
+                    } = events.recv().await.unwrap().kind
+                    {
+                        break (approval_id, action_id, digest, explanation);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+        let payload_text = std::str::from_utf8(&payload).unwrap();
+        assert!(explanation.contains(payload_text));
+        let proposal = ActionProposal {
+            id: action_id,
+            task_id,
+            action: Action::AskUser {
+                question: explanation.clone(),
+            },
+            expected_outcome: ExpectedOutcome::UserAnswered,
+            target_resource: "https://provider.example/v1/responses".into(),
+            provenance: Provenance::user(),
+            metadata: BTreeMap::from([(
+                "payload_sha256".into(),
+                format!("{:x}", sha2::Sha256::digest(&payload)),
+            )]),
+        };
+        assert_eq!(
+            digest,
+            crate::policy::approval_digest(&proposal).unwrap(),
+            "approval digest must bind the exact provider payload bytes"
+        );
+
+        core.resolve_approval(
+            approval_id,
+            task_id,
+            action_id,
+            &digest,
+            ApprovalResolution::Approved {
+                native_authentication_satisfied: false,
+            },
+        )
+        .await
+        .unwrap();
+        let task = completed(&core, task_id).await;
+        assert_eq!(task.status, TaskStatus::Answered);
+        assert_eq!(*sent_payloads.lock().unwrap(), vec![payload]);
     }
 
     struct StalledProvider {

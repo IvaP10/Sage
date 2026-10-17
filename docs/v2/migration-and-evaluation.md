@@ -4,7 +4,7 @@
 
 The starting checkout was `main` at `b0ce8b286e63a283b99411ba5c99519f270ed88a`, with 30 modified tracked paths and 11 untracked entries. Before editing, a binary tracked patch, status manifest and copies of untracked entries were captured outside the repository at `/var/folders/4h/37w1tkrx2tv9wkk0vtppd25c0000gn/T/sage-v2-baseline-ize5oka2`. Existing native conversation/memory/workflow/adapters work was retained. No commit, push or publication is implied by this implementation.
 
-The source baseline had nine passing Rust tests and formatting failures. Live provider, browser, native accessibility, Windows and distribution acceptance were not established by those tests.
+The source baseline had nine passing Rust tests and formatting failures. Live provider, browser, native accessibility and distribution acceptance were not established by those tests.
 
 ## Migration stages and exits
 
@@ -31,7 +31,7 @@ See the current [implementation ledger](../v3/implementation-ledger.md) for achi
 7. Re-pair browser/native adapters under protocol v2. Never downgrade to protocol v1 for compatibility.
 8. Retain inspectable historical records with their provenance. Revalidate old procedural content before enabling it.
 
-Remaining mandatory work: migrate legacy plaintext recovery files with per-file identity/integrity checks; establish encrypted-backup retention, key loss recovery and deletion UX; verify Windows replacement, WAL/temporary-file behavior and rollback restoration; exercise migration interruption at each stage. Do not label the entire legacy disk encrypted merely because the main database migrated.
+Remaining mandatory work: migrate legacy plaintext recovery files with per-file identity/integrity checks; establish encrypted-backup retention, key loss recovery and deletion UX; verify macOS replacement, WAL/temporary-file behavior and rollback restoration; exercise migration interruption at each stage. Do not label the entire legacy disk encrypted merely because the main database migrated.
 
 ## Acceptance scenarios
 
@@ -51,7 +51,7 @@ Remaining mandatory work: migrate legacy plaintext recovery files with per-file 
 | A12 | Forget memory and invalidate derived material | No derived retrieval/cache result; explicit history-retention semantics |
 | A13 | Core offline workflows | Networking disabled at OS; real admitted local model and filesystem suite |
 | A14 | Voice lifecycle | Physical microphone, indicator, wake/VAD, interruption, lock and shutdown tests |
-| A15 | Install/update/runtime on Mac and Windows | Independent device results, signing, installer and update rollback evidence |
+| A15 | Install/update/runtime on macOS | Independent macOS device results, signing, installer and update rollback evidence |
 
 Fuzz framing, structured proposals, resource/path normalization, browser binding and grant consumption. Add property tests for scope attenuation and cancellation/issuance interleavings. Model-check the authorization/recovery machine where practical. Tests with a scripted provider prove control flow and enforcement, not real-model instruction following.
 
@@ -68,7 +68,7 @@ Engineering gates:
 - Idle combined memory under 300 MiB; total Sage admission at most 8 GiB on the 16 GB tier.
 - UI acknowledgement p95 below 100 ms; cancellation p95 below 250 ms.
 - Retrieval over 100,000 chunks p95 below 250 ms on the named reference hardware.
-- Warm first visible token with 1K input p95 below 3 seconds on 16 GB Apple Silicon and below 8 seconds on the CPU-only Windows reference.
+- Warm first visible token with 1K input p95 below 3 seconds on a 16 GB Apple Silicon reference.
 - Promote a general optimization only with at least 15% latency or memory improvement and no security regression. Apply the stricter research-specific criteria from the architecture document where relevant.
 
 Report cold and warm distributions separately. Include failures, timeouts, cancelled and uncertain runs in the denominator. Publish the dataset/version and measurement configuration. A model benchmark, compiler success, token rate or synthetic unit test cannot stand in for verified task completion.

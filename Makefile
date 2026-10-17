@@ -1,26 +1,28 @@
-.PHONY: protocol format check test lint verify release-ready build build-macos run-macos package-macos package-windows clean
+.PHONY: protocol format check test lint verify release-ready build build-dev build-macos run-macos package-macos clean
+
+BUILD_CACHE = ./scripts/with-build-cache.sh
 
 protocol:
 	./scripts/generate-protocol.sh
 
 format:
-	cargo fmt --all
+	$(BUILD_CACHE) cargo fmt --all
 
 check:
-	cargo check --workspace --all-targets --locked
-	swift build --package-path apps/macos
+	$(BUILD_CACHE) cargo check --workspace --all-targets --locked
+	$(BUILD_CACHE) swift build --package-path apps/macos
 
 test:
-	cargo test --workspace --locked
-	cargo test -p sage-core --all-targets --features qwen35-evaluation --locked
+	$(BUILD_CACHE) cargo test --workspace --locked
+	$(BUILD_CACHE) cargo test -p sage-core --all-targets --features qwen35-evaluation --locked
 	sh scripts/test-native-control.sh
-	swift test --package-path apps/macos
+	$(BUILD_CACHE) swift test --package-path apps/macos
 	node --test integrations/browser/background.test.mjs
 	python3 -m unittest discover -s scripts -p 'test_*.py'
 
 lint:
-	cargo fmt --all -- --check
-	cargo clippy --workspace --all-targets --locked -- -D warnings
+	$(BUILD_CACHE) cargo fmt --all -- --check
+	$(BUILD_CACHE) cargo clippy --workspace --all-targets --locked -- -D warnings
 
 verify: protocol lint test check
 	./scripts/check-repository.sh
@@ -30,20 +32,21 @@ release-ready:
 	python3 scripts/check-v2-release.py --require-ready
 
 build:
-	cargo build --release --workspace --locked
+	$(BUILD_CACHE) cargo build --release --workspace --locked
+
+build-dev:
+	$(BUILD_CACHE) cargo build --workspace --locked
 
 build-macos: build
-	swift build --package-path apps/macos -c release
+	$(BUILD_CACHE) swift build --package-path apps/macos -c release
 
-run-macos:
-	SAGE_CORE_EXECUTABLE="$(CURDIR)/target/debug/sage-core" swift run --package-path apps/macos SageMac
+run-macos: build-dev
+	$(BUILD_CACHE) swift run --package-path apps/macos SageMac
 
 package-macos:
 	./scripts/package-macos.sh
 
-package-windows:
-	pwsh -File scripts/package-windows.ps1
-
 clean:
-	cargo clean
-	swift package --package-path apps/macos clean
+	$(BUILD_CACHE) cargo clean
+	$(BUILD_CACHE) swift package --package-path apps/macos clean
+	$(BUILD_CACHE) sh -c 'mkdir -p "$$CARGO_TARGET_DIR" "$$SAGE_SWIFT_SCRATCH_PATH"'

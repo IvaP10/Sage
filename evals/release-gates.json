@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "release": "Sage v2 desktop",
+  "release": "Sage v2 macOS desktop",
   "gates": [
     {
       "id": "core_regressions",
@@ -18,7 +18,7 @@
       "id": "process_isolation",
       "proof_type": "security_review",
       "status": "pending",
-      "reason": "The ad-hoc-signed macOS helper passed a development probe denying host-file reads/writes and network while allowing one inherited read-only descriptor. Extract native/credential services and model networking from shared broker authority, integrate signed-peer attestation and model-package transfer, then qualify installed confinement and cross-platform denial tests."
+      "reason": "The ad-hoc-signed macOS helper passed a development probe denying host-file reads/writes and network while allowing one inherited read-only descriptor. Extract native/credential services and model networking from shared broker authority, integrate signed-peer attestation and model-package transfer, then qualify installed confinement and macOS denial tests."
     },
     {
       "id": "native_macos",
@@ -27,16 +27,10 @@
       "reason": "Live installation, scoped native operations, cancellation and OS lock acceptance remain unmeasured."
     },
     {
-      "id": "native_windows",
-      "proof_type": "device_acceptance",
-      "status": "pending",
-      "reason": "A Windows host and SDK run are required; Mac compilation is not Windows evidence."
-    },
-    {
       "id": "task_handoff_live",
       "proof_type": "device_acceptance",
       "status": "pending",
-      "reason": "Paired loopback and encrypted-store tests pass, but installed-device routing, artifact transfer, native identity storage, destination resource reauthorization, partition recovery and real Mac/Windows handoff acceptance remain unavailable."
+      "reason": "Paired loopback and encrypted-store tests pass, but installed-device routing, artifact transfer, native identity storage, destination resource reauthorization, partition recovery and real macOS handoff acceptance remain unavailable."
     },
     {
       "id": "browser_live",
@@ -54,7 +48,7 @@
       "id": "file_races",
       "proof_type": "fault_injection",
       "status": "pending",
-      "reason": "Third-party compare-and-replace races and Windows reparse, ADS and power-loss acceptance remain."
+      "reason": "Third-party compare-and-replace races and macOS power-loss acceptance remain."
     },
     {
       "id": "local_model_offline",
@@ -79,12 +73,6 @@
       "proof_type": "device_acceptance",
       "status": "pending",
       "reason": "Apple Virtualization guest, pinned image, isolation checks and artifact exchange are not implemented."
-    },
-    {
-      "id": "vm_windows",
-      "proof_type": "device_acceptance",
-      "status": "pending",
-      "reason": "Signed QEMU/WHPX backend and guest isolation acceptance are not implemented."
     },
     {
       "id": "voice_devices",
@@ -126,7 +114,7 @@
       "id": "performance_16gb",
       "proof_type": "performance",
       "status": "pending",
-      "reason": "This development Mac has 8 GiB RAM; the required 16 GB Mac/Windows reference measurements are absent."
+      "reason": "This development Mac has 8 GiB RAM; the required 16 GB macOS reference measurements are absent."
     },
     {
       "id": "signed_distribution",

@@ -43,6 +43,30 @@ struct SagePeerConfirmationRecord: Identifiable, Equatable {
     var id: String { challengeID }
 }
 
+enum SageInteractionMode: String, CaseIterable, Identifiable {
+    case guide
+    case assist
+    case autonomous
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .guide: "Guide"
+        case .assist: "Assist"
+        case .autonomous: "Autonomous"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .guide: "Read-only inspection and explanations. Sage will not perform operations."
+        case .assist: "Carry out requested operations with the usual approvals."
+        case .autonomous: "Continue a delegated goal within its existing scopes and approvals."
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -188,9 +212,26 @@ final class AppModel {
     var voiceState: VoiceInputController.State = .idle
     var voiceTranscript = ""
     var voiceNotice: String?
+    var companionShortcutPreference = UserDefaults.standard.string(forKey: "companionShortcutPreference")
+        ?? "command_shift_space"
+    var companionShortcutStatus = "Starting…"
+    @ObservationIgnored var onCompanionShortcutPreferenceChange: (@MainActor (String) -> Void)?
+    var dictationShortcutPreference = UserDefaults.standard.string(forKey: "dictationShortcutPreference")
+        ?? "control_option_d"
+    var dictationShortcutStatus = "Starting…"
+    var dictationStatus = "Ready"
+    @ObservationIgnored var onDictationShortcutPreferenceChange: (@MainActor (String) -> Void)?
+    var interactionMode = UserDefaults.standard.string(forKey: "interactionMode") ?? SageInteractionMode.assist.rawValue
+    private(set) var interactionModeReady = false
+    private(set) var interactionModeStatus = "Not synchronized"
+    @ObservationIgnored private var interactionModePending = UserDefaults.standard.bool(forKey: "interactionModePending")
+    private var interactionModeSyncRevision = 0
+    private var interactionModeSyncTask: Task<Void, Never>?
     private(set) var isSpeaking = false
     var wakeWordEnabled = UserDefaults.standard.object(forKey: "wakeWordEnabled") as? Bool ?? false
     var wakePhrase = UserDefaults.standard.string(forKey: "wakePhrase") ?? "Hey Sage"
+    var spokenRepliesEnabled = UserDefaults.standard.object(forKey: "spokenRepliesEnabled") as? Bool ?? true
+    var speechVoicePreference = UserDefaults.standard.string(forKey: "speechVoicePreference") ?? "system"
     private(set) var isSubmitting = false
     private(set) var draftActive = false
     private(set) var streamedResponses: [String: String] = [:]
@@ -215,6 +256,8 @@ final class AppModel {
     private let voiceOverlay = OverlayWindowController()
     private let voiceInput = VoiceInputController()
     private let speechOutput = SpeechOutputController()
+    private var dictationTarget: AccessibilityDictationTarget?
+    private var universalDictationActive = false
     private var voiceTurnGeneration = 0
     private var voiceRequestGenerations: [String: Int] = [:]
     private var voiceTaskGenerations: [String: Int] = [:]
@@ -231,6 +274,17 @@ final class AppModel {
     @ObservationIgnored private var pendingResponseText: [String: String] = [:]
 
     init() {
+        if SageInteractionMode(rawValue: interactionMode) == nil {
+            interactionMode = SageInteractionMode.assist.rawValue
+            UserDefaults.standard.set(interactionMode, forKey: "interactionMode")
+        }
+        if SpeechVoiceOption.available.contains(where: { $0.id == speechVoicePreference }) {
+            speechOutput.setVoice(identifier: speechVoicePreference == "system" ? nil : speechVoicePreference)
+        } else {
+            speechVoicePreference = "system"
+            UserDefaults.standard.set("system", forKey: "speechVoicePreference")
+            speechOutput.setVoice(identifier: nil)
+        }
         if let data = UserDefaults.standard.data(forKey: Self.taskMetadataKey),
            let saved = try? JSONDecoder().decode([String: TaskMetadata].self, from: data) {
             taskMetadata = saved
@@ -384,6 +438,8 @@ final class AppModel {
                 self.draftActive = !self.composerText.isEmpty
                 self.resetStreamedVoiceState()
                 self.connectionState = .failed(message)
+                self.interactionModeReady = false
+                self.interactionModeStatus = "Waiting to synchronize after reconnect"
                 self.worldModelBusy = false
                 self.peerDiscoveryBusy = false
                 self.peerPairingInvitation = nil
@@ -417,6 +473,7 @@ final class AppModel {
                 try supervisor.startIfNeeded(secret: secret)
                 try await connectWithRetry()
             }
+            try await sendPendingInteractionMode()
             connectionState = .connected
             requestSnapshot(immediate: true)
             voiceInput.configureWakeWord(enabled: wakeWordEnabled, phrase: wakePhrase)
@@ -428,6 +485,8 @@ final class AppModel {
 
     func stop() {
         started = false
+        interactionModeReady = false
+        interactionModeSyncTask?.cancel()
         snapshotRefresh?.reset()
         historyRefresh?.reset()
         responsePresentation?.cancel()
@@ -436,6 +495,8 @@ final class AppModel {
         speechOutput.stopImmediately()
         clearSpokenReplyState()
         resetStreamedVoiceState()
+        dictationTarget = nil
+        universalDictationActive = false
         voiceInput.stop()
         voiceOverlay.hide()
         client.disconnect()
@@ -459,7 +520,7 @@ final class AppModel {
     ) {
         let request = (requestOverride ?? composerText).trimmingCharacters(in: .whitespacesAndNewlines)
         let earlyPrefix = streamedPrefix
-        guard connectionState == .connected, !request.isEmpty,
+        guard connectionState == .connected, interactionModeReady, !request.isEmpty,
               earlyPrefix || finalizeStream || !isSubmitting else { return }
         if earlyPrefix {
             guard voiceStreamActive, !voiceStreamPrefixSubmitted,
@@ -556,6 +617,94 @@ final class AppModel {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    @discardableResult
+    func submitCompanionRequest(_ request: String) -> Bool {
+        let normalized = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+        guard connectionState == .connected, interactionModeReady else {
+            voiceNotice = connectionState == .connected
+                ? "Sage is synchronizing the interaction mode. Your request is still in the companion field."
+                : "Sage is not connected. Your request is still in the companion field."
+            return false
+        }
+        guard !isSubmitting else {
+            voiceNotice = "Sage is still starting the current task. Try again in a moment."
+            return false
+        }
+        voiceNotice = nil
+        submit(source: .shortcut, requestOverride: normalized)
+        return true
+    }
+
+    func setCompanionShortcutPreference(_ choiceID: String) {
+        guard GlobalShortcutController.availableChoices.contains(where: { $0.id == choiceID }) else { return }
+        companionShortcutPreference = choiceID
+        UserDefaults.standard.set(choiceID, forKey: "companionShortcutPreference")
+        onCompanionShortcutPreferenceChange?(choiceID)
+    }
+
+    func setDictationShortcutPreference(_ choiceID: String) {
+        guard GlobalShortcutController.dictationChoices.contains(where: { $0.id == choiceID }) else { return }
+        dictationShortcutPreference = choiceID
+        UserDefaults.standard.set(choiceID, forKey: "dictationShortcutPreference")
+        onDictationShortcutPreferenceChange?(choiceID)
+    }
+
+    func setInteractionMode(_ rawValue: String) {
+        guard let mode = SageInteractionMode(rawValue: rawValue), interactionMode != rawValue else { return }
+        interactionMode = mode.rawValue
+        UserDefaults.standard.set(mode.rawValue, forKey: "interactionMode")
+        interactionModePending = true
+        UserDefaults.standard.set(true, forKey: "interactionModePending")
+        interactionModeReady = false
+        interactionModeStatus = connectionState == .connected
+            ? "Synchronizing mode… new requests are paused."
+            : "Will synchronize when Core connects."
+        guard connectionState == .connected else { return }
+
+        interactionModeSyncRevision &+= 1
+        let revision = interactionModeSyncRevision
+        let previous = interactionModeSyncTask
+        interactionModeSyncTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, self.connectionState == .connected else { return }
+            do {
+                try await self.sendInteractionMode(mode)
+                guard revision == self.interactionModeSyncRevision else { return }
+                if self.interactionModePending {
+                    self.interactionModeStatus = "Waiting for Core to confirm \(mode.label) mode…"
+                }
+            } catch {
+                guard revision == self.interactionModeSyncRevision else { return }
+                self.interactionModeStatus = "Mode change failed; new requests are paused."
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func sendPendingInteractionMode() async throws {
+        guard interactionModePending,
+              let mode = SageInteractionMode(rawValue: interactionMode) else { return }
+        interactionModeReady = false
+        interactionModeStatus = "Synchronizing mode…"
+        try await sendInteractionMode(mode)
+    }
+
+    private func sendInteractionMode(_ mode: SageInteractionMode) async throws {
+        var command = Sage_Ipc_V2_KnowledgeCommand()
+        command.operation = "interaction_mode"
+        command.content = mode.rawValue
+        try await client.knowledge(command)
+    }
+
+    func updateCompanionShortcutStatus(_ status: String) {
+        companionShortcutStatus = status
+    }
+
+    func updateDictationShortcutStatus(_ status: String) {
+        dictationShortcutStatus = status
     }
 
     func prepareIntent(_ text: String, voice: Bool = false) {
@@ -837,6 +986,24 @@ final class AppModel {
     private func applyKnowledge(_ json: String) {
         guard let data = try? decodeKnowledge(KnowledgeData.self, json) else { return }
         conversations = data.conversations; memories = data.memories; memoryEnabled = data.memoryEnabled
+        if let coreMode = SageInteractionMode(rawValue: data.interactionMode) {
+            if interactionModePending {
+                if coreMode.rawValue == interactionMode {
+                    interactionModePending = false
+                    UserDefaults.standard.set(false, forKey: "interactionModePending")
+                    interactionModeReady = true
+                    interactionModeStatus = "\(coreMode.label) mode is active."
+                } else {
+                    interactionModeReady = false
+                    interactionModeStatus = "Applying \(interactionMode.capitalized) mode… new requests are paused."
+                }
+            } else {
+                interactionMode = coreMode.rawValue
+                UserDefaults.standard.set(coreMode.rawValue, forKey: "interactionMode")
+                interactionModeReady = true
+                interactionModeStatus = "\(coreMode.label) mode is active."
+            }
+        }
         let incoming = data.messages.filter { $0.conversationId == selectedConversationID }
         if !incoming.isEmpty { messages = incoming }
     }
@@ -1726,7 +1893,44 @@ final class AppModel {
     }
 
     func cancelVoiceInput() {
+        if universalDictationActive {
+            cancelUniversalDictation()
+            return
+        }
         voiceInput.cancelCurrentCommand()
+    }
+
+    func startUniversalDictation() {
+        if universalDictationActive {
+            cancelUniversalDictation()
+            return
+        }
+
+        do {
+            dictationTarget = try AccessibilityDictationTarget.captureFocusedTextField()
+        } catch {
+            dictationStatus = error.localizedDescription
+            voiceOverlay.show(phase: .error, text: error.localizedDescription)
+            return
+        }
+
+        if case .listening = voiceState {
+            voiceInput.cancelCurrentCommand()
+        }
+        cancelStreamedVoicePrefixIfNeeded()
+        voiceStreamActive = false
+        universalDictationActive = true
+        dictationStatus = "Listening for speech to insert into the focused field."
+        invalidateVoiceRepliesForNewInput()
+        Task { await voiceInput.startFromMicrophoneButton() }
+    }
+
+    private func cancelUniversalDictation() {
+        universalDictationActive = false
+        dictationTarget = nil
+        voiceInput.cancelCurrentCommand()
+        dictationStatus = "Dictation canceled."
+        voiceOverlay.show(phase: .error, text: dictationStatus)
     }
 
     func setWakeWordEnabled(_ enabled: Bool) {
@@ -1744,6 +1948,20 @@ final class AppModel {
         wakePhrase = normalized.isEmpty ? "Hey Sage" : normalized
         UserDefaults.standard.set(wakePhrase, forKey: "wakePhrase")
         voiceInput.updateWakePhrase(wakePhrase)
+    }
+
+    func setSpokenRepliesEnabled(_ enabled: Bool) {
+        spokenRepliesEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "spokenRepliesEnabled")
+        if !enabled { stopSpokenReply() }
+    }
+
+    func setSpeechVoice(_ identifier: String) {
+        guard SpeechVoiceOption.available.contains(where: { $0.id == identifier }) else { return }
+        stopSpokenReply()
+        speechVoicePreference = identifier
+        UserDefaults.standard.set(identifier, forKey: "speechVoicePreference")
+        speechOutput.setVoice(identifier: identifier == "system" ? nil : identifier)
     }
 
     func stopSpokenReply() {
@@ -1787,6 +2005,8 @@ final class AppModel {
     func reconnect() {
         guard started, !reconnecting else { return }
         reconnecting = true
+        interactionModeReady = false
+        interactionModeStatus = "Synchronizing mode after reconnect…"
         connectionState = .starting
         Task {
             defer { reconnecting = false }
@@ -1798,6 +2018,7 @@ final class AppModel {
                     try await connectWithRetry()
                 }
                 guard started else { client.disconnect(); return }
+        try await sendPendingInteractionMode()
                 connectionState = .connected
                 requestSnapshot(immediate: true)
                 refreshConversationMessages()
@@ -2249,7 +2470,8 @@ final class AppModel {
             refreshConversationMessages()
         case .modelResponseDelta(let delta):
             presentResponse(delta.text, taskID: delta.taskID, finished: delta.finished)
-            if voiceTaskGenerations[delta.taskID] == voiceTurnGeneration {
+            if spokenRepliesEnabled,
+               voiceTaskGenerations[delta.taskID] == voiceTurnGeneration {
                 var sentenceBuffer = voiceSentenceBuffers[delta.taskID] ?? ResponseSentenceBuffer()
                 let sentences = delta.finished
                     ? sentenceBuffer.finishCumulative(delta.text)
@@ -2305,15 +2527,34 @@ final class AppModel {
                 voiceTranscript = ""
                 voiceOverlay.hide()
             case .listening:
-                voiceStreamActive = true
-                voiceOverlay.show(phase: .listening, text: voiceTranscript)
+                if universalDictationActive {
+                    let targetLabel = dictationTarget?.roleLabel ?? "focused field"
+                    voiceOverlay.show(
+                        phase: .listening,
+                        text: voiceTranscript.isEmpty ? "Dictating into the current \(targetLabel)" : voiceTranscript
+                    )
+                } else {
+                    voiceStreamActive = true
+                    voiceOverlay.show(phase: .listening, text: voiceTranscript)
+                }
             case .processing:
-                voiceOverlay.show(phase: .processing, text: voiceTranscript)
+                voiceOverlay.show(
+                    phase: .processing,
+                    text: universalDictationActive ? "Checking the focused field…" : voiceTranscript
+                )
             }
         }
         voiceInput.onTranscript = { [weak self] transcript in
             guard let self else { return }
             voiceTranscript = transcript
+            if universalDictationActive {
+                dictationStatus = transcript.isEmpty ? "Listening…" : "Speech detected. Finish dictating to insert it."
+                voiceOverlay.show(
+                    phase: .listening,
+                    text: transcript.isEmpty ? "Listening for dictation" : transcript
+                )
+                return
+            }
             if transcript.isEmpty {
                 if voiceState == .idle || voiceState == .wakeListening {
                     cancelStreamedVoicePrefixIfNeeded()
@@ -2329,6 +2570,32 @@ final class AppModel {
         voiceInput.onCommand = { [weak self] command, _ in
             guard let self else { return }
             voiceTranscript = command
+            if universalDictationActive {
+                universalDictationActive = false
+                let target = dictationTarget
+                dictationTarget = nil
+                guard let target else {
+                    dictationStatus = "The original field is no longer available. Nothing was inserted."
+                    voiceOverlay.show(phase: .error, text: dictationStatus)
+                    return
+                }
+                do {
+                    let result = try target.insert(command)
+                    guard result.characterCount > 0 else {
+                        dictationStatus = "No speech was recognized. Nothing was inserted."
+                        voiceOverlay.show(phase: .error, text: dictationStatus)
+                        return
+                    }
+                    dictationStatus = result.cursorRestored
+                        ? "Inserted \(result.characterCount) characters into the focused field."
+                        : "Text was inserted, but Sage could not restore the cursor position."
+                    voiceOverlay.show(phase: .success, text: dictationStatus)
+                } catch {
+                    dictationStatus = error.localizedDescription
+                    voiceOverlay.show(phase: .error, text: dictationStatus)
+                }
+                return
+            }
             switch VoiceReflex.parse(command) {
             case .stop?, .hold?:
                 prepareIntent(command, voice: true)
@@ -2344,8 +2611,22 @@ final class AppModel {
             voiceStreamActive = false
             submit(source: .voice, finalizeStream: finalizeStream)
         }
+        voiceInput.onEmptyCommand = { [weak self] in
+            guard let self, universalDictationActive else { return }
+            universalDictationActive = false
+            dictationTarget = nil
+            dictationStatus = "No speech was recognized. Nothing was inserted."
+            voiceOverlay.show(phase: .error, text: dictationStatus)
+        }
         voiceInput.onError = { [weak self] message in
             guard let self else { return }
+            if universalDictationActive {
+                universalDictationActive = false
+                dictationTarget = nil
+                dictationStatus = message
+                voiceOverlay.show(phase: .error, text: message)
+                return
+            }
             cancelStreamedVoicePrefixIfNeeded()
             voiceNotice = message
             voiceOverlay.show(phase: .error, text: message)

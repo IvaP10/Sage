@@ -28,6 +28,8 @@ pub struct CompiledAction {
 pub struct ExecutorAvailability {
     pub accessibility: bool,
     pub learned_application_control: bool,
+    pub native_text_entry: bool,
+    pub native_activation: bool,
     pub browser_dom: bool,
 }
 
@@ -36,6 +38,8 @@ impl Default for ExecutorAvailability {
         Self {
             accessibility: true,
             learned_application_control: false,
+            native_text_entry: false,
+            native_activation: false,
             browser_dom: true,
         }
     }
@@ -68,9 +72,29 @@ impl ActionCompiler {
                 "The connected native client has not negotiated learned application-control support".into(),
             ));
         }
+        if matches!(&proposal.action, crate::domain::Action::TypeText { .. })
+            && !availability.native_text_entry
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The connected native client has not negotiated focused text-entry support".into(),
+            ));
+        }
         let mut candidates = Vec::new();
+        if matches!(proposal.action, Action::ActivateApplicationControl { .. })
+            && !availability.native_activation
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The connected native client has not negotiated control activation".into(),
+            ));
+        }
         match &proposal.action {
-            Action::NavigateUrl { .. } => {
+            Action::NavigateUrl { .. }
+            | Action::SetBrowserControl { .. }
+            | Action::FillBrowserField { .. }
+            | Action::SelectBrowserOption { .. }
+            | Action::FollowBrowserLink { .. }
+            | Action::ActivateBrowserControl { .. }
+            | Action::ScrollBrowserPage { .. } => {
                 if availability.browser_dom {
                     candidates.push(candidate(
                         InteractionTier::StructuredIntegration,
@@ -86,8 +110,11 @@ impl ActionCompiler {
             )),
             Action::ReadFile { .. }
             | Action::ListDirectory { .. }
+            | Action::SearchFiles { .. }
             | Action::FetchPublic { .. }
             | Action::WriteFile { .. }
+            | Action::CopyFile { .. }
+            | Action::CompareFiles { .. }
             | Action::MoveFile { .. }
             | Action::DeleteFile { .. }
             | Action::CreateFolder { .. }
@@ -112,6 +139,24 @@ impl ActionCompiler {
                     InteractionTier::Accessibility,
                     ExecutionDomain::Native,
                     "exact experimentally verified accessibility control",
+                ));
+            }
+            Action::TypeText { .. }
+                if availability.accessibility && availability.native_text_entry =>
+            {
+                candidates.push(candidate(
+                    InteractionTier::Accessibility,
+                    ExecutionDomain::Native,
+                    "focused accessible text field",
+                ));
+            }
+            Action::ActivateApplicationControl { .. }
+                if availability.accessibility && availability.native_activation =>
+            {
+                candidates.push(candidate(
+                    InteractionTier::Accessibility,
+                    ExecutionDomain::Native,
+                    "prepared accessibility control with an independent UI postcondition",
                 ));
             }
             // No generic fallback: installed worker binaries are not proof of
@@ -206,5 +251,47 @@ mod tests {
             )
             .expect_err("browser navigation requires a connected browser adapter");
         assert!(error.to_string().contains("no safe implementation"));
+    }
+
+    #[test]
+    fn native_text_entry_requires_the_negotiated_accessibility_executor() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let proposal = || ActionProposal {
+            id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            action: Action::TypeText {
+                application: "com.example.Editor".into(),
+                selector: None,
+                text: "Hello".into(),
+                sensitive: false,
+            },
+            expected_outcome: ExpectedOutcome::UserAnswered,
+            target_resource: "com.example.Editor".into(),
+            provenance: Provenance::user(),
+            metadata: Default::default(),
+        };
+        let unavailable = ActionCompiler
+            .compile(proposal(), &ExecutorAvailability::default())
+            .expect_err("the native text-entry feature was not negotiated");
+        assert!(
+            unavailable
+                .to_string()
+                .contains("focused text-entry support")
+        );
+
+        let compiled = ActionCompiler
+            .compile(
+                proposal(),
+                &ExecutorAvailability {
+                    native_text_entry: true,
+                    ..ExecutorAvailability::default()
+                },
+            )
+            .expect("negotiated native text-entry route");
+        assert_eq!(compiled.candidates.len(), 1);
+        assert_eq!(compiled.candidates[0].tier, InteractionTier::Accessibility);
+        assert_eq!(compiled.candidates[0].executor, ExecutionDomain::Native);
     }
 }

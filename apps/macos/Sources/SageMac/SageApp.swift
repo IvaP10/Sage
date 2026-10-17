@@ -14,8 +14,13 @@ struct SageApp: App {
             MainView(model: model)
                 .frame(minWidth: 920, minHeight: 640)
                 .preferredColorScheme(.dark)
+                .tint(SageTheme.accent)
                 .task {
                     appDelegate.model = model
+                    appDelegate.configureCompanion(model: model) {
+                        openWindow(id: "main")
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                    }
                     await model.start()
                 }
         }
@@ -26,6 +31,7 @@ struct SageApp: App {
             PeerPairingWindow(model: model)
                 .frame(minWidth: 520, minHeight: 620)
                 .preferredColorScheme(.dark)
+                .tint(SageTheme.accent)
                 .task { await model.start() }
         }
         .defaultSize(width: 620, height: 700)
@@ -38,11 +44,16 @@ struct SageApp: App {
                 Button("Voice input") {
                     model.toggleVoiceInput()
                 }
-                .keyboardShortcut(" ", modifiers: [.command, .shift])
+                Button("Open companion") {
+                    appDelegate.toggleCompanion()
+                }
             }
         }
 
         MenuBarExtra {
+            Button("Open companion") {
+                appDelegate.toggleCompanion()
+            }
             Button("Open Sage") {
                 NSApplication.shared.activate(ignoringOtherApps: true)
             }
@@ -357,9 +368,51 @@ private enum PeerQRCode {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
+    private let globalShortcutController = GlobalShortcutController()
+    private let globalDictationShortcutController = GlobalShortcutController(signature: 0x53444943)
+    private var companionOverlayController: CompanionOverlayController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
+    }
+
+    func configureCompanion(model: AppModel, openMainWindow: @escaping @MainActor () -> Void) {
+        self.model = model
+        if companionOverlayController == nil {
+            companionOverlayController = CompanionOverlayController(
+                model: model,
+                openMainWindow: openMainWindow
+            )
+        }
+        model.onCompanionShortcutPreferenceChange = { [weak self] preference in
+            self?.registerCompanionShortcut(preference: preference)
+        }
+        model.onDictationShortcutPreferenceChange = { [weak self] preference in
+            self?.registerDictationShortcut(preference: preference)
+        }
+        registerCompanionShortcut(preference: model.companionShortcutPreference)
+        registerDictationShortcut(preference: model.dictationShortcutPreference)
+    }
+
+    func toggleCompanion() {
+        companionOverlayController?.toggle()
+    }
+
+    private func registerCompanionShortcut(preference: String) {
+        let status = globalShortcutController.install(preferredChoiceID: preference) { [weak self] in
+            self?.toggleCompanion()
+        }
+        model?.updateCompanionShortcutStatus(status)
+    }
+
+    private func registerDictationShortcut(preference: String) {
+        let status = globalDictationShortcutController.install(
+            preferredChoiceID: preference,
+            choices: GlobalShortcutController.dictationChoices
+        ) { [weak self] in
+            self?.model?.startUniversalDictation()
+        }
+        model?.updateDictationShortcutStatus(status)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -367,6 +420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        globalShortcutController.uninstall()
+        globalDictationShortcutController.uninstall()
+        companionOverlayController?.hide()
         model?.stop()
     }
 }

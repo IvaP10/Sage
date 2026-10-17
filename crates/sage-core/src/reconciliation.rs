@@ -103,7 +103,7 @@ pub(crate) fn prepare(
         let state = task.actions.get_mut(id).ok_or(CoreError::Cancelled)?;
         let read = matches!(
             state.proposal.action,
-            Action::ReadFile { .. } | Action::ListDirectory { .. }
+            Action::ReadFile { .. } | Action::ListDirectory { .. } | Action::SearchFiles { .. }
         );
         if !read
             && matches!(
@@ -187,7 +187,12 @@ impl LocalStore {
                 // A stale projection cannot turn a dispatched mutation into
                 // an unexecuted step. The journal remains authoritative.
                 let journal: Option<String> = tx.query_row("SELECT state FROM action_journal WHERE run_id=?1 AND action_id=?2", params![task.id.to_string(),id.to_string()], |row| row.get(0)).optional()?;
-                let read = matches!(task.actions[id].proposal.action, Action::ReadFile { .. } | Action::ListDirectory { .. });
+                let read = matches!(
+                    task.actions[id].proposal.action,
+                    Action::ReadFile { .. }
+                        | Action::ListDirectory { .. }
+                        | Action::SearchFiles { .. }
+                );
                 if !read && journal.as_deref().is_some_and(|state| matches!(state, "dispatched" | "uncertain" | "confirmed")) {
                     return Err(CoreError::PermissionRequired("A changed action needs effect settlement before correction".into()).into());
                 }

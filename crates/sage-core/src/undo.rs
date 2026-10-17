@@ -27,11 +27,17 @@ struct UndoIntent {
     plan_digest: String,
     path: String,
     parent_identity: String,
-    before: FileIdentity,
+    before: Option<FileIdentity>,
     // None means the desired postcondition is absence. This digest is retained
     // separately from private backup bytes so a dispatched Undo can be checked
     // even after the backup expires or is forgotten.
     restored_sha256: Option<String>,
+    #[serde(default)]
+    move_source: Option<String>,
+    #[serde(default)]
+    move_source_parent_identity: Option<String>,
+    #[serde(default)]
+    move_source_identity: Option<FileIdentity>,
 }
 
 #[derive(Debug)]
@@ -45,6 +51,10 @@ struct UndoEvidence {
     parent_identity: String,
     identity: Option<FileIdentity>,
     sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_source_parent_identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_source_identity: Option<FileIdentity>,
     observed_at: DateTime<Utc>,
 }
 
@@ -53,6 +63,7 @@ struct PreparedUndo {
     path: PinnedPath,
     operation: RollbackOperation,
     bytes: Option<Vec<u8>>,
+    move_source_path: Option<PinnedPath>,
 }
 
 impl PreparedUndo {
@@ -67,7 +78,10 @@ impl PreparedUndo {
         };
         let target = match operation {
             RollbackOperation::RestoreArtifact { destination, .. } => destination,
+            RollbackOperation::RestoreDeletedFile { destination, .. } => destination,
+            RollbackOperation::MoveFile { destination, .. } => destination,
             RollbackOperation::RemoveCreatedFile { path, .. }
+            | RollbackOperation::RemoveCopiedFile { path, .. }
             | RollbackOperation::RemoveCreatedFolder { path, .. } => path,
             _ => {
                 return Err(CoreError::PermissionRequired(
@@ -76,26 +90,80 @@ impl PreparedUndo {
             }
         };
         let path = PinnedPath::open(Path::new(target))?;
-        let before = path.snapshot_identity()?.ok_or_else(|| {
-            CoreError::ApprovalRejected("Undo refused: the target no longer exists".into())
-        })?;
+        let before = path.snapshot_identity()?;
         let bytes = match operation {
             RollbackOperation::RestoreArtifact {
                 artifact_id,
                 expected_sha256,
                 ..
             } => {
+                if before.as_ref().is_none_or(|identity| identity.directory) {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the target no longer exists".into(),
+                    ));
+                }
                 check_digest(&path, expected_sha256)?;
                 Some(store.read_undo_artifact(*artifact_id, task_id)?)
+            }
+            RollbackOperation::RestoreDeletedFile {
+                artifact_id,
+                expected_sha256,
+                deleted_identity,
+                deleted_parent_identity,
+                ..
+            } => {
+                if before.is_some() || deleted_identity.directory {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the deleted path is occupied or invalid".into(),
+                    ));
+                }
+                if path.parent_identity()? != *deleted_parent_identity {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the original parent directory changed".into(),
+                    ));
+                }
+                let bytes = store.read_undo_artifact(*artifact_id, task_id)?;
+                if digest(&bytes) != *expected_sha256 {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the private backup failed its content check".into(),
+                    ));
+                }
+                Some(bytes)
             }
             RollbackOperation::RemoveCreatedFile {
                 expected_sha256, ..
             } => {
+                if before.as_ref().is_none_or(|identity| identity.directory) {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the created file no longer exists".into(),
+                    ));
+                }
+                check_digest(&path, expected_sha256)?;
+                None
+            }
+            RollbackOperation::RemoveCopiedFile {
+                expected_sha256,
+                parent_identity,
+                ..
+            } => {
+                if before.as_ref().is_none_or(|identity| identity.directory) {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the copied file no longer exists".into(),
+                    ));
+                }
+                if path.parent_identity()? != *parent_identity {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the copy destination directory changed".into(),
+                    ));
+                }
                 check_digest(&path, expected_sha256)?;
                 None
             }
             RollbackOperation::RemoveCreatedFolder { identity, .. } => {
-                if !before.directory || before.key != *identity {
+                if before
+                    .as_ref()
+                    .is_none_or(|before| !before.directory || before.key != *identity)
+                {
                     return Err(CoreError::ApprovalRejected(
                         "Undo refused: folder identity changed".into(),
                     ));
@@ -103,8 +171,52 @@ impl PreparedUndo {
                 path.require_empty_directory()?;
                 None
             }
+            RollbackOperation::MoveFile { .. } => None,
             _ => unreachable!("operation was validated above"),
         };
+        let move_source_path = match operation {
+            RollbackOperation::MoveFile {
+                source,
+                expected_identity,
+                source_parent_identity,
+                destination_parent_identity,
+                expected_sha256,
+                ..
+            } => {
+                if before.is_some() || path.parent_identity()? != *destination_parent_identity {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the original move destination is occupied or its parent changed".into(),
+                    ));
+                }
+                let moved = PinnedPath::open(Path::new(source))?;
+                if moved.snapshot_identity()?.as_ref() != Some(expected_identity)
+                    || moved.parent_identity()? != *source_parent_identity
+                    || moved.digest(MAX_BYTES)? != *expected_sha256
+                {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the moved file or its parent changed".into(),
+                    ));
+                }
+                Some(moved)
+            }
+            _ => None,
+        };
+        let (move_source, move_source_parent_identity, move_source_identity, move_sha256) =
+            match operation {
+                RollbackOperation::MoveFile {
+                    source,
+                    expected_identity,
+                    source_parent_identity,
+                    expected_sha256,
+                    ..
+                } => (
+                    Some(source.clone()),
+                    Some(source_parent_identity.clone()),
+                    Some(expected_identity.clone()),
+                    Some(expected_sha256.clone()),
+                ),
+                _ => (None, None, None, None),
+            };
         let intent = UndoIntent {
             task_id,
             action_id: plan.action_id,
@@ -112,13 +224,17 @@ impl PreparedUndo {
             path: target.clone(),
             parent_identity: path.parent_identity()?,
             before,
-            restored_sha256: bytes.as_ref().map(|bytes| digest(bytes)),
+            restored_sha256: bytes.as_ref().map(|bytes| digest(bytes)).or(move_sha256),
+            move_source,
+            move_source_parent_identity,
+            move_source_identity,
         };
         Ok(Self {
             intent,
             path,
             operation: operation.clone(),
             bytes,
+            move_source_path,
         })
     }
 
@@ -130,12 +246,28 @@ impl PreparedUndo {
                     .expect("restore was prepared with bytes"),
                 true,
             ),
+            RollbackOperation::RestoreDeletedFile { .. } => self.path.write(
+                self.bytes
+                    .as_deref()
+                    .expect("deleted-file restore was prepared with bytes"),
+                false,
+            ),
             RollbackOperation::RemoveCreatedFile {
+                expected_sha256, ..
+            }
+            | RollbackOperation::RemoveCopiedFile {
                 expected_sha256, ..
             } => self.path.remove_verified(expected_sha256),
             RollbackOperation::RemoveCreatedFolder { identity, .. } => {
                 self.path.remove_empty_verified(identity)
             }
+            RollbackOperation::MoveFile { .. } => self
+                .move_source_path
+                .as_ref()
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("Move Undo source was not prepared".into())
+                })?
+                .rename_no_replace_to(&self.path),
             _ => unreachable!("only supported inverses are prepared"),
         }
     }
@@ -166,6 +298,40 @@ impl UndoIntent {
             ));
         }
         let identity = path.snapshot_identity()?;
+        if let Some(move_source) = &self.move_source {
+            let expected_identity = self.move_source_identity.as_ref().ok_or_else(|| {
+                CoreError::VerificationFailed("Move Undo identity is missing".into())
+            })?;
+            let expected_source_parent =
+                self.move_source_parent_identity.as_ref().ok_or_else(|| {
+                    CoreError::VerificationFailed("Move Undo source parent is missing".into())
+                })?;
+            if identity.as_ref() != Some(expected_identity) {
+                return Err(CoreError::VerificationFailed(
+                    "Move Undo destination does not contain the original file identity".into(),
+                ));
+            }
+            let sha256 = self.restored_sha256.as_ref().ok_or_else(|| {
+                CoreError::VerificationFailed("Move Undo content fingerprint is missing".into())
+            })?;
+            check_digest(&path, sha256)?;
+            let move_source = PinnedPath::open(Path::new(move_source))?;
+            if move_source.parent_identity()? != *expected_source_parent
+                || move_source.snapshot_identity()?.is_some()
+            {
+                return Err(CoreError::VerificationFailed(
+                    "Move Undo source remains present or its parent changed".into(),
+                ));
+            }
+            return Ok(UndoEvidence {
+                parent_identity,
+                identity,
+                sha256: Some(sha256.clone()),
+                move_source_parent_identity: Some(expected_source_parent.clone()),
+                move_source_identity: Some(expected_identity.clone()),
+                observed_at: Utc::now(),
+            });
+        }
         let sha256 = if let Some(expected) = &self.restored_sha256 {
             check_digest(&path, expected)?;
             Some(expected.clone())
@@ -181,6 +347,8 @@ impl UndoIntent {
             parent_identity,
             identity,
             sha256,
+            move_source_parent_identity: None,
+            move_source_identity: None,
             observed_at: Utc::now(),
         })
     }
@@ -314,6 +482,26 @@ fn validate_inverse(task: &Task, plan: &RollbackPlan) -> CoreResult<()> {
             }
             (
                 [
+                    RollbackOperation::RestoreDeletedFile {
+                        destination,
+                        expected_sha256,
+                        deleted_identity,
+                        deleted_parent_identity,
+                        ..
+                    },
+                ],
+                Action::DeleteFile { path },
+            ) => {
+                before
+                    .as_ref()
+                    .is_some_and(|identity| !identity.directory && identity == deleted_identity)
+                    && Path::new(destination) == path
+                    && proposal.metadata.get("file_sha256") == Some(expected_sha256)
+                    && proposal.metadata.get("file_parent_identity")
+                        == Some(deleted_parent_identity)
+            }
+            (
+                [
                     RollbackOperation::RemoveCreatedFile {
                         path: target,
                         expected_sha256,
@@ -324,6 +512,56 @@ fn validate_inverse(task: &Task, plan: &RollbackPlan) -> CoreResult<()> {
                 before.is_none()
                     && Path::new(target) == path
                     && *expected_sha256 == digest(content.as_bytes())
+            }
+            (
+                [
+                    RollbackOperation::RemoveCopiedFile {
+                        path: target,
+                        expected_sha256,
+                        parent_identity,
+                    },
+                ],
+                Action::CopyFile { destination, .. },
+            ) => {
+                before.is_none()
+                    && Path::new(target) == destination
+                    && proposal.metadata.get("file_sha256") == Some(expected_sha256)
+                    && proposal.metadata.get("file_parent_identity") == Some(parent_identity)
+            }
+            (
+                [
+                    RollbackOperation::MoveFile {
+                        source: moved_path,
+                        destination: restored_path,
+                        expected_identity,
+                        source_parent_identity,
+                        destination_parent_identity,
+                        expected_sha256,
+                    },
+                ],
+                Action::MoveFile {
+                    source,
+                    destination,
+                },
+            ) => {
+                let source_identity: Option<FileIdentity> = proposal
+                    .metadata
+                    .get("file_source_precondition")
+                    .and_then(|value| serde_json::from_str(value).ok())
+                    .unwrap_or(None);
+                let destination_identity: Option<FileIdentity> = proposal
+                    .metadata
+                    .get("file_precondition")
+                    .and_then(|value| serde_json::from_str(value).ok())
+                    .unwrap_or(None);
+                source_identity.as_ref() == Some(expected_identity)
+                    && destination_identity.is_none()
+                    && Path::new(moved_path) == destination
+                    && Path::new(restored_path) == source
+                    && proposal.metadata.get("file_sha256") == Some(expected_sha256)
+                    && proposal.metadata.get("file_parent_identity") == Some(source_parent_identity)
+                    && proposal.metadata.get("file_source_parent_identity")
+                        == Some(destination_parent_identity)
             }
             (
                 [RollbackOperation::RemoveCreatedFolder { path: target, .. }],
@@ -770,6 +1008,100 @@ mod tests {
             assert!(run(&store, &mut task, &secrets, |_| {}).is_err());
             assert_effect(dir.path(), kind, true);
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn move_undo_restores_the_original_path_without_replacing_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store =
+            LocalStore::open_encrypted(&root.join("undo.db"), &SecretBytes::new(vec![73; 32]))
+                .unwrap();
+        let mut task = Task::new("Move a file");
+        task.status = TaskStatus::Succeeded;
+        task.final_outcome = Some("Moved the fixture".into());
+        let source = root.join("source.txt");
+        let destination = root.join("destination.txt");
+        std::fs::write(&source, b"move me").unwrap();
+        let source_file = PinnedPath::open(&source).unwrap();
+        let identity = source_file.snapshot_identity().unwrap().unwrap();
+        let parent_identity = source_file.parent_identity().unwrap();
+        let sha256 = digest(b"move me");
+        std::fs::rename(&source, &destination).unwrap();
+
+        let action_id = Uuid::new_v4();
+        task.actions.insert(
+            action_id,
+            ActionState {
+                proposal: ActionProposal {
+                    id: action_id,
+                    task_id: task.id,
+                    action: Action::MoveFile {
+                        source: source.clone(),
+                        destination: destination.clone(),
+                    },
+                    expected_outcome: ExpectedOutcome::FileMoved {
+                        source: source.clone(),
+                        destination: destination.clone(),
+                        identity: identity.clone(),
+                        source_parent_identity: parent_identity.clone(),
+                        destination_parent_identity: parent_identity.clone(),
+                        sha256: sha256.clone(),
+                    },
+                    target_resource: format!("{} -> {}", source.display(), destination.display()),
+                    provenance: Provenance::model(vec![]),
+                    metadata: std::collections::BTreeMap::from([
+                        (
+                            "file_source_precondition".into(),
+                            serde_json::to_string(&Some(identity.clone())).unwrap(),
+                        ),
+                        ("file_precondition".into(), "null".into()),
+                        ("file_sha256".into(), sha256.clone()),
+                        (
+                            "file_source_parent_identity".into(),
+                            parent_identity.clone(),
+                        ),
+                        ("file_parent_identity".into(), parent_identity.clone()),
+                    ]),
+                },
+                status: ActionStatus::Succeeded,
+                attempts: 1,
+                summary: Some("Moved fixture".into()),
+                error: None,
+            },
+        );
+        task.rollback_available = true;
+        task.rollback_action_id = Some(action_id);
+        store.save_task(&mut task).unwrap();
+        store
+            .save_rollback(
+                task.id,
+                &RollbackPlan {
+                    action_id,
+                    operations: vec![RollbackOperation::MoveFile {
+                        source: destination.to_string_lossy().into_owned(),
+                        destination: source.to_string_lossy().into_owned(),
+                        expected_identity: identity,
+                        source_parent_identity: parent_identity.clone(),
+                        destination_parent_identity: parent_identity,
+                        expected_sha256: sha256,
+                    }],
+                    expires_at: Utc::now() + chrono::Duration::hours(1),
+                },
+            )
+            .unwrap();
+
+        std::fs::write(&source, b"newer file").unwrap();
+        assert!(run(&store, &mut task, &MemorySecretStore::default(), |_| {}).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"newer file");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"move me");
+        std::fs::remove_file(&source).unwrap();
+
+        run(&store, &mut task, &MemorySecretStore::default(), |_| {}).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"move me");
+        assert!(!destination.exists());
+        assert_accounting(&store, &task, UndoPhase::Verified);
     }
 
     #[test]

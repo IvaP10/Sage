@@ -2,15 +2,20 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, webcrypto } from "node:crypto";
 
-const source = (await readFile(new URL("background.js", import.meta.url), "utf8")).replaceAll("export function", "function");
+const source = (await readFile(new URL("background.js", import.meta.url), "utf8"))
+  .replaceAll("export async function", "async function")
+  .replaceAll("export function", "function");
 
 async function browser() {
   const listeners = {};
   const event = name => ({ addListener: callback => { listeners[name] = callback; } });
   const tab = { id: 7, windowId: 4, url: "https://example.com/start", status: "complete" };
-  let document = "initial-document", mutations = 0, referenceReads = 0, discoveryReads = 0, activeTabId = 7, nextIdentity, nextReference, nextDiscovery, nextUpdate;
+  let document = "initial-document", mutations = 0, referenceReads = 0, discoveryReads = 0, textChanges = 0, fieldValue = "", selectedOption = "", selectChanges = 0, linkClicks = 0, activeTabId = 7, nextIdentity, nextReference, nextDiscovery, nextUpdate;
+  const domOperations = [];
+  let activationAnchor, activationClicks = 0, activationVisible = false;
+  const referencePayloads = [];
   const replies = [];
   const waiters = new Map();
   const port = { onMessage: event("message"), onDisconnect: event("disconnect"), disconnect() {},
@@ -35,6 +40,7 @@ async function browser() {
       if (request.args?.[1] === "reference") {
         const referenceBarrier = nextReference; nextReference = undefined; if (referenceBarrier) await referenceBarrier();
         referenceReads++;
+        referencePayloads.push(request.args[2]);
         return [{ frameId: 0, documentId: document, result: { title: "Example", url: tab.url, selected_text: "selected", page_text: request.args[2].include_page_text ? "visible page" : "" } }];
       }
       if (request.args?.[1] === "discover") {
@@ -43,6 +49,52 @@ async function browser() {
         return [{ frameId: 0, documentId: document, result: { controls: [
           { role: "button", kind: "button", label: "Save", enabled: true, ancestors: ["Editor"] },
         ], truncated: false } }];
+      }
+      if (request.args?.[1] === "set_text") {
+        domOperations.push("set_text");
+        fieldValue = request.args[2].text;
+        textChanges++;
+        return [{ frameId: 0, documentId: document, result: { value_sha256: digest(fieldValue), changed: true } }];
+      }
+      if (request.args?.[1] === "select_option") {
+        domOperations.push("select_option");
+        selectedOption = request.args[2].option_label;
+        selectChanges++;
+        return [{ frameId: 0, documentId: document, result: { option_sha256: digest(selectedOption), changed: true } }];
+      }
+      if (request.args?.[1] === "resolve_link") {
+        return [{ frameId: 0, documentId: document, result: { url: "https://example.com/deadlines" } }];
+      }
+      if (request.args?.[1] === "prepare_activation") {
+        domOperations.push("prepare_activation");
+        activationAnchor = { token: randomUUID(), expires_at_unix_ms: Date.now() + 120_000, before_visible: !request.args[2].action.expected_visible };
+        return [{ frameId: 0, documentId: document, result: { activation_anchor: activationAnchor } }];
+      }
+      if (request.args?.[1] === "activate_control") {
+        domOperations.push("activate_control");
+        assert.equal(request.args[2].activation_anchor.token, activationAnchor.token);
+        activationClicks++;
+        activationVisible = request.args[2].action.expected_visible;
+        return [{ frameId: 0, documentId: document, result: { activated: true, external_effects_verified: false } }];
+      }
+      if (request.args?.[1] === "observe" && request.args[2]?.condition?.kind === "browser_element_visibility") {
+        domOperations.push("observe_visibility");
+        return [{ frameId: 0, documentId: document, result: { visible: activationVisible } }];
+      }
+      if (request.args?.[1] === "click_link") {
+        linkClicks++;
+        tab.url = request.args[2].url;
+        document = `document-link-${linkClicks}`;
+        listeners.updated(tab.id, { url: tab.url });
+        return [{ frameId: 0, documentId: `initial-document`, result: { url: tab.url } }];
+      }
+      if (request.args?.[1] === "observe" && request.args[2]?.kind === "browser_select_value") {
+        domOperations.push("observe_select");
+        return [{ frameId: 0, documentId: document, result: { option_sha256: digest(selectedOption) } }];
+      }
+      if (request.args?.[1] === "observe" && request.args[2]?.kind === "browser_field_value") {
+        domOperations.push("observe_field");
+        return [{ frameId: 0, documentId: document, result: { value_sha256: digest(fieldValue) } }];
       }
       return [{ frameId: 0, documentId: document, result: { url: tab.url, origin: new URL(tab.url).origin } }];
     } },
@@ -68,7 +120,8 @@ async function browser() {
     return { ready, release };
   }
   return {
-    get mutations() { return mutations; }, get referenceReads() { return referenceReads; }, get discoveryReads() { return discoveryReads; }, replies, start,
+    get mutations() { return mutations; }, get referenceReads() { return referenceReads; }, get discoveryReads() { return discoveryReads; }, get textChanges() { return textChanges; }, get selectChanges() { return selectChanges; }, get linkClicks() { return linkClicks; }, get domOperations() { return domOperations; }, referencePayloads, replies, start,
+    get activationClicks() { return activationClicks; },
     setActiveTab(id) { activeTabId = id; },
     holdIdentity() { return barrier(value => { nextIdentity = value; }); },
     holdReference() { return barrier(value => { nextReference = value; }); },
@@ -86,6 +139,12 @@ function grant(id = "one-use") {
   return { id, domain: "browser", policy_version: 2, remaining_uses: 0, revoked: false,
     expires_at: new Date(Date.now() + 5000).toISOString(),
     resource: { kind: "browser_origin", origin: "https://example.com" }, operations: ["network", "control"] };
+}
+function textGrant(id = "text-one-use") {
+  return { ...grant(id), operations: ["observe", "control", "network"] };
+}
+function digest(value) {
+  return createHash("sha256").update(value).digest("hex");
 }
 const action = { type: "navigate_url", url: "https://example.com/next", new_tab: false };
 
@@ -119,7 +178,89 @@ function runPageReference(elements, selectedText = "selected") {
   return context.__pageOperation("https://example.com", "reference", { include_page_text: true });
 }
 
-function runPageDiscovery(elements) {
+function pageGuidance() {
+  let controls = [], sequence = 0;
+  const hosts = [], observers = [], frames = new Map(), timers = new Map(), pollers = new Map();
+  const windowEvents = new Map(), documentEvents = new Map();
+  const events = map => ({
+    addEventListener(name, callback) { if (!map.has(name)) map.set(name, new Set()); map.get(name).add(callback); },
+    removeEventListener(name, callback) { map.get(name)?.delete(callback); },
+  });
+  const dispatch = (map, name) => { for (const callback of [...(map.get(name) || [])]) callback(); };
+  const element = (label, options = {}) => {
+    const attributes = { "aria-label": label, ...options.attributes };
+    const rect = { left: options.left ?? 32 + sequence++ * 180, top: 80, right: 0, bottom: 116 };
+    rect.right = rect.left + 140;
+    return {
+      attributes, rect, options, tagName: options.tagName || "BUTTON", isConnected: true, parentElement: null,
+      disabled: options.disabled ?? false,
+      getAttribute(name) { return attributes[name] ?? null; },
+      matches(selector) { return selector.includes('input[type="password"]') && attributes.type === "password"; },
+      closest(selector) { return attributes["data-sage-private"] !== undefined || attributes["aria-hidden"] === "true" || (selector === "[inert]" && attributes.inert !== undefined) ? this : null; },
+      getClientRects() { return options.visible === false ? [] : [rect]; },
+      getBoundingClientRect() { return rect; },
+      contains(value) { return value === this; },
+      click() { if (options.onClick) options.onClick(); else throw Error("Visual guidance must never click a control"); },
+      dispatchEvent(event) { if (event.type === "click" && options.onClick) options.onClick(); },
+    };
+  };
+  const body = element("", { tagName: "BODY" });
+  const document = {
+    ...events(documentEvents), title: "Editor", visibilityState: "visible", body, activeElement: body,
+    documentElement: { appendChild(host) { hosts.push(host); } },
+    querySelectorAll(selector) { return selector === "[data-sage-private]" ? [] : controls; },
+    elementFromPoint(x, y) { return controls.find(control => control.rect.left <= x && control.rect.right >= x && control.rect.top <= y && control.rect.bottom >= y && !control.options.obscured); },
+    createElement() {
+      return {
+        style: {}, children: [], setAttribute() {},
+        attachShadow() { return { append: (...children) => { this.children = children; } }; },
+        getBoundingClientRect() { return { width: 140, height: 28 }; },
+        remove() { this.removed = true; },
+      };
+    },
+  };
+  const window = {
+    ...events(windowEvents), innerWidth: 1024, innerHeight: 768,
+    requestAnimationFrame(callback) { const id = ++sequence; frames.set(id, callback); return id; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  };
+  class Observer {
+    constructor(callback) { this.callback = callback; observers.push(this); }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+  }
+  const event = { addListener() {} };
+  const context = {
+    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    window, document, location: { origin: "https://example.com", href: "https://example.com/editor" },
+    crypto: webcrypto,
+    MouseEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
+    getSelection: () => null,
+    getComputedStyle: control => ({ display: "block", visibility: control.options?.hidden ? "hidden" : "visible", opacity: "1" }),
+    MutationObserver: Observer, ResizeObserver: Observer,
+    setTimeout(callback) { const id = ++sequence; timers.set(id, callback); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(callback) { const id = ++sequence; pollers.set(id, callback); return id; },
+    clearInterval(id) { pollers.delete(id); },
+  };
+  vm.runInNewContext(`${source}; globalThis.__pageOperation = pageOperation;`, context);
+  return {
+    element, document, context,
+    setControls(value) { controls = value; },
+    reference(query, payload = {}) { return context.__pageOperation("https://example.com", "reference", { reference_kind: "screen", highlight_query: query, ...payload }); },
+    operation(name, payload) { return context.__pageOperation("https://example.com", name, payload); },
+    get hosts() { return hosts.filter(host => !host.removed); },
+    scroll() { dispatch(windowEvents, "scroll"); },
+    mutate() { for (const observer of observers) if (!observer.disconnected) observer.callback(); },
+    focus(control) { document.activeElement = control; dispatch(documentEvents, "focusin"); },
+    blur() { dispatch(windowEvents, "blur"); },
+    flushFrame() { const callbacks = [...frames.values()]; frames.clear(); for (const callback of callbacks) callback(); },
+    expire() { for (const callback of [...timers.values()]) callback(); },
+    poll() { for (const callback of [...pollers.values()]) callback(); },
+  };
+}
+
+async function runPageDiscovery(elements) {
   const element = (tagName, attributes = {}, options = {}) => {
     const value = {
       tagName: tagName.toUpperCase(),
@@ -171,7 +312,110 @@ function runPageDiscovery(elements) {
     getComputedStyle: () => ({ display: "block", visibility: "visible" }),
   };
   vm.runInNewContext(`${source}; globalThis.__pageOperation = pageOperation;`, context);
-  return { result: context.__pageOperation("https://example.com", "discover", {}), element };
+  return { result: await context.__pageOperation("https://example.com", "discover", {}), element };
+}
+
+async function runPageField({ type = "text", autocomplete, label = "Message", value = "", visible = true, duplicates = 1 } = {}, operation = "set_text", payload = { selector: { role: "textbox", label }, text: "Hello from Sage" }) {
+  let currentValue = value;
+  const events = [];
+  const attributes = { type, "aria-label": label, ...(autocomplete ? { autocomplete } : {}) };
+  const element = {
+    tagName: "INPUT", disabled: false, readOnly: false, isContentEditable: false, childElementCount: 0,
+    get value() { return currentValue; },
+    getAttribute(name) { return Object.hasOwn(attributes, name) ? attributes[name] : null; },
+    matches(selector) {
+      const actualType = String(attributes.type || "").toLowerCase();
+      const actualAutocomplete = String(attributes.autocomplete || "").toLowerCase();
+      return (selector.includes('input[type="password"]') && actualType === "password")
+        || (selector.includes('input[type="file"]') && actualType === "file")
+        || (selector.includes('input[autocomplete*="cc-"]') && actualAutocomplete.includes("cc-"))
+        || (selector.includes('input[autocomplete*="password"]') && actualAutocomplete.includes("password"))
+        || (selector.includes('input[autocomplete="one-time-code"]') && actualAutocomplete === "one-time-code");
+    },
+    closest() { return null; },
+    getClientRects() { return visible ? [1] : []; },
+    dispatchEvent(event) { events.push(event); return true; },
+  };
+  function HTMLInputElement() {}
+  Object.defineProperty(HTMLInputElement.prototype, "value", {
+    get() { return currentValue; },
+    set(value) { currentValue = String(value); },
+  });
+  function HTMLTextAreaElement() {}
+  Object.defineProperty(HTMLTextAreaElement.prototype, "value", {
+    get() { return currentValue; },
+    set(value) { currentValue = String(value); },
+  });
+  class InputEvent { constructor(type, options) { this.type = type; Object.assign(this, options); } }
+  class Event { constructor(type, options) { this.type = type; Object.assign(this, options); } }
+  const event = { addListener() {} };
+  const context = {
+    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    document: { querySelectorAll() { return Array.from({ length: duplicates }, () => element); } },
+    location: { origin: "https://example.com", href: "https://example.com/app" },
+    HTMLInputElement, HTMLTextAreaElement, InputEvent, Event, TextEncoder, Uint8Array, crypto: webcrypto,
+  };
+  vm.runInNewContext(`${source}; globalThis.__pageOperation = pageOperation;`, context);
+  const result = await context.__pageOperation("https://example.com", operation, payload);
+  return { result, element, events, value: currentValue };
+}
+
+async function runPageSelect({ label = "Country", options = [
+  { label: "Canada", value: "ca", selected: true },
+  { label: "United States", value: "us", selected: false },
+], visible = true, multiple = false, disabled = false, custom = false } = {}, operation = "select_option", payload = {
+  selector: { role: "combobox", label }, option_label: "United States",
+}) {
+  const events = [];
+  const optionObjects = options.map(option => ({ ...option, textContent: option.label }));
+  const select = {
+    tagName: custom ? "DIV" : "SELECT", disabled, readOnly: false, multiple, options: optionObjects,
+    get selectedOptions() { return optionObjects.filter(option => option.selected); },
+    get value() { return optionObjects.find(option => option.selected)?.value || ""; },
+    set value(value) { optionObjects.forEach(option => { option.selected = option.value === value; }); },
+    getAttribute(name) { return name === "aria-label" ? label : null; },
+    matches() { return false; }, closest() { return null; },
+    getClientRects() { return visible ? [1] : []; },
+    dispatchEvent(event) { events.push(event); return true; },
+  };
+  const event = { addListener() {} };
+  const context = {
+    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    document: { querySelectorAll() { return [select]; } },
+    location: { origin: "https://example.com", href: "https://example.com/form" },
+    Event, TextEncoder, Uint8Array, crypto: webcrypto,
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+  };
+  vm.runInNewContext(`${source}; globalThis.__pageOperation = pageOperation;`, context);
+  const result = await context.__pageOperation("https://example.com", operation, payload);
+  return { result, select, events, selected: select.selectedOptions.map(option => option.label) };
+}
+
+async function runPageLink({ label = "Application deadline", href = "https://example.com/deadlines", visible = true,
+  duplicates = 1, target = null, download = false } = {}, operation = "resolve_link", payload = {
+    selector: { role: "link", label }, url: href,
+  }) {
+  const events = [];
+  const attributes = { "aria-label": label, href, ...(target === null ? {} : { target }), ...(download ? { download: "" } : {}) };
+  const anchor = {
+    tagName: "A", href,
+    getAttribute(name) { return Object.hasOwn(attributes, name) ? attributes[name] : null; },
+    hasAttribute(name) { return Object.hasOwn(attributes, name); },
+    matches() { return false; }, closest() { return null; },
+    getClientRects() { return visible ? [1] : []; },
+    click() { events.push("click"); },
+  };
+  const event = { addListener() {} };
+  const context = {
+    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    document: { querySelectorAll() { return Array.from({ length: duplicates }, () => anchor); } },
+    location: { origin: "https://example.com", href: "https://example.com/start" },
+    Event, URL, TextEncoder, Uint8Array, crypto: webcrypto,
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+  };
+  vm.runInNewContext(`${source}; globalThis.__pageOperation = pageOperation;`, context);
+  const result = await context.__pageOperation("https://example.com", operation, payload);
+  return { result, events };
 }
 
 test("each stale browser identity field prevents navigation", async () => {
@@ -199,6 +443,82 @@ test("foreground references read only the active paired page and bound page text
   assert.equal(stale.success, true);
   assert.equal(stale.data.available, false);
   assert.equal(b.referenceReads, 1);
+});
+
+test("location hints reach only the active paired page", async () => {
+  const b = await browser();
+  const payload = { reference_kind: "screen", highlight_query: "save" };
+  assert.equal((await b.request("reference", payload)).data.available, true);
+  assert.deepEqual(b.referencePayloads[0], payload);
+  b.setActiveTab(8);
+  assert.equal((await b.request("reference", payload)).data.available, false);
+  assert.equal(b.referencePayloads.length, 1);
+});
+
+test("page guidance draws one click-through target and survives a passive reference refresh", async () => {
+  const page = pageGuidance();
+  const save = page.element("Save");
+  page.setControls([save]);
+  const result = await page.reference("save");
+  assert.equal(result.visual_guidance.status, "shown");
+  assert.equal(result.visual_guidance.target_label, "Save");
+  assert.equal(result.visual_guidance.expires_in_ms, 12_000);
+  assert.equal(page.hosts.length, 1);
+  assert.match(page.hosts[0].style.cssText, /pointer-events:none!important/);
+  const box = page.hosts[0].children.find(child => child.className === "box");
+  assert.equal(box.style.left, `${save.rect.left}px`);
+  await page.reference();
+  assert.equal(page.hosts.length, 1);
+  await page.reference(undefined, { clear_highlight: true });
+  assert.equal(page.hosts.length, 0);
+  assert.equal((await page.reference("save")).visual_guidance.status, "shown");
+  page.expire();
+  assert.equal(page.hosts.length, 0);
+});
+
+test("page guidance refuses ambiguous, private, secure, hidden and covered controls", async () => {
+  for (const options of [{ attributes: { "data-sage-private": "" } }, { hidden: true }, { visible: false }, { obscured: true }]) {
+    const page = pageGuidance();
+    page.setControls([page.element("Save", options)]);
+    assert.equal((await page.reference("save")).visual_guidance.status, "unavailable", JSON.stringify(options));
+    assert.equal(page.hosts.length, 0);
+  }
+  const page = pageGuidance();
+  page.setControls([page.element("Save"), page.element("Save")]);
+  assert.equal((await page.reference("save")).visual_guidance.status, "unavailable");
+  page.setControls([page.element("Save")]);
+  page.focus(page.element("Password", { tagName: "INPUT", attributes: { type: "password" } }));
+  assert.equal((await page.reference("save")).visual_guidance.status, "unavailable");
+  assert.equal(page.hosts.length, 0);
+});
+
+test("a DOM change still rechecks uniqueness when a scroll frame is already queued", async () => {
+  const page = pageGuidance();
+  const save = page.element("Save");
+  page.setControls([save]);
+  assert.equal((await page.reference("save")).visual_guidance.status, "shown");
+  page.scroll();
+  page.setControls([save, page.element("Save")]);
+  page.mutate();
+  page.flushFrame();
+  assert.equal(page.hosts.length, 0);
+});
+
+test("page guidance closes when the label, secure focus, page URL or foreground changes", async () => {
+  for (const change of [
+    (page, save) => { save.attributes["aria-label"] = "Delete"; page.mutate(); },
+    page => page.focus(page.element("Password", { tagName: "INPUT", attributes: { type: "password" } })),
+    page => { page.context.location.href += "/changed"; page.poll(); },
+    page => page.blur(),
+  ]) {
+    const page = pageGuidance();
+    const save = page.element("Save");
+    page.setControls([save]);
+    assert.equal((await page.reference("save")).visual_guidance.status, "shown");
+    change(page, save);
+    page.flushFrame();
+    assert.equal(page.hosts.length, 0);
+  }
 });
 
 test("browser interface discovery requires a stable foreground paired document", async () => {
@@ -230,8 +550,8 @@ test("browser interface discovery requires a stable foreground paired document",
   assert.equal(b.mutations, 0);
 });
 
-test("passive DOM discovery excludes secure, hidden, private and editable contents", () => {
-  const { element } = runPageDiscovery([]);
+test("passive DOM discovery excludes secure, hidden, private and editable contents", async () => {
+  const { element } = await runPageDiscovery([]);
   const button = element("button", {}, { textNodes: ["Save"] });
   const secure = element("input", { type: "password", "aria-label": "Password" });
   const privateContainer = element("section", { "data-sage-private": "" });
@@ -241,7 +561,7 @@ test("passive DOM discovery excludes secure, hidden, private and editable conten
   const emailButton = element("button", {}, { textNodes: ["person@example.com"] });
   const secretButton = element("button", { "aria-label": "api_key=sk-123456789012345" });
   const editable = element("div", { "aria-label": "Message", contenteditable: "true" }, { contentEditable: true, textNodes: ["draft that must not persist"] });
-  const fixture = runPageDiscovery([button, secure, privateButton, hiddenButton, emailButton, secretButton, editable]).result;
+  const fixture = (await runPageDiscovery([button, secure, privateButton, hiddenButton, emailButton, secretButton, editable])).result;
   assert.equal(fixture.error, undefined);
   assert.deepEqual(Array.from(fixture.controls, control => control.label), ["Save", "Message"]);
   assert.equal(JSON.stringify(fixture).includes("draft that must not persist"), false);
@@ -250,15 +570,15 @@ test("passive DOM discovery excludes secure, hidden, private and editable conten
   assert.equal(fixture.truncated, false);
 });
 
-test("passive DOM discovery caps controls and marks a truncated scan", () => {
-  const { element } = runPageDiscovery([]);
+test("passive DOM discovery caps controls and marks a truncated scan", async () => {
+  const { element } = await runPageDiscovery([]);
   const controls = Array.from({ length: 40 }, (_, index) => element("button", { "aria-label": `Control ${index}` }));
-  const result = runPageDiscovery(controls).result;
+  const result = (await runPageDiscovery(controls)).result;
   assert.equal(result.controls.length, 28);
   assert.equal(result.truncated, true);
 });
 
-test("reference collection discards private selected ranges and marked private page text", () => {
+test("reference collection discards private selected ranges and marked private page text", async () => {
   const element = ({ text, private: isPrivate = false, visible = true } = {}) => {
     const value = {
       nodeValue: text,
@@ -274,12 +594,12 @@ test("reference collection discards private selected ranges and marked private p
   const publicNode = element({ text: "Public page text" });
   const privateNode = element({ text: "private account details", private: true });
   const hiddenNode = element({ text: "hidden text", visible: false });
-  const result = runPageReference([publicNode, privateNode, hiddenNode]);
+  const result = await runPageReference([publicNode, privateNode, hiddenNode]);
   assert.equal(result.selected_text, "");
   assert.equal(result.page_text, "Public page text");
 });
 
-test("foreground reference text has strict selection and page size limits", () => {
+test("foreground reference text has strict selection and page size limits", async () => {
   const large = "x".repeat(10000);
   const node = {
     nodeValue: large,
@@ -289,7 +609,7 @@ test("foreground reference text has strict selection and page size limits", () =
     getClientRects: () => [1],
   };
   node.parentElement = node;
-  const result = runPageReference([node], "s".repeat(5000));
+  const result = await runPageReference([node], "s".repeat(5000));
   assert.equal(result.selected_text.length, 4000);
   assert.equal(result.page_text.length, 8000);
 });
@@ -343,7 +663,7 @@ test("Stop after navigation dispatch reports uncertainty rather than prevented n
   gate.release();
   const result = await active.response;
   assert.equal(result.success, false);
-  assert.match(result.error, /after navigation was dispatched; the tab may have changed/);
+  assert.match(result.error, /after a browser operation was dispatched; the page may have changed/);
 });
 
 test("a valid navigation returns the new document and consumes its grant", async () => {
@@ -356,6 +676,36 @@ test("a valid navigation returns the new document and consumes its grant", async
   const replay = await b.request("execute", { action, capability: grant(), browser_target: first.data.browser_target });
   assert.equal(replay.success, false);
   assert.equal(b.mutations, 1);
+});
+
+test("link preparation and follow bind the visible link destination and verify the resulting document", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const selector = { role: "link", label: "Application deadline" };
+  const prepared = await b.request("prepare_link", { browser_target: target, selector });
+  assert.equal(prepared.success, true);
+  assert.equal(prepared.data.url, "https://example.com/deadlines");
+  assert.equal(prepared.data.browser_target.document_id, target.document_id);
+
+  const followed = await b.request("execute", {
+    action: { type: "follow_browser_link", selector },
+    capability: textGrant("link-one-use"),
+    browser_target: target,
+    browser_link_url: prepared.data.url,
+  });
+  assert.equal(followed.success, true);
+  assert.equal(followed.data.browser_target.url, prepared.data.url);
+  assert.notEqual(followed.data.browser_target.document_id, target.document_id);
+  assert.equal(b.linkClicks, 1);
+
+  const replay = await b.request("execute", {
+    action: { type: "follow_browser_link", selector },
+    capability: textGrant("link-one-use"),
+    browser_target: followed.data.browser_target,
+    browser_link_url: prepared.data.url,
+  });
+  assert.equal(replay.success, false);
+  assert.equal(b.linkClicks, 1);
 });
 
 test("unsupported operations, other origins, expired and revoked grants do not dispatch", async () => {
@@ -373,4 +723,332 @@ test("unsupported operations, other origins, expired and revoked grants do not d
     assert.equal((await b.request("execute", payload)).success, false);
     assert.equal(b.mutations, 0);
   }
+});
+
+test("paired text entry uses one grant and a fresh readback that returns only the value digest", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const selector = { role: "textbox", label: "Message" };
+  const text = "A requested message";
+  const fill = await b.request("execute", {
+    action: { type: "fill_browser_field", selector, text },
+    capability: textGrant(),
+    browser_target: target,
+  });
+  assert.equal(fill.success, true);
+  assert.equal(fill.data.value_sha256, digest(text));
+  assert.equal(JSON.stringify(fill.data).includes(text), false);
+  assert.equal(b.textChanges, 1);
+  assert.deepEqual(b.domOperations, ["set_text"]);
+
+  const readback = await b.request("observe", {
+    condition: { kind: "browser_field_value", target, selector, value_sha256: digest(text) },
+  });
+  assert.equal(readback.success, true);
+  assert.equal(readback.data.value_sha256, digest(text));
+  assert.equal(readback.data.browser_target.document_id, target.document_id);
+  assert.deepEqual(b.domOperations, ["set_text", "observe_field"]);
+
+  const replay = await b.request("execute", {
+    action: { type: "fill_browser_field", selector, text },
+    capability: textGrant(),
+    browser_target: target,
+  });
+  assert.equal(replay.success, false);
+  assert.equal(b.textChanges, 1);
+});
+
+test("text entry refuses an inactive tab and a grant for another origin", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const action = { type: "fill_browser_field", selector: { role: "textbox", label: "Message" }, text: "Hello" };
+  b.setActiveTab(8);
+  const inactive = await b.request("execute", { action, capability: textGrant("inactive"), browser_target: target });
+  assert.equal(inactive.success, false);
+  assert.equal(b.textChanges, 0);
+
+  b.setActiveTab(7);
+  const wrongOrigin = textGrant("wrong-origin");
+  wrongOrigin.resource.origin = "https://other.example";
+  const mismatched = await b.request("execute", { action, capability: wrongOrigin, browser_target: target });
+  assert.equal(mismatched.success, false);
+  assert.equal(b.textChanges, 0);
+});
+
+test("page text entry writes one labeled field and does not return the value", async () => {
+  const text = "Hello from Sage";
+  const changed = await runPageField({}, "set_text", { selector: { role: "textbox", label: "Message" }, text });
+  assert.equal(changed.result.error, undefined);
+  assert.equal(changed.value, text);
+  assert.deepEqual(Array.from(changed.events, event => event.type), ["input", "change"]);
+  assert.equal(changed.result.value_sha256, digest(text));
+  assert.equal(JSON.stringify(changed.result).includes(text), false);
+
+  const readback = await runPageField({ value: text }, "observe", {
+    condition: { kind: "browser_field_value", selector: { role: "textbox", label: "Message" } },
+  });
+  assert.equal(readback.result.value_sha256, digest(text));
+});
+
+test("page text entry rejects sensitive, hidden, and ambiguous fields", async () => {
+  for (const field of [
+    { type: "password", label: "Message" },
+    { type: "text", autocomplete: "cc-number", label: "Message" },
+    { type: "text", autocomplete: "one-time-code", label: "Message" },
+    { type: "text", label: "Message", visible: false },
+    { type: "text", label: "Message", duplicates: 2 },
+  ]) {
+    const result = await runPageField(field);
+    assert.ok(result.result.error, JSON.stringify(field));
+    assert.equal(result.events.length, 0);
+  }
+});
+
+test("paired dropdown selection uses one origin grant and a fresh option-digest readback", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const selector = { role: "combobox", label: "Country" };
+  const option_label = "United States";
+  const selected = await b.request("execute", {
+    action: { type: "select_browser_option", selector, option_label },
+    capability: textGrant("select-one-use"),
+    browser_target: target,
+  });
+  assert.equal(selected.success, true);
+  assert.equal(selected.data.option_sha256, digest(option_label));
+  assert.equal(JSON.stringify(selected.data).includes(option_label), false);
+  assert.equal(b.selectChanges, 1);
+  assert.deepEqual(b.domOperations, ["select_option"]);
+
+  const readback = await b.request("observe", {
+    condition: { kind: "browser_select_value", target, selector, option_sha256: digest(option_label) },
+  });
+  assert.equal(readback.success, true);
+  assert.equal(readback.data.option_sha256, digest(option_label));
+  assert.equal(readback.data.browser_target.document_id, target.document_id);
+  assert.deepEqual(b.domOperations, ["select_option", "observe_select"]);
+
+  const replay = await b.request("execute", {
+    action: { type: "select_browser_option", selector, option_label },
+    capability: textGrant("select-one-use"),
+    browser_target: target,
+  });
+  assert.equal(replay.success, false);
+  assert.equal(b.selectChanges, 1);
+});
+
+test("page dropdown selection changes only one exact labeled native option", async () => {
+  const selected = await runPageSelect();
+  assert.equal(selected.result.error, undefined);
+  assert.deepEqual(selected.selected, ["United States"]);
+  assert.deepEqual(Array.from(selected.events, event => event.type), ["input", "change"]);
+  assert.equal(selected.result.option_sha256, digest("United States"));
+  assert.equal(JSON.stringify(selected.result).includes("United States"), false);
+
+  const readback = await runPageSelect({ options: [
+    { label: "Canada", value: "ca", selected: false },
+    { label: "United States", value: "us", selected: true },
+  ] }, "observe", { condition: { kind: "browser_select_value", selector: { role: "combobox", label: "Country" }, option_sha256: digest("United States") } });
+  assert.equal(readback.result.option_sha256, digest("United States"));
+
+  for (const dropdown of [
+    { options: [{ label: "United States", value: "us" }, { label: "United States", value: "usa" }] },
+    { options: [{ label: "United States", value: "same" }, { label: "Canada", value: "same" }] },
+    { options: [{ label: "United States", value: "us", disabled: true }] },
+    { options: [{ label: "United States", value: "us", parentElement: { tagName: "OPTGROUP", disabled: true } }] },
+    { custom: true },
+    { visible: false },
+    { multiple: true },
+  ]) {
+    const rejected = await runPageSelect(dropdown);
+    assert.ok(rejected.result.error, JSON.stringify(dropdown));
+    assert.equal(rejected.events.length, 0);
+  }
+});
+
+test("page link resolution and activation reject unsafe, stale, or ambiguous anchors", async () => {
+  const prepared = await runPageLink();
+  assert.equal(prepared.result.error, undefined);
+  assert.equal(prepared.result.url, "https://example.com/deadlines");
+
+  const clicked = await runPageLink({}, "click_link", {
+    selector: { role: "link", label: "Application deadline" },
+    url: "https://example.com/deadlines",
+  });
+  assert.equal(clicked.result.error, undefined);
+  assert.deepEqual(clicked.events, ["click"]);
+
+  for (const link of [
+    { href: "https://other.example/deadlines" },
+    { href: "https://example.com/deadlines?token=value" },
+    { href: "https://example.com/deadlines#section" },
+    { href: "https://example.com/start" },
+    { target: "_blank" },
+    { download: true },
+    { visible: false },
+    { duplicates: 2 },
+  ]) {
+    const rejected = await runPageLink(link);
+    assert.ok(rejected.result.error, JSON.stringify(link));
+    assert.deepEqual(rejected.events, []);
+  }
+  const stale = await runPageLink({}, "click_link", {
+    selector: { role: "link", label: "Application deadline" },
+    url: "https://example.com/other",
+  });
+  assert.ok(stale.result.error);
+  assert.deepEqual(stale.events, []);
+});
+
+test("dropdown selection refuses inactive tabs and grants for another origin", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const action = { type: "select_browser_option", selector: { role: "combobox", label: "Country" }, option_label: "United States" };
+  b.setActiveTab(8);
+  const inactive = await b.request("execute", { action, capability: textGrant("inactive-select"), browser_target: target });
+  assert.equal(inactive.success, false);
+  assert.equal(b.selectChanges, 0);
+
+  b.setActiveTab(7);
+  const wrongOrigin = textGrant("wrong-origin-select");
+  wrongOrigin.resource.origin = "https://other.example";
+  const mismatched = await b.request("execute", { action, capability: wrongOrigin, browser_target: target });
+  assert.equal(mismatched.success, false);
+  assert.equal(b.selectChanges, 0);
+});
+
+const activationAction = {
+  type: "activate_browser_control",
+  selector: { role: "button", label: "Preferences" },
+  expected_selector: { role: "dialog", label: "Settings" },
+  expected_visible: true,
+};
+
+test("control activation binds preparation, consumes a grant and requires a separate visibility readback", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const prepared = await b.request("prepare_activation", { browser_target: target, action: activationAction });
+  assert.equal(prepared.success, true);
+  const payload = { action: activationAction, capability: textGrant("activation-one-use"), browser_target: target, browser_activation_anchor: prepared.data.activation_anchor };
+  const activated = await b.request("execute", payload);
+  assert.equal(activated.success, true);
+  assert.equal(activated.data.activated, true);
+  assert.equal(activated.data.external_effects_verified, false);
+  assert.equal(b.activationClicks, 1);
+  assert.deepEqual(b.domOperations, ["prepare_activation", "activate_control"]);
+  const observed = await b.request("observe", { condition: { kind: "browser_element_visibility", target, selector: activationAction.expected_selector, visible: true } });
+  assert.equal(observed.success, true);
+  assert.equal(observed.data.visible, true);
+  assert.equal(observed.data.browser_target.document_id, target.document_id);
+  assert.deepEqual(b.domOperations, ["prepare_activation", "activate_control", "observe_visibility"]);
+  assert.equal((await b.request("execute", payload)).success, false);
+  assert.equal(b.activationClicks, 1);
+});
+
+test("control preparation and activation both require the active paired document", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  b.setActiveTab(8);
+  assert.equal((await b.request("prepare_activation", { browser_target: target, action: activationAction })).success, false);
+  assert.deepEqual(b.domOperations, []);
+  b.setActiveTab(7);
+  const prepared = await b.request("prepare_activation", { browser_target: target, action: activationAction });
+  b.setActiveTab(8);
+  assert.equal((await b.request("execute", { action: activationAction, capability: textGrant(), browser_target: target, browser_activation_anchor: prepared.data.activation_anchor })).success, false);
+  assert.equal(b.activationClicks, 0);
+});
+
+test("a prepared DOM control activates once and its UI result is observed independently", async () => {
+  for (const role of ["button", "tab", "menuitem"]) {
+    const page = pageGuidance();
+    let clicks = 0;
+    const dialog = page.element("Settings", { attributes: { role: "dialog" } });
+    const control = page.element("Preferences", { attributes: { role }, onClick() { clicks++; page.setControls([control, dialog]); } });
+    page.setControls([control]);
+    const action = { ...activationAction, selector: { ...activationAction.selector, role } };
+    const prepared = await page.operation("prepare_activation", { action });
+    assert.equal(prepared.error, undefined, role);
+    assert.equal(prepared.activation_anchor.before_visible, false);
+    const payload = { action, activation_anchor: prepared.activation_anchor };
+    assert.equal((await page.operation("activate_control", payload)).activated, true);
+    const observed = await page.operation("observe", { condition: { kind: "browser_element_visibility", selector: action.expected_selector, visible: true } });
+    assert.equal(observed.visible, true);
+    assert.ok((await page.operation("activate_control", payload)).error);
+    assert.equal(clicks, 1);
+  }
+});
+
+test("replacement nodes, changed starting conditions, expiry and navigation invalidate prepared activation", async () => {
+  for (const change of [
+    (page, control) => page.setControls([page.element("Preferences")]),
+    (page, control) => page.setControls([control, page.element("Settings", { attributes: { role: "dialog" } })]),
+    page => { page.context.Date = { now: () => Date.now() + 121_000 }; },
+    page => { page.context.location.href += "/changed"; },
+    (page, control) => { control.attributes["aria-label"] = "Other"; },
+  ]) {
+    const page = pageGuidance();
+    let clicks = 0;
+    const control = page.element("Preferences", { onClick() { clicks++; } });
+    page.setControls([control]);
+    const prepared = await page.operation("prepare_activation", { action: activationAction });
+    assert.equal(prepared.error, undefined);
+    change(page, control);
+    const result = await page.operation("activate_control", { action: activationAction, activation_anchor: prepared.activation_anchor });
+    assert.ok(result.error);
+    assert.equal(clicks, 0);
+  }
+});
+
+test("unsafe, disabled, covered, offscreen and ambiguous browser controls cannot be prepared", async () => {
+  for (const options of [{ disabled: true }, { attributes: { inert: "" } }, { attributes: { "data-sage-private": "" } }, { hidden: true }, { obscured: true }, { left: 2048 }]) {
+    const page = pageGuidance();
+    page.setControls([page.element("Preferences", options)]);
+    assert.ok((await page.operation("prepare_activation", { action: activationAction })).error, JSON.stringify(options));
+  }
+  const page = pageGuidance();
+  page.setControls([page.element("Preferences"), page.element("Preferences")]);
+  assert.ok((await page.operation("prepare_activation", { action: activationAction })).error);
+  page.setControls([page.element("Preferences")]);
+  page.focus(page.element("Password", { tagName: "INPUT", attributes: { type: "password" } }));
+  assert.ok((await page.operation("prepare_activation", { action: activationAction })).error);
+});
+
+test("activation cannot claim completion when a click leaves the expected UI unchanged", async () => {
+  const page = pageGuidance();
+  let clicks = 0, now = Date.now();
+  page.context.Date = { now: () => now };
+  page.setControls([page.element("Preferences", { onClick() { clicks++; } })]);
+  const prepared = await page.operation("prepare_activation", { action: activationAction });
+  assert.equal((await page.operation("activate_control", { action: activationAction, activation_anchor: prepared.activation_anchor })).activated, true);
+  page.context.setTimeout = (callback, delay) => { now += delay; callback(); return 1; };
+  const observed = await page.operation("observe", { condition: { kind: "browser_element_visibility", selector: activationAction.expected_selector, visible: true } });
+  assert.equal(observed.visible, false);
+  assert.equal(clicks, 1);
+});
+
+test("the visibility postcondition supports closing a dialog and rejects an already-satisfied outcome", async () => {
+  const page = pageGuidance();
+  const dialog = page.element("Settings", { attributes: { role: "dialog" } });
+  const control = page.element("Preferences", { onClick() { page.setControls([control]); } });
+  page.setControls([control, dialog]);
+  assert.ok((await page.operation("prepare_activation", { action: activationAction })).error);
+  const action = { ...activationAction, expected_visible: false };
+  const prepared = await page.operation("prepare_activation", { action });
+  assert.equal(prepared.error, undefined);
+  assert.equal((await page.operation("activate_control", { action, activation_anchor: prepared.activation_anchor })).activated, true);
+  assert.equal((await page.operation("observe", { condition: { kind: "browser_element_visibility", selector: action.expected_selector, visible: false } })).visible, false);
+});
+
+test("an accessible SVG control uses its bound DOM node without requiring HTMLElement.click", async () => {
+  const page = pageGuidance();
+  let clicks = 0;
+  const dialog = page.element("Settings", { attributes: { role: "dialog" } });
+  const control = page.element("Preferences", { tagName: "g", attributes: { role: "button" }, onClick() { clicks++; page.setControls([control, dialog]); } });
+  control.click = undefined;
+  page.setControls([control]);
+  const prepared = await page.operation("prepare_activation", { action: activationAction });
+  assert.equal(prepared.error, undefined);
+  assert.equal((await page.operation("activate_control", { action: activationAction, activation_anchor: prepared.activation_anchor })).activated, true);
+  assert.equal((await page.operation("observe", { condition: { kind: "browser_element_visibility", selector: activationAction.expected_selector, visible: true } })).visible, true);
+  assert.equal(clicks, 1);
 });

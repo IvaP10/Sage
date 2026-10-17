@@ -27,7 +27,7 @@ struct SageMenuBarIcon: View {
                 .accessibilityHidden(true)
             if hasLearningRequests {
                 Circle()
-                    .fill(Color.orange)
+                    .fill(SageTheme.accent)
                     .frame(width: 6, height: 6)
                     .overlay(Circle().stroke(Color.black.opacity(0.8), lineWidth: 0.75))
                     .offset(x: 1, y: -1)

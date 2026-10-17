@@ -3,6 +3,7 @@ pub mod directory;
 pub mod files;
 pub(crate) mod io;
 mod native;
+pub mod search;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,9 +29,21 @@ pub enum RollbackOperation {
         destination: String,
         expected_sha256: String,
     },
+    RestoreDeletedFile {
+        artifact_id: Uuid,
+        destination: String,
+        expected_sha256: String,
+        deleted_identity: crate::contracts::FileIdentity,
+        deleted_parent_identity: String,
+    },
     RemoveCreatedFile {
         path: String,
         expected_sha256: String,
+    },
+    RemoveCopiedFile {
+        path: String,
+        expected_sha256: String,
+        parent_identity: String,
     },
     RemoveCreatedFolder {
         path: String,
@@ -39,6 +52,10 @@ pub enum RollbackOperation {
     MoveFile {
         source: String,
         destination: String,
+        expected_identity: crate::contracts::FileIdentity,
+        source_parent_identity: String,
+        destination_parent_identity: String,
+        expected_sha256: String,
     },
     RestoreFile {
         backup: String,

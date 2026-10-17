@@ -96,11 +96,6 @@ pub fn install_browser_ipc_secret(
     store: &dyn SecretStore,
 ) -> CoreResult<()> {
     let secret = crate::ipc::derive_browser_secret(root);
-    #[cfg(windows)]
-    {
-        let _ = directory;
-        store.set("browser-ipc-v2", &secret)?;
-    }
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -125,13 +120,6 @@ pub fn load_browser_ipc_secret(
     directory: &std::path::Path,
     store: &dyn SecretStore,
 ) -> CoreResult<SecretBytes> {
-    #[cfg(windows)]
-    {
-        let _ = directory;
-        return store
-            .get("browser-ipc-v2")?
-            .ok_or(CoreError::AuthenticationFailed);
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

@@ -2487,17 +2487,17 @@ fn procedure_nodes_conflict(
             return None;
         };
         crate::resources::validate_file_path(std::path::Path::new(path)).ok()?;
-        // macOS and Windows filesystems commonly compare ASCII names without
+        // macOS filesystems commonly compare ASCII names without
         // case. Non-ASCII paths stay serialized until filesystem-specific
         // equivalence can be established from pinned handles at dispatch.
-        if (cfg!(target_os = "macos") || cfg!(windows)) && !path.is_ascii() {
+        if cfg!(target_os = "macos") && !path.is_ascii() {
             return None;
         }
         let components = std::path::Path::new(path)
             .components()
             .map(|component| component.as_os_str().to_str())
             .collect::<Option<Vec<_>>>()?;
-        let key = if cfg!(target_os = "macos") || cfg!(windows) {
+        let key = if cfg!(target_os = "macos") {
             components
                 .into_iter()
                 .map(str::to_ascii_lowercase)
