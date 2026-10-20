@@ -3,9 +3,13 @@ import SwiftUI
 
 struct SettingsView: View {
     @Bindable var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("screenTextObservationEnabled") private var screenTextObservationEnabled = false
     @AppStorage("excludedScreenObservationApps") private var excludedScreenObservationApps = ""
     @State private var wakePhraseDraft = "Hey Sage"
+    @State private var accessibilityAllowed = false
+    @State private var accessibilityRequested = false
+    @State private var screenRecordingAllowed = false
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -19,9 +23,12 @@ struct SettingsView: View {
                 .fill(SageTheme.stroke)
                 .frame(height: 1)
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: SageLayout.sectionSpacing) {
                     connectionCard
-                    localInferenceCard
+                    ModelConnectionsSettings(model: model)
+                    SettingsCard(title: "Browser companion", systemImage: "globe") {
+                        BrowserCompanionSetup()
+                    }
                     screenObservationCard
                     interactionModeCard
                     voiceCard
@@ -32,15 +39,18 @@ struct SettingsView: View {
                     permissionsCard
                     localDataCard
                 }
-                .frame(maxWidth: 760)
-                .padding(.horizontal, 34)
-                .padding(.vertical, 28)
+                .frame(maxWidth: SageLayout.settingsMaxWidth)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
                 .frame(maxWidth: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SageTheme.canvas)
         .onAppear(perform: loadSettings)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshPermissionStatus() }
+        }
     }
 
     private var settingsHeader: some View {
@@ -55,40 +65,26 @@ struct SettingsView: View {
             .help("Back to chats")
 
             Text("Settings")
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
             Spacer()
+            Button("Review setup…") { model.openSetup() }.buttonStyle(SageBorderedButtonStyle())
         }
         .padding(.horizontal, 30)
-        .frame(height: 72)
+        .frame(height: 64)
     }
 
     private var connectionCard: some View {
         SettingsCard(
-            title: "Local core",
+            title: "Connection",
             systemImage: "cpu"
         ) {
             StatusRow(
-                title: "Connection",
-                value: model.connectionState.label,
+                title: "Status",
+                value: model.connectionState == .connected ? "Connected" : model.connectionState.label,
                 positive: model.connectionState == .connected
             )
             Divider()
-            StatusRow(title: "Storage", value: "Local SQLite", positive: true)
-        }
-    }
-
-    private var localInferenceCard: some View {
-        SettingsCard(
-            title: "Sage local inference",
-            systemImage: "sparkles"
-        ) {
-            StatusRow(title: "Target", value: "Qwen3.5-4B", positive: nil)
-            Divider()
-            StatusRow(title: "Engine", value: "In development", positive: false)
-            Text("Sage is building its own tokenizer, weight reader, CPU and Metal kernels, and persistent inference worker. Model-based tasks stay unavailable until that path passes numerical, quality, memory, latency, and hardware qualification.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            StatusRow(title: "Storage", value: "On this Mac", positive: true)
         }
     }
 
@@ -273,6 +269,14 @@ struct SettingsView: View {
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StatusRow(title: "Status", value: model.dictationStatus, positive: nil)
+                Toggle("Show microphone beside editable fields", isOn: Binding(
+                    get: { model.dictationFieldControlEnabled },
+                    set: { model.setDictationFieldControlEnabled($0) }
+                ))
+                .accessibilityHint("Shows a local control without reading field contents. Screen observation app exclusions also hide it.")
+                if model.dictationFieldControlEnabled {
+                    StatusRow(title: "Field microphone", value: model.dictationFieldControlStatus, positive: nil)
+                }
                 StatusRow(
                     title: "Shortcut",
                     value: model.dictationShortcutStatus,
@@ -314,21 +318,38 @@ struct SettingsView: View {
             )
             Divider()
             StatusRow(
-                title: "Keychain",
-                value: "Protected",
+                title: "Credential storage",
+                value: "Local files",
                 positive: nil
             )
             Divider()
             StatusRow(
                 title: "Accessibility",
-                value: AccessibilityDictationTarget.isAccessibilityTrusted ? "Allowed" : "Not granted",
-                positive: AccessibilityDictationTarget.isAccessibilityTrusted
+                value: accessibilityAllowed ? "Allowed" : "Not granted",
+                positive: accessibilityAllowed
             )
+            if !accessibilityAllowed {
+                Button(accessibilityRequested ? "Open System Settings…" : "Enable Accessibility…") {
+                    if accessibilityRequested {
+                        model.setup.openSystemSettings()
+                    } else {
+                        accessibilityAllowed = AccessibilityDictationTarget.requestAccessibilityAccess()
+                        accessibilityRequested = AccessibilityDictationTarget.accessibilityWasRequested
+                    }
+                }
+                .buttonStyle(SageBorderedButtonStyle())
+                Text(accessibilityRequested
+                     ? "Sage has already asked macOS once. If access is still off, enable Sage in System Settings → Privacy & Security → Accessibility, then return here. Sage will not repeat the system prompt."
+                     : "Allows Sage to interact with app controls and insert dictated text. Sage will ask macOS when you enable this feature.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             StatusRow(
                 title: "Screen Recording",
-                value: CGPreflightScreenCaptureAccess() ? "Allowed" : "Not granted",
-                positive: CGPreflightScreenCaptureAccess()
+                value: screenRecordingAllowed ? "Allowed" : "Not granted",
+                positive: screenRecordingAllowed
             )
         }
     }
@@ -341,6 +362,16 @@ struct SettingsView: View {
             StatusRow(title: "Storage", value: "Application Support", positive: nil)
             Divider()
             StatusRow(title: "IPC key", value: "Owner-only", positive: nil)
+            if let paths = try? SageRuntimePaths.current() {
+                Text(paths.dataDirectory.path).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(SageTheme.muted).textSelection(.enabled)
+                Button("Show diagnostic logs…") {
+                    NSWorkspace.shared.activateFileViewerSelecting([paths.dataDirectory.appendingPathComponent("logs")])
+                }.buttonStyle(SageBorderedButtonStyle())
+            }
+            if let identity = Bundle.main.infoDictionary?["SageCoreBuildIdentifier"] as? String {
+                StatusRow(title: "Build", value: String(identity.prefix(12)), positive: nil)
+            }
         }
     }
 
@@ -356,6 +387,13 @@ struct SettingsView: View {
 
     private func loadSettings() {
         wakePhraseDraft = model.wakePhrase
+        refreshPermissionStatus()
+    }
+
+    private func refreshPermissionStatus() {
+        accessibilityAllowed = AccessibilityDictationTarget.isAccessibilityTrusted
+        accessibilityRequested = AccessibilityDictationTarget.accessibilityWasRequested
+        screenRecordingAllowed = CGPreflightScreenCaptureAccess()
     }
 }
 
@@ -408,7 +446,7 @@ private struct SageBorderlessButtonStyle: ButtonStyle {
     }
 }
 
-private struct SettingsCard<Content: View>: View {
+struct SettingsCard<Content: View>: View {
     let title: String
     let systemImage: String
     @ViewBuilder let content: Content
@@ -424,22 +462,22 @@ private struct SettingsCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 11) {
+        VStack(alignment: .leading, spacing: SageLayout.regularSpacing) {
+            HStack(spacing: 10) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 30, height: 30)
-                    .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 9))
+                    .frame(width: 27, height: 27)
+                    .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: SageLayout.smallRadius, style: .continuous))
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
             }
             content
         }
-        .padding(18)
-        .background(SageTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(16)
+        .background(SageTheme.card, in: RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous)
                 .stroke(SageTheme.stroke, lineWidth: 1)
         }
     }

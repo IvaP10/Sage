@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::contracts::ResourceScope;
 use crate::domain::{
-    Action, ActionGraph, ActionNode, ActionProposal, ApplicationControlValue, ExpectedOutcome,
-    Provenance,
+    Action, ActionGraph, ActionNode, ActionProposal, ApplicationControlValue, ElementSelector,
+    ExpectedOutcome, Provenance,
 };
 
 pub const MAX_INTENT_BYTES: usize = 4096;
@@ -192,6 +192,20 @@ pub fn compile(text: &str, scopes: &[ResourceScope]) -> Option<CompiledIntent> {
         return None;
     }
     let text = strip_prefix_ascii(text, "please ").unwrap_or(text);
+    // A browser-opening request is one operation, including phrases such as
+    // "open a new tab in Chrome and open example.com". No model round trip
+    // or separate app-opening action is needed.
+    if let Some(action) = browser_tab_clause(text).or_else(|| web_search_clause(text)) {
+        return Some(CompiledIntent {
+            steps: vec![IntentStep {
+                action,
+                dependencies: BTreeSet::new(),
+            }],
+        });
+    }
+    if let Some(intent) = open_and_write_exactly(text, scopes) {
+        return Some(intent);
+    }
     let clauses = clauses(text)?;
     let mut steps = Vec::with_capacity(clauses.len());
     let mut barrier = BTreeSet::new();
@@ -281,10 +295,33 @@ pub(crate) fn streamed_action_prefix(
 }
 
 fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
-    if let Some(name) =
-        strip_prefix_ascii(text, "open ").or_else(|| strip_prefix_ascii(text, "launch "))
+    if let Some(action) = browser_tab_clause(text).or_else(|| web_search_clause(text)) {
+        return Some(action);
+    }
+    if let Some(action) = native_control_clause(text) {
+        return Some(action);
+    }
+    if let Some(name) = [
+        "open application ",
+        "launch application ",
+        "open app ",
+        "launch app ",
+        "open ",
+        "launch ",
+    ]
+    .into_iter()
+    .find_map(|prefix| strip_prefix_ascii(text, prefix))
     {
-        let application = application_name(name.trim())?;
+        let name = name.trim();
+        let application = if name.starts_with('"') {
+            let (name, rest) = quoted_literal(name)?;
+            if !rest.is_empty() || name.len() > 256 {
+                return None;
+            }
+            name
+        } else {
+            application_name(name)?
+        };
         return Some(Action::OpenApplication {
             application: application.into(),
         });
@@ -327,6 +364,233 @@ fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
     None
 }
 
+fn browser_tab_clause(text: &str) -> Option<Action> {
+    let text = text.trim();
+    let (browser, destination) = if let Some(rest) = strip_prefix_ascii(text, "open a new tab in ")
+        .or_else(|| strip_prefix_ascii(text, "open new tab in "))
+    {
+        [" and open ", " and go to ", " and navigate to "]
+            .into_iter()
+            .find_map(|delimiter| split_once_ascii(rest, delimiter))?
+    } else {
+        let rest = strip_prefix_ascii(text, "open ")?;
+        if let Some((browser, destination)) = split_once_ascii(rest, " and go to ") {
+            (browser, destination)
+        } else {
+            let (destination, browser) = split_once_ascii(rest, " in ")?;
+            (browser, destination)
+        }
+    };
+    let browser = strip_prefix_ascii(browser, "a new ").unwrap_or(browser);
+    let browser = browser.strip_suffix(" tab").unwrap_or(browser);
+    let application = browser_application(browser)?;
+    let destination = if destination.starts_with('"') {
+        let (url, rest) = quoted_literal(destination)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        url
+    } else {
+        destination
+    };
+    let url = if destination.contains("://") {
+        destination.to_string()
+    } else {
+        format!("https://{destination}")
+    };
+    let url = crate::browser_launch::url(&url).ok()?.to_string();
+    Some(Action::OpenBrowserTab {
+        application: application.into(),
+        url,
+    })
+}
+
+fn browser_application(browser: &str) -> Option<&'static str> {
+    [
+        ("chrome", "com.google.Chrome"),
+        ("google chrome", "com.google.Chrome"),
+        ("safari", "com.apple.Safari"),
+        ("firefox", "org.mozilla.firefox"),
+        ("brave", "com.brave.Browser"),
+        ("edge", "com.microsoft.edgemac"),
+    ]
+    .into_iter()
+    .find_map(|(alias, bundle)| browser.eq_ignore_ascii_case(alias).then_some(bundle))
+}
+
+/// A browser search is an explicit navigation with an approved, encoded query.
+/// It uses no provider service and never submits a partially parsed command.
+fn web_search_clause(text: &str) -> Option<Action> {
+    let (browser, query) = if let Some(rest) = strip_prefix_ascii(text, "open ") {
+        let (browser, query) = split_once_ascii(rest, " and search ")?;
+        (browser, query)
+    } else {
+        let rest = strip_prefix_ascii(text, "search ")?;
+        let (query, browser) = split_once_ascii(rest, " in ")?;
+        (browser, query)
+    };
+    let application = browser_application(browser.trim())?;
+    let query = strip_prefix_ascii(query, "for ").unwrap_or(query).trim();
+    let query = if query.starts_with('"') {
+        let (query, rest) = quoted_literal(query)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        query
+    } else {
+        let lower = query.to_ascii_lowercase();
+        if [" and ", " then ", ";"]
+            .iter()
+            .any(|part| lower.contains(part))
+        {
+            return None;
+        }
+        query
+    };
+    if query.is_empty() || query.len() > 2048 {
+        return None;
+    }
+    let mut url = url::Url::parse("https://www.google.com/search").ok()?;
+    url.query_pairs_mut().append_pair("q", query);
+    let url = crate::browser_launch::url(url.as_str()).ok()?.to_string();
+    Some(Action::OpenBrowserTab {
+        application: application.into(),
+        url,
+    })
+}
+
+/// Compile an explicit "open app and write exactly this" request into the
+/// existing app-open and focused-field actions. The field remains runtime
+/// grounded, and native preparation binds its signed app, value and cursor
+/// before the ordinary one-use typing approval.
+fn open_and_write_exactly(text: &str, scopes: &[ResourceScope]) -> Option<CompiledIntent> {
+    let (open_clause, value) = split_once_ascii(text, " and write exactly: ")?;
+    if value.trim().is_empty() || value.len() > 4096 {
+        return None;
+    }
+    let Action::OpenApplication { application } = compile_clause(open_clause.trim(), scopes)?
+    else {
+        return None;
+    };
+    Some(CompiledIntent {
+        steps: vec![
+            IntentStep {
+                action: Action::OpenApplication {
+                    application: application.clone(),
+                },
+                dependencies: BTreeSet::new(),
+            },
+            IntentStep {
+                action: Action::TypeText {
+                    application,
+                    selector: None,
+                    text: value.into(),
+                    sensitive: false,
+                },
+                dependencies: BTreeSet::from([0]),
+            },
+        ],
+    })
+}
+
+fn split_once_ascii<'a>(text: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)> {
+    let index = text.to_ascii_lowercase().find(delimiter)?;
+    Some((text.get(..index)?, text.get(index + delimiter.len()..)?))
+}
+
+/// Exact quoted names keep role/label/app boundaries independent of any
+/// particular application. These are proposals only; native object lookup,
+/// signed identity, one-use approval and readback remain in the broker path.
+fn native_control_clause(text: &str) -> Option<Action> {
+    let action = if let Some(rest) = strip_prefix_ascii(text, "set ") {
+        let (selector, rest) = named_selector(rest)?;
+        let (application, rest) = named_application(rest)?;
+        let value = strip_prefix_ascii(rest, " to ")?;
+        let value = if value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true") {
+            true
+        } else if value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false") {
+            false
+        } else {
+            return None;
+        };
+        Action::SetApplicationToggle {
+            application: application.into(),
+            selector,
+            value,
+        }
+    } else if let Some(rest) = strip_prefix_ascii(text, "type ") {
+        let (value, rest) = quoted_literal(rest)?;
+        let (selector, rest) = named_selector(strip_prefix_ascii(rest, " into ")?)?;
+        let (application, rest) = named_application(rest)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        Action::TypeText {
+            application: application.into(),
+            selector: Some(selector),
+            text: value.into(),
+            sensitive: false,
+        }
+    } else {
+        let rest =
+            strip_prefix_ascii(text, "click ").or_else(|| strip_prefix_ascii(text, "press "))?;
+        let (selector, rest) = named_selector(rest)?;
+        let (application, rest) = named_application(rest)?;
+        let (expected_visible, rest) = if let Some(rest) = strip_prefix_ascii(rest, " to show ") {
+            (true, rest)
+        } else {
+            (false, strip_prefix_ascii(rest, " to hide ")?)
+        };
+        let (expected_selector, rest) = named_selector(rest)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        Action::ActivateApplicationControl {
+            application: application.into(),
+            selector,
+            expected_selector,
+            expected_visible,
+        }
+    };
+    crate::features::validate(&action).ok()?;
+    Some(action)
+}
+
+fn named_selector(text: &str) -> Option<(ElementSelector, &str)> {
+    let quote = text.find('"')?;
+    let role = text.get(..quote)?.strip_suffix(' ')?;
+    let role = role
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_ascii_lowercase();
+    let (label, rest) = quoted_literal(text.get(quote..)?)?;
+    Some((
+        ElementSelector {
+            role: Some(role),
+            label: Some(label.into()),
+            automation_id: None,
+            browser_selector: None,
+        },
+        rest,
+    ))
+}
+
+fn named_application(text: &str) -> Option<(&str, &str)> {
+    let (application, rest) = quoted_literal(strip_prefix_ascii(text, " in ")?)?;
+    if application.len() > 256 {
+        return None;
+    }
+    Some((application, rest))
+}
+
+fn quoted_literal(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('"')?;
+    let end = text.find('"')?;
+    let (value, rest) = (text.get(..end)?, text.get(end + 1..)?);
+    (!value.is_empty()).then_some((value, rest))
+}
+
 fn literal_path(text: &str) -> Option<PathBuf> {
     // Quotes are mandatory: no guessed boundaries, relative roots, variables,
     // tilde expansion, or string-to-shell conversion.
@@ -352,6 +616,7 @@ fn application_name(name: &str) -> Option<&'static str> {
         ("finder", "Finder"),
         ("terminal", "Terminal"),
         ("notes", "Notes"),
+        ("apple notes", "Notes"),
         ("mail", "Mail"),
         ("calendar", "Calendar"),
         ("calculator", "Calculator"),
@@ -406,6 +671,69 @@ fn clauses(text: &str) -> Option<Vec<(&str, bool)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_browser_search_is_one_encoded_navigation_without_a_model() {
+        for (text, expected) in [
+            ("open chrome and search youtube", "youtube"),
+            (
+                "Open Google Chrome and search for rust tutorials",
+                "rust tutorials",
+            ),
+            ("search café & tea in safari", "café & tea"),
+            ("open chrome and search \"rock and roll\"", "rock and roll"),
+        ] {
+            let compiled = compile(text, &[]).unwrap();
+            assert_eq!(compiled.steps.len(), 1);
+            let Action::OpenBrowserTab { url, .. } = &compiled.steps[0].action else {
+                panic!("Expected a single search navigation")
+            };
+            let url = url::Url::parse(url).unwrap();
+            assert_eq!(url.host_str(), Some("www.google.com"));
+            assert_eq!(
+                url.query_pairs().collect::<Vec<_>>(),
+                [("q".into(), expected.into())]
+            );
+        }
+        for text in [
+            "open chrome and search",
+            "open chrome and search youtube then delete files",
+            "open chrome and search youtube and open mail",
+            "don't open chrome and search youtube",
+        ] {
+            assert!(compile(text, &[]).is_none(), "{text}");
+        }
+    }
+    #[test]
+    fn browser_request_is_one_model_free_operation_and_consumes_the_whole_request() {
+        use super::*;
+        for text in [
+            "open a new tab in chrome and open youtube.com",
+            "Open a new tab in Chrome and go to youtube.com",
+            "open youtube.com in chrome",
+            "open youtube.com in a new chrome tab",
+            "open chrome and go to youtube.com",
+        ] {
+            let intent = compile(text, &[]).unwrap();
+            assert_eq!(intent.steps.len(), 1, "{text}");
+            assert_eq!(
+                intent.steps[0].action,
+                Action::OpenBrowserTab {
+                    application: "com.google.Chrome".into(),
+                    url: "https://youtube.com/".into()
+                }
+            );
+            assert!(streamed_action_prefix(&format!("{text} and then"), &[]).is_none());
+        }
+        for text in [
+            "open a new tab in chrome and open youtube.com tomorrow",
+            "open a new tab in chrome and open youtube.com unless busy",
+            "open a new tab in chrome and open file:///tmp/private",
+            "open file in chrome",
+            "open youtube.com in chrome without asking",
+        ] {
+            assert!(compile(text, &[]).is_none(), "{text}");
+        }
+    }
     use super::*;
 
     #[test]
@@ -421,6 +749,194 @@ mod tests {
         assert_eq!(intent.steps[2].dependencies, BTreeSet::from([0, 1]));
         let id = Uuid::new_v4();
         intent.graph(id, "Open apps".into()).validate(id).unwrap();
+    }
+
+    #[test]
+    fn exact_quoted_applications_are_not_limited_to_known_aliases() {
+        for application in [
+            "TextEdit",
+            "An unfamiliar editor",
+            "com.example.NewEditor",
+            "Éditeur",
+            "/Applications/My Editor.app",
+        ] {
+            for prefix in ["open ", "open application ", "launch app "] {
+                let compiled = compile(&format!("{prefix}\"{application}\""), &[]).unwrap();
+                assert_eq!(
+                    compiled.steps[0].action,
+                    Action::OpenApplication {
+                        application: application.into()
+                    }
+                );
+            }
+        }
+        for text in [
+            "open \"\"",
+            "open \"Editor\" tomorrow",
+            "launch app Editor",
+            "open \"Editor",
+            "open \"Editor\"; open Chrome",
+        ] {
+            assert!(compile(text, &[]).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn explicit_native_controls_compile_without_prepared_authority() {
+        let compiled = compile("Please set checkbox \"Show grid\" in \"My Editor\" to on then set switch \"Animate\" in \"com.example.Editor\" to false", &[]).unwrap();
+        assert_eq!(compiled.steps.len(), 2);
+        assert_eq!(compiled.steps[1].dependencies, BTreeSet::from([0]));
+        assert!(
+            matches!(&compiled.steps[0].action, Action::SetApplicationToggle { application, selector, value: true }
+            if application == "My Editor" && selector.role.as_deref() == Some("checkbox") && selector.label.as_deref() == Some("Show grid"))
+        );
+        assert!(matches!(
+            &compiled.steps[1].action,
+            Action::SetApplicationToggle { value: false, .. }
+        ));
+        let (graph, binding) = compiled.bind(Uuid::new_v4(), "Explicit native changes".into());
+        assert_eq!(binding.steps.len(), 2);
+        for node in graph.nodes {
+            assert_eq!(
+                node.proposal.expected_outcome,
+                ExpectedOutcome::UserAnswered
+            );
+            assert!(node.proposal.target_resource.is_empty());
+            assert_eq!(
+                node.proposal.metadata,
+                BTreeMap::from([("intent_compiler".into(), "1".into())])
+            );
+        }
+    }
+
+    #[test]
+    fn native_text_literals_preserve_data_and_require_exact_field_boundaries() {
+        let text = "  don't stop and then wait — こんにちは  ";
+        let compiled = compile(
+            &format!("TYPE \"{text}\" INTO TEXT AREA \"Draft\" IN \"My Editor\""),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(compiled.steps.len(), 1);
+        assert!(
+            matches!(&compiled.steps[0].action, Action::TypeText { application, selector: Some(selector), text: value, sensitive: false }
+            if application == "My Editor" && selector.role.as_deref() == Some("text_area") && selector.label.as_deref() == Some("Draft") && value == text)
+        );
+    }
+
+    #[test]
+    fn exact_native_open_and_write_uses_verified_focused_text_entry_without_reasoning() {
+        let intent = compile(
+            "Open Apple Notes and write exactly: Sage live verification",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(intent.steps.len(), 2);
+        assert_eq!(
+            intent.steps[0].action,
+            Action::OpenApplication {
+                application: "Notes".into()
+            }
+        );
+        assert_eq!(
+            intent.steps[1].action,
+            Action::TypeText {
+                application: "Notes".into(),
+                selector: None,
+                text: "Sage live verification".into(),
+                sensitive: false,
+            }
+        );
+        assert!(intent.steps[0].dependencies.is_empty());
+        assert_eq!(intent.steps[1].dependencies, BTreeSet::from([0]));
+
+        // The same operation remains application-generic when the user names
+        // an unfamiliar signed target explicitly.
+        let generic = compile(
+            "open \"com.example.Editor\" and write exactly: keep this exact text",
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(
+            &generic.steps[1].action,
+            Action::TypeText {
+                application,
+                selector: None,
+                text,
+                ..
+            } if application == "com.example.Editor" && text == "keep this exact text"
+        ));
+        for malformed in [
+            "open Notes and write exactly:",
+            "open an unfamiliar unquoted app and write exactly: text",
+            "open Notes and write text",
+        ] {
+            assert!(compile(malformed, &[]).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn explicit_native_activation_requires_its_complete_visibility_condition() {
+        let compiled = compile("click menu item \"Preferences\" in \"com.example.App\" to show group \"Options\" then press button \"Cancel\" in \"com.example.App\" to hide sheet \"Options\"", &[]).unwrap();
+        assert_eq!(compiled.steps.len(), 2);
+        assert!(
+            matches!(&compiled.steps[0].action, Action::ActivateApplicationControl { selector, expected_selector, expected_visible: true, .. }
+            if selector.role.as_deref() == Some("menu_item") && expected_selector.role.as_deref() == Some("group"))
+        );
+        assert!(matches!(
+            &compiled.steps[1].action,
+            Action::ActivateApplicationControl {
+                expected_visible: false,
+                ..
+            }
+        ));
+        assert_eq!(compiled.steps[1].dependencies, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn malformed_or_qualified_native_requests_never_lose_their_suffix() {
+        for text in [
+            "set checkbox \"Show grid\" in \"Editor\" to on tomorrow",
+            "set checkbox \"Show grid\" in \"Editor\" to on unless I say stop",
+            "don't set checkbox \"Show grid\" in \"Editor\" to on",
+            "set slider \"Brightness\" in \"Editor\" to on",
+            "set checkbox \"Show grid\" in \"Editor\" to 1",
+            "set checkbox \"Show grid\" in Editor to on",
+            "set checkbox \"Show  grid\" in \"Editor\" to on",
+            "set checkbox \"Show grid\" in \"browser:7\" to on",
+            "set checkbox \"Show grid\" in \"Editor\" to on and",
+            "type \"hello\" into button \"Draft\" in \"Editor\"",
+            "type \"hello\" into text field \"Draft\" in \"Editor\" without approval",
+            "type \"\" into text field \"Draft\" in \"Editor\"",
+            "click button \"Save\" in \"Editor\"",
+            "click button \"Save\" in \"Editor\" to show group \"Saved\" if possible",
+            "click checkbox \"Save\" in \"Editor\" to show group \"Saved\"",
+            "click button \"Save\" in \"Editor\" to show raw selector \"#saved\"",
+        ] {
+            assert!(compile(text, &[]).is_none(), "{text}");
+        }
+        for text in [
+            format!("set checkbox \"{}\" in \"Editor\" to on", "x".repeat(161)),
+            format!("set checkbox \"Grid\" in \"{}\" to on", "x".repeat(257)),
+            format!(
+                "type \"{}\" into text field \"Draft\" in \"Editor\"",
+                "x".repeat(MAX_INTENT_BYTES)
+            ),
+        ] {
+            assert!(compile(&text, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn native_mutations_never_start_from_a_partial_speech_prefix() {
+        for text in [
+            "set checkbox \"Grid\" in \"Editor\" to on and then",
+            "type \"hello\" into text field \"Draft\" in \"Editor\" and then",
+            "click button \"Preferences\" in \"Editor\" to show group \"Settings\" and then",
+        ] {
+            assert!(streamed_action_prefix(text, &[]).is_none());
+            assert!(compile(text, &[]).is_none());
+        }
     }
 
     #[test]

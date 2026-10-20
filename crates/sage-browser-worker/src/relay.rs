@@ -105,7 +105,12 @@ where
                     let error = reply["error"].as_str().unwrap_or(if success { "" } else { "Browser action failed" });
                     if error.len() > 4096 { return Err("Browser error exceeds bounds".into()); }
                     Some(wire::frame::Payload::AdapterResult(wire::AdapterResult {
-                        request_id: id.into(), success, json: serde_json::to_string(&reply["data"])?, error: error.into(), ..Default::default()
+                        request_id: id.into(), success, json: serde_json::to_string(&reply["data"])?, error: error.into(),
+                        effect_state: match reply["effect_state"].as_str() {
+                            Some("not_dispatched") => wire::AdapterEffectState::NotDispatched as i32,
+                            Some("dispatched") => wire::AdapterEffectState::Dispatched as i32,
+                            _ => wire::AdapterEffectState::Unknown as i32,
+                        }, ..Default::default()
                     }))
                 }
             }

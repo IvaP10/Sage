@@ -391,7 +391,16 @@ impl AdapterBridge {
         operation: &str,
         mut payload: Value,
     ) -> CoreResult<Value> {
-        let (session, endpoint, supports_control, supports_text_entry, supports_activation) = {
+        let (
+            session,
+            endpoint,
+            supports_control,
+            supports_text_entry,
+            supports_activation,
+            supports_toggle,
+            supports_browser_tab,
+            supports_inspection,
+        ) = {
             let sessions = self.sessions.lock().await;
             let session = sessions.get(domain).ok_or_else(|| {
                 CoreError::ExecutorUnavailable(format!("{domain} adapter is not connected"))
@@ -407,8 +416,29 @@ impl AdapterBridge {
                 session.features.contains("application_control_v1"),
                 session.features.contains("application_text_entry_v1"),
                 session.features.contains("application_activation_v1"),
+                session.features.contains("application_toggle_v1"),
+                session.features.contains("browser_tab_opening_v1"),
+                session.features.contains("application_inspection_v1"),
             )
         };
+        if domain == "native"
+            && operation == "execute"
+            && payload["action"]["type"] == "inspect_application"
+            && !supports_inspection
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter did not negotiate application_inspection_v1".into(),
+            ));
+        }
+        if domain == "native"
+            && (operation == "observe_browser_tab"
+                || (operation == "execute" && payload["action"]["type"] == "open_browser_tab"))
+            && !supports_browser_tab
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter did not negotiate browser_tab_opening_v1".into(),
+            ));
+        }
         if domain == "native"
             && operation == "execute"
             && payload["action"]["type"] == "set_application_control"
@@ -425,6 +455,20 @@ impl AdapterBridge {
         {
             return Err(CoreError::ExecutorUnavailable(
                 "The connected native client did not negotiate application_text_entry_v1".into(),
+            ));
+        }
+        if domain == "native"
+            && (matches!(
+                operation,
+                "prepare_application_toggle"
+                    | "refresh_application_toggle"
+                    | "observe_application_toggle"
+            ) || (operation == "execute"
+                && payload["action"]["type"] == "set_application_toggle"))
+            && !supports_toggle
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter did not negotiate toggle control".into(),
             ));
         }
         if domain == "native"
@@ -507,6 +551,7 @@ impl AdapterBridge {
             && matches!(
                 operation,
                 "execute"
+                    | "observe_browser_tab"
                     | "observe_application"
                     | "observe_application_control"
                     | "prepare_application_text_entry"
@@ -516,6 +561,9 @@ impl AdapterBridge {
                     | "refresh_application_activation"
                     | "observe_application_activation"
                     | "probe_control"
+                    | "prepare_application_toggle"
+                    | "refresh_application_toggle"
+                    | "observe_application_toggle"
             )
             && application_target.is_none()
         {
@@ -607,6 +655,7 @@ impl AdapterBridge {
                 && matches!(
                     operation,
                     "application_identity"
+                        | "observe_browser_tab"
                         | "observe_application"
                         | "observe_application_control"
                         | "prepare_application_text_entry"
@@ -615,6 +664,9 @@ impl AdapterBridge {
                         | "prepare_application_activation"
                         | "refresh_application_activation"
                         | "observe_application_activation"
+                        | "prepare_application_toggle"
+                        | "refresh_application_toggle"
+                        | "observe_application_toggle"
                         | "discover_interface"
                         | "probe_control"
                         | "execute"
@@ -849,6 +901,14 @@ impl PlatformController for AdapterBridge {
             ));
         }
         let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        if matches!(proposal.action, Action::OpenBrowserTab { .. })
+            && proposal.metadata.get("application_browser_session")
+                != capability.worker_session.as_ref()
+        {
+            return Err(CoreError::CapabilityRejected(
+                "Native browser session changed".into(),
+            ));
+        }
         if capability.worker_session != self.session_id("native").await {
             return Err(CoreError::CapabilityRejected(
                 "Native worker session changed".into(),
@@ -891,9 +951,7 @@ impl PlatformController for AdapterBridge {
             );
         }
         if matches!(&proposal.action, crate::domain::Action::TypeText { .. }) {
-            let metadata = payload.as_object_mut().expect("constructed as an object");
-            metadata.insert(
-                "application_text_entry_anchor".into(),
+            let anchor: crate::application_target::ApplicationTextEntryAnchor =
                 serde_json::from_str(
                     proposal
                         .metadata
@@ -903,8 +961,20 @@ impl PlatformController for AdapterBridge {
                                 "Prepared focused text-field binding is missing".into(),
                             )
                         })?,
-                )?,
-            );
+                )?;
+            anchor.validate()?;
+            payload["application_text_entry_anchor"] = serde_json::to_value(anchor)?;
+            let session = proposal
+                .metadata
+                .get("application_text_entry_session")
+                .ok_or_else(|| {
+                    CoreError::CapabilityRejected("Native text-entry session is missing".into())
+                })?;
+            if capability.worker_session.as_deref() != Some(session.as_str()) {
+                return Err(CoreError::CapabilityRejected(
+                    "Native text-entry session changed".into(),
+                ));
+            }
         }
         if matches!(proposal.action, Action::ActivateApplicationControl { .. }) {
             payload["application_activation_anchor"] = serde_json::to_value(
@@ -922,7 +992,38 @@ impl PlatformController for AdapterBridge {
                 ));
             }
         }
+        if matches!(proposal.action, Action::SetApplicationToggle { .. }) {
+            payload["application_toggle_anchor"] = serde_json::to_value(
+                crate::application_target::ApplicationToggleAnchor::from_proposal(proposal)?,
+            )?;
+            let session = proposal
+                .metadata
+                .get("application_toggle_session")
+                .ok_or_else(|| {
+                    CoreError::CapabilityRejected("Native toggle session is missing".into())
+                })?;
+            if capability.worker_session.as_deref() != Some(session.as_str()) {
+                return Err(CoreError::CapabilityRejected(
+                    "Native toggle session changed".into(),
+                ));
+            }
+        }
         let data = self.request("native", "execute", payload).await?;
+        if matches!(proposal.action, Action::InspectApplication { .. }) {
+            let observation = &data["observation"];
+            if observation["active_application"] != target.identifier
+                || observation["available"] != true
+                || serde_json::to_vec(observation)?.len() > 32 * 1024
+                || !observation["visible_controls"]
+                    .as_array()
+                    .is_some_and(|controls| controls.len() <= 128)
+            {
+                return Err(CoreError::VerificationFailed(
+                    "The application snapshot is missing, oversized or belongs to another app"
+                        .into(),
+                ));
+            }
+        }
         Ok(ExecutionReceipt {
             executor: "native-platform-adapter".into(),
             summary: proposal.action.redacted_summary(),
@@ -976,6 +1077,10 @@ impl Executor for BrowserExecutor {
         if let Some(url) = action.proposal.metadata.get("browser_link_url") {
             payload["browser_link_url"] = json!(url);
         }
+        if matches!(action.proposal.action, Action::SearchBrowserPage { .. }) {
+            payload["browser_search_url"] =
+                json!(crate::browser_target::search_destination(&action.proposal)?);
+        }
         if let Some(start_y) = action.proposal.metadata.get("browser_scroll_start_y") {
             payload["browser_scroll_start_y"] = json!(start_y);
         }
@@ -1005,7 +1110,118 @@ impl Observer for PlatformObserver {
         proposal: &ActionProposal,
         receipt: &ExecutionReceipt,
     ) -> CoreResult<Observation> {
-        if matches!(proposal.action, Action::OpenApplication { .. }) {
+        if matches!(proposal.action, Action::InspectBrowserPage {}) {
+            use sha2::{Digest, Sha256};
+            let expected: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::VerificationFailed("Browser inspection target is missing".into()),
+                )?)?;
+            expected.validate()?;
+            let current: crate::browser_target::BrowserTarget =
+                serde_json::from_value(self.0.request("browser", "binding", json!({})).await?)?;
+            current.validate()?;
+            let receipt_target: crate::browser_target::BrowserTarget =
+                serde_json::from_value(receipt.transient_data["browser_target"].clone())?;
+            let snapshot = &receipt.transient_data["observation"];
+            let bytes = serde_json::to_vec(snapshot)?;
+            if current != expected
+                || receipt_target != current
+                || snapshot["url"] != current.url
+                || bytes.len() > 32 * 1024
+                || !snapshot["visible_controls"]
+                    .as_array()
+                    .is_some_and(|controls| controls.len() <= 128)
+            {
+                return Err(CoreError::VerificationFailed(
+                    "The paired page changed or its inspection snapshot is invalid".into(),
+                ));
+            }
+            return Ok(Observation {
+                observed_at: Utc::now(),
+                provenance: Provenance::external(
+                    ProvenanceSource::Browser,
+                    "paired_page_inspection",
+                ),
+                summary: format!("Read the active paired page at {}", current.url),
+                evidence: vec![Evidence::BrowserInspection {
+                    target: current,
+                    snapshot_sha256: format!("{:x}", Sha256::digest(bytes)),
+                }],
+            });
+        }
+        if let Action::OpenBrowserTab { url, .. } = &proposal.action {
+            let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+            let binding_id = receipt.transient_data["binding_id"]
+                .as_str()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 4))
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("The browser opening receipt is missing".into())
+                })?;
+            let session = proposal
+                .metadata
+                .get("application_browser_session")
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("The native browser session is missing".into())
+                })?;
+            let value = self
+                .0
+                .request_in_session(
+                    "native",
+                    session,
+                    "observe_browser_tab",
+                    json!({"application_target":target,"binding_id":binding_id,"url":url}),
+                )
+                .await?;
+            let observed: crate::application_target::ApplicationTarget =
+                serde_json::from_value(value["application_target"].clone())?;
+            let process_id = value["observed_process_id"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid > 0)
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("The browser process is missing".into())
+                })?;
+            let observed_url = value["url"]
+                .as_str()
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("The new tab address is missing".into())
+                })?
+                .to_owned();
+            if observed != target
+                || value["binding_id"] != binding_id
+                || value["new_tab"] != true
+                || !crate::browser_launch::matches_destination(url, &observed_url)
+            {
+                return Err(CoreError::VerificationFailed(
+                    "A new browser tab at the requested address was not independently observed"
+                        .into(),
+                ));
+            }
+            return Ok(Observation {
+                observed_at: Utc::now(),
+                provenance: Provenance::external(
+                    ProvenanceSource::OperatingSystem,
+                    "native_browser_tab",
+                ),
+                summary: format!(
+                    "Verified a new tab at {observed_url}; website rendering is separate"
+                ),
+                evidence: vec![Evidence::OpenedBrowserTab {
+                    target: observed,
+                    process_id,
+                    requested_url: url.clone(),
+                    observed_url,
+                    binding_id: binding_id.into(),
+                    new_tab: true,
+                    dispatch_ms: receipt.transient_data["dispatch_ms"].as_u64().unwrap_or(0),
+                    navigation_verified_ms: value["navigation_verified_ms"].as_u64().unwrap_or(0),
+                }],
+            });
+        }
+        if matches!(
+            proposal.action,
+            Action::OpenApplication { .. } | Action::InspectApplication { .. }
+        ) {
             let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
             let value = self
                 .0
@@ -1029,6 +1245,14 @@ impl Observer for PlatformObserver {
                     "Application changed after approval".into(),
                 ));
             }
+            if matches!(proposal.action, Action::InspectApplication { .. })
+                && receipt.transient_data["observed_process_id"].as_u64()
+                    != Some(u64::from(process_id))
+            {
+                return Err(CoreError::VerificationFailed(
+                    "The application restarted after the interface snapshot".into(),
+                ));
+            }
             return Ok(Observation {
                 observed_at: Utc::now(),
                 provenance: Provenance::external(
@@ -1039,6 +1263,70 @@ impl Observer for PlatformObserver {
                 evidence: vec![Evidence::SignedApplication {
                     target: observed,
                     process_id,
+                }],
+            });
+        }
+        if let Action::SetApplicationToggle {
+            selector, value, ..
+        } = &proposal.action
+        {
+            let anchor =
+                crate::application_target::ApplicationToggleAnchor::from_proposal(proposal)?;
+            let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+            let session = proposal
+                .metadata
+                .get("application_toggle_session")
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("Native toggle session is missing".into())
+                })?;
+            if proposal.expected_outcome
+                != (ExpectedOutcome::ApplicationToggleValue {
+                    target: target.clone(),
+                    process_id: anchor.process_id,
+                    binding_id: anchor.binding_id.clone(),
+                    control_id: anchor.control_id.clone(),
+                    selector: selector.clone(),
+                    value: *value,
+                })
+            {
+                return Err(CoreError::VerificationFailed(
+                    "Native toggle verification target changed".into(),
+                ));
+            }
+            let observed = self.0.request_in_session("native", session, "observe_application_toggle", json!({
+                "application_target":target, "toggle_anchor":anchor, "action":proposal.action,
+            })).await?;
+            let observed_target: crate::application_target::ApplicationTarget =
+                serde_json::from_value(observed["application_target"].clone())?;
+            let observed_selector: crate::domain::ElementSelector =
+                serde_json::from_value(observed["selector"].clone())?;
+            if observed_target != target
+                || observed["observed_process_id"].as_u64() != Some(u64::from(anchor.process_id))
+                || observed["binding_id"].as_str() != Some(anchor.binding_id.as_str())
+                || observed["control_id"].as_str() != Some(anchor.control_id.as_str())
+                || observed_selector != *selector
+            {
+                return Err(CoreError::VerificationFailed(
+                    "Native toggle process or control binding changed".into(),
+                ));
+            }
+            let value = required_bool(&observed, "value")?;
+            let observed_at = observed["observed_at"]
+                .as_str()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.to_utc())
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed(
+                        "Native toggle observation time is missing".into(),
+                    )
+                })?;
+            return Ok(Observation {
+                observed_at,
+                provenance: Provenance::external(ProvenanceSource::OperatingSystem, "application_accessibility_toggle"),
+                summary: "Read the exact prepared native Boolean control; external commitments remain unverified".into(),
+                evidence: vec![Evidence::ApplicationToggleValue {
+                    target: observed_target, process_id: anchor.process_id,
+                    binding_id: anchor.binding_id, control_id: anchor.control_id, selector: observed_selector, value,
                 }],
             });
         }
@@ -1239,10 +1527,17 @@ impl Observer for PlatformObserver {
                     "Prepared text-entry verification target changed".into(),
                 ));
             }
+            let session = proposal
+                .metadata
+                .get("application_text_entry_session")
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("Native text-entry session is missing".into())
+                })?;
             let observed = self
                 .0
-                .request(
+                .request_in_session(
                     "native",
+                    session,
                     "observe_application_text_entry",
                     json!({
                         "application_target": target,
@@ -1674,16 +1969,32 @@ mod tests {
                 .supports_feature("native", "application_control_v1")
                 .await
         );
-        assert!(
-            bridge
-                .request(
-                    "native",
-                    "execute",
-                    json!({"action":{"type":"set_application_control"}}),
-                )
-                .await
-                .is_err()
-        );
+        for action in [
+            "set_application_control",
+            "type_text",
+            "activate_application_control",
+            "set_application_toggle",
+            "inspect_application",
+        ] {
+            assert!(
+                bridge
+                    .request("native", "execute", json!({"action":{"type":action}}))
+                    .await
+                    .is_err()
+            );
+        }
+        for operation in [
+            "prepare_application_toggle",
+            "refresh_application_toggle",
+            "observe_application_toggle",
+        ] {
+            assert!(
+                bridge
+                    .request("native", operation, json!({}))
+                    .await
+                    .is_err()
+            );
+        }
         assert!(rx.try_recv().is_err());
     }
 

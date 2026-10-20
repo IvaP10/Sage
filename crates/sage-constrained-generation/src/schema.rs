@@ -13,7 +13,8 @@ use crate::{DecodeError, DecodeResult};
 const MAX_SCHEMA_DEPTH: usize = 16;
 const MAX_ACTIVE_CONFIGURATIONS: usize = 128;
 const MAX_PREFIX_BYTES: usize = crate::MAX_STRUCTURED_JSON_BYTES;
-const MAX_PLANNER_ACTIONS: usize = 8;
+const MAX_PLANNER_ACTIONS: usize = 32;
+const MAX_LEGACY_READ_BATCH: usize = 8;
 
 #[derive(Clone)]
 enum Grammar {
@@ -162,7 +163,7 @@ enum NumberStep {
 /// Bounded recognizer for outputs satisfying Sage's planner schema. It accepts
 /// compact JSON with alphabetically ordered object keys, a canonical subset
 /// stated in the system prompt.
-pub(crate) struct PlannerSchemaPrefix {
+pub struct PlannerSchemaPrefix {
     configurations: Vec<Configuration>,
     bytes_seen: usize,
 }
@@ -223,7 +224,7 @@ impl PlannerSchemaPrefix {
         Ok(())
     }
 
-    pub(crate) fn is_viable(&self) -> bool {
+    pub fn is_viable(&self) -> bool {
         !self.configurations.is_empty()
     }
 
@@ -256,7 +257,7 @@ impl PlannerSchemaPrefix {
             })
     }
 
-    pub(crate) fn is_complete(&self) -> bool {
+    pub fn is_complete(&self) -> bool {
         self.configurations.iter().any(|configuration| {
             configuration.remaining.is_empty()
                 && match configuration.terminal.as_ref() {
@@ -319,6 +320,32 @@ fn planner_grammar(schema: &Value, independent_read_kinds: &[&str]) -> DecodeRes
         .filter(|variants| !variants.is_empty() && variants.len() <= 32)
         .ok_or_else(|| schema_error("planner actions must retain their closed variants"))?;
 
+    let dependency_plans = variants[0]
+        .get("properties")
+        .and_then(|properties| properties.get("depends_on"))
+        .is_some();
+    for variant in variants {
+        let properties = variant
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or_else(|| schema_error("planner action properties are missing"))?;
+        let expected = if dependency_plans { 3 } else { 2 };
+        if properties.len() != expected
+            || !properties.contains_key("kind")
+            || !properties.contains_key("payload")
+            || properties.contains_key("depends_on") != dependency_plans
+        {
+            return Err(schema_error(
+                "planner action shapes cannot mix legacy and dependency formats",
+            ));
+        }
+    }
+    if !dependency_plans && maximum_actions > MAX_LEGACY_READ_BATCH {
+        return Err(schema_error(
+            "legacy planner read batch exceeds eight actions",
+        ));
+    }
+
     let mut all_actions = Vec::with_capacity(variants.len());
     let mut independent_reads = Vec::new();
     for variant in variants {
@@ -336,12 +363,12 @@ fn planner_grammar(schema: &Value, independent_read_kinds: &[&str]) -> DecodeRes
             independent_reads.push(action);
         }
     }
-    if all_actions.is_empty() || independent_reads.is_empty() {
+    if all_actions.is_empty() || (!dependency_plans && independent_reads.is_empty()) {
         return Err(schema_error("planner action variants are incomplete"));
     }
 
     // A turn is either a nonempty answer with no actions, or a nonempty plan
-    // with an empty answer. Multi-action turns share the validator's read set.
+    // with an empty answer. Legacy batches retain their shared read-only set.
     let answer_turn = sequence(vec![
         bytes(b"{\"actions\":[],\"answer\":"),
         nonempty_answer,
@@ -349,34 +376,119 @@ fn planner_grammar(schema: &Value, independent_read_kinds: &[&str]) -> DecodeRes
         goal.clone(),
         bytes(b"}"),
     ]);
-    let all_actions = choice(all_actions);
-    let independent_reads = choice(independent_reads);
-    let mut action_counts = Vec::with_capacity(maximum_actions);
-    for count in 1..=maximum_actions {
-        let item = if count == 1 {
-            all_actions.clone()
-        } else {
-            independent_reads.clone()
-        };
-        let mut array = Vec::with_capacity(count * 2 + 2);
-        array.push(bytes(b"["));
-        for index in 0..count {
-            if index > 0 {
-                array.push(bytes(b","));
-            }
-            array.push(item.clone());
-        }
-        array.push(bytes(b"]"));
-        action_counts.push(sequence(array));
-    }
+    let action_array = if dependency_plans {
+        dependency_plan_array(variants, maximum_actions)?
+    } else {
+        let all_actions = choice(all_actions);
+        let independent_reads = choice(independent_reads);
+        let action_counts = (1..=maximum_actions)
+            .map(|count| {
+                array_with_count(
+                    if count == 1 {
+                        all_actions.clone()
+                    } else {
+                        independent_reads.clone()
+                    },
+                    count,
+                )
+            })
+            .collect();
+        choice(action_counts)
+    };
     let action_turn = sequence(vec![
         bytes(b"{\"actions\":"),
-        choice(action_counts),
+        action_array,
         bytes(b",\"answer\":\"\",\"goal\":"),
         goal,
         bytes(b"}"),
     ]);
     Ok(choice(vec![answer_turn, action_turn]))
+}
+
+/// Factor the optional suffix after each node instead of expanding every
+/// possible plan length. Only the current node's variants are live prefixes.
+/// Earlier-only indices make every generated dependency graph acyclic; Core
+/// independently rejects duplicates, invalid tools and malformed final turns.
+fn dependency_plan_array(variants: &[Value], maximum: usize) -> DecodeResult<Arc<Grammar>> {
+    let mut tail = bytes(b"]");
+    for index in (0..maximum).rev() {
+        let actions = variants
+            .iter()
+            .map(|variant| {
+                let mut variant = variant.clone();
+                let dependencies = variant["properties"]["depends_on"]
+                    .as_object_mut()
+                    .ok_or_else(|| schema_error("planner dependency schema is missing"))?;
+                if dependencies
+                    .keys()
+                    .any(|key| !["type", "items", "minItems", "maxItems"].contains(&key.as_str()))
+                    || dependencies
+                        .get("minItems")
+                        .is_some_and(|value| value.as_u64() != Some(0))
+                    || dependencies
+                        .get("items")
+                        .and_then(Value::as_object)
+                        .is_none_or(|items| items.len() != 3)
+                    || dependencies.get("type").and_then(Value::as_str) != Some("array")
+                    || dependencies
+                        .get("items")
+                        .and_then(|item| item.get("type"))
+                        .and_then(Value::as_str)
+                        != Some("integer")
+                    || dependencies
+                        .get("items")
+                        .and_then(|item| item.get("minimum"))
+                        .and_then(Value::as_u64)
+                        != Some(0)
+                    || dependencies
+                        .get("maxItems")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|bound| bound > (MAX_PLANNER_ACTIONS - 1) as u64)
+                    || dependencies
+                        .get("items")
+                        .and_then(|item| item.get("maximum"))
+                        .and_then(Value::as_u64)
+                        .is_none_or(|bound| bound > (MAX_PLANNER_ACTIONS - 1) as u64)
+                {
+                    return Err(schema_error(
+                        "planner dependency schema is outside its closed bounds",
+                    ));
+                }
+                let declared_count = dependencies["maxItems"]
+                    .as_u64()
+                    .expect("checked dependency bound")
+                    as usize;
+                let declared_index = dependencies["items"]["maximum"]
+                    .as_u64()
+                    .expect("checked dependency index")
+                    as usize;
+                dependencies.insert("maxItems".into(), Value::from(index.min(declared_count)));
+                dependencies.insert("minItems".into(), Value::from(0));
+                dependencies
+                    .get_mut("items")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| schema_error("planner dependency item schema is missing"))?
+                    .insert(
+                        "maximum".into(),
+                        Value::from(index.saturating_sub(1).min(declared_index)),
+                    );
+                compile_schema(&variant, 0)
+            })
+            .collect::<DecodeResult<Vec<_>>>()?;
+        let mut children = Vec::with_capacity(3);
+        if index > 0 {
+            children.push(bytes(b","));
+        }
+        children.push(choice(actions));
+        children.push(tail);
+        let continuation = sequence(children);
+        tail = if index == 0 {
+            continuation
+        } else {
+            choice(vec![bytes(b"]"), continuation])
+        };
+    }
+    Ok(sequence(vec![bytes(b"["), tail]))
 }
 
 fn nonempty_string(schema: &Value) -> DecodeResult<Arc<Grammar>> {
@@ -531,10 +643,22 @@ fn compile_array(schema: &Value, depth: usize) -> DecodeResult<Arc<Grammar>> {
             .ok_or_else(|| schema_error("planner array item schema is missing"))?,
         depth + 1,
     )?;
-    let alternatives = (minimum..=maximum)
-        .map(|count| array_with_count(item.clone(), count))
-        .collect();
-    Ok(choice(alternatives))
+    let mut tail = bytes(b"]");
+    for count in (0..maximum).rev() {
+        let mut children = Vec::with_capacity(3);
+        if count > 0 {
+            children.push(bytes(b","));
+        }
+        children.push(item.clone());
+        children.push(tail);
+        let continuation = sequence(children);
+        tail = if count >= minimum {
+            choice(vec![bytes(b"]"), continuation])
+        } else {
+            continuation
+        };
+    }
+    Ok(sequence(vec![bytes(b"["), tail]))
 }
 
 fn array_with_count(item: Arc<Grammar>, count: usize) -> Arc<Grammar> {
@@ -959,6 +1083,131 @@ mod tests {
 
     fn new_prefix() -> crate::DecodeResult<PlannerSchemaPrefix> {
         PlannerSchemaPrefix::new(&super::test_schema(), super::TEST_INDEPENDENT_READ_KINDS)
+    }
+
+    fn dependency_schema() -> Value {
+        let mut schema = super::test_schema();
+        schema["properties"]["actions"]["maxItems"] = Value::from(32);
+        let variants = schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap();
+        variants.push(serde_json::json!({"type":"object","additionalProperties":false,"required":["kind","payload"],
+            "properties":{"kind":{"type":"string","enum":["write_file"]},"payload":{"type":"object","additionalProperties":false,
+            "required":["content","overwrite","path"],"properties":{"content":{"type":"string","maxLength":128},"overwrite":{"type":"boolean"},"path":{"type":"string","maxLength":4096}}}}}));
+        for variant in variants {
+            variant["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(Value::from("depends_on"));
+            variant["properties"]["depends_on"] = serde_json::json!({"type":"array","maxItems":31,"items":{"type":"integer","minimum":0,"maximum":31}});
+        }
+        schema
+    }
+
+    fn dependency_prefix(schema: &Value) -> PlannerSchemaPrefix {
+        PlannerSchemaPrefix::new(schema, super::TEST_INDEPENDENT_READ_KINDS).unwrap()
+    }
+
+    #[test]
+    fn dependency_plans_generate_mixed_actions_and_full_length_without_state_explosion() {
+        let actions = (0..32).map(|index| {
+            let dependencies = if index == 0 { serde_json::json!([]) } else { serde_json::json!([index-1]) };
+            if index % 2 == 0 {
+                serde_json::json!({"depends_on":dependencies,"kind":"write_file","payload":{"content":"fixture","overwrite":false,"path":"/tmp/output"}})
+            } else {
+                serde_json::json!({"depends_on":dependencies,"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/output"}})
+            }
+        }).collect::<Vec<_>>();
+        let output = serde_json::to_vec(
+            &serde_json::json!({"actions":actions,"answer":"","goal":"Complete the sequence"}),
+        )
+        .unwrap();
+        let mut prefix = dependency_prefix(&dependency_schema());
+        for byte in output {
+            prefix.push(&[byte]).unwrap();
+        }
+        assert!(prefix.is_complete());
+        let mut only_writes = dependency_schema();
+        only_writes["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|variant| variant["properties"]["kind"]["enum"][0] == "write_file");
+        let mut prefix = dependency_prefix(&only_writes);
+        prefix.push(br#"{"actions":[{"depends_on":[],"kind":"write_file","payload":{"content":"fixture","overwrite":false,"path":"/tmp/output"}}],"answer":"","goal":"Write"}"#).unwrap();
+        assert!(prefix.is_complete());
+    }
+
+    #[test]
+    fn dependency_prefix_prunes_self_forward_and_non_integer_edges() {
+        let schema = dependency_schema();
+        for invalid in [
+            br#"{"actions":[{"depends_on":[0"#.as_slice(),
+            br#"{"actions":[{"depends_on":null"#.as_slice(),
+            br#"{"actions":[{"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/a"}},{"depends_on":[1"#.as_slice(),
+            br#"{"actions":[{"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/a"}},{"depends_on":[-"#.as_slice(),
+            br#"{"actions":[{"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/a"}},{"depends_on":["0""#.as_slice(),
+        ] {
+            assert!(dependency_prefix(&schema).push(invalid).is_err(), "unexpected prefix: {}", String::from_utf8_lossy(invalid));
+        }
+    }
+
+    #[test]
+    fn dependency_schema_limits_are_tightened_without_broadening_the_caller_schema() {
+        let mut schema = dependency_schema();
+        for variant in schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap()
+        {
+            variant["properties"]["depends_on"]["maxItems"] = Value::from(0);
+        }
+        let mut prefix = dependency_prefix(&schema);
+        assert!(prefix.push(br#"{"actions":[{"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/a"}},{"depends_on":[0"#).is_err());
+        for replacement in [
+            serde_json::json!({"type":"array","maxItems":32,"items":{"type":"integer","minimum":0,"maximum":31}}),
+            serde_json::json!({"type":"array","minItems":1,"maxItems":31,"items":{"type":"integer","minimum":0,"maximum":31}}),
+            serde_json::json!({"type":"array","maxItems":31,"items":{"type":"integer","minimum":0,"maximum":31,"enum":[31]}}),
+            serde_json::json!({"type":"array","maxItems":31,"items":{"type":"string","maxLength":32}}),
+        ] {
+            let mut malformed = dependency_schema();
+            malformed["properties"]["actions"]["items"]["anyOf"][0]["properties"]["depends_on"] =
+                replacement;
+            assert!(
+                PlannerSchemaPrefix::new(&malformed, super::TEST_INDEPENDENT_READ_KINDS).is_err()
+            );
+        }
+        let mut mixed = dependency_schema();
+        mixed["properties"]["actions"]["items"]["anyOf"][0]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("depends_on");
+        assert!(PlannerSchemaPrefix::new(&mixed, super::TEST_INDEPENDENT_READ_KINDS).is_err());
+    }
+
+    #[test]
+    fn factored_arrays_preserve_all_minimum_and_maximum_lengths() {
+        for minimum in 0..=4 {
+            for maximum in minimum..=4 {
+                let schema = serde_json::json!({"type":"array","minItems":minimum,"maxItems":maximum,"items":{"type":"integer","minimum":0,"maximum":9}});
+                let grammar = super::compile_array(&schema, 0).unwrap();
+                for count in 0..=5 {
+                    let mut prefix = PlannerSchemaPrefix {
+                        configurations: super::normalize_many(vec![super::Configuration {
+                            remaining: vec![grammar.clone()],
+                            terminal: None,
+                        }])
+                        .unwrap(),
+                        bytes_seen: 0,
+                    };
+                    let output = serde_json::to_vec(&vec![1; count]).unwrap();
+                    let accepted = prefix.push(&output).is_ok() && prefix.is_complete();
+                    assert_eq!(
+                        accepted,
+                        (minimum..=maximum).contains(&count),
+                        "min={minimum} max={maximum} count={count}"
+                    );
+                }
+            }
+        }
     }
 
     fn viable(input: &[u8]) -> bool {

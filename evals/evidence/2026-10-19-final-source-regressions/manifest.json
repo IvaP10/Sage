@@ -1,0 +1,57 @@
+{
+  "schema_version": 2,
+  "gate": "core_regressions",
+  "proof_type": "automated_tests",
+  "outcome": "passed",
+  "recorded_at": "2026-10-19T15:15:41Z",
+  "source_digest": "432421654861d07512478d551c3b6516763a7dacc18b0456eaf1fa478a4507ee",
+  "environment": "Local macOS development checkout; source is not committed and no remote CI result is claimed.",
+  "results": {
+    "rust_workspace": {
+      "command": "./scripts/with-build-cache.sh cargo test --workspace --all-targets --locked",
+      "suites": 23,
+      "passed": 752,
+      "failed": 0,
+      "ignored": 53
+    },
+    "browser_extension": {
+      "command": "node --test integrations/browser/background.test.mjs",
+      "passed": 35,
+      "failed": 0
+    },
+    "native_control": {
+      "command": "./scripts/test-native-control.sh",
+      "outcome": "passed"
+    },
+    "macos_product_build": {
+      "command": "./scripts/with-build-cache.sh swift build --package-path apps/macos --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk --build-system native -c debug --product SageMac",
+      "outcome": "passed"
+    },
+    "format": "cargo fmt --all -- --check passed",
+    "repository_guard": "./scripts/check-repository.sh passed",
+    "diff_check": "git diff --check passed"
+  },
+  "limits": "No installed-app or live desktop acceptance. Mac remains locked; this artifact does not satisfy the separate committed-source CI qualification.",
+  "artifacts": [
+    {
+      "label": "Rust workspace tests",
+      "path": "evals/evidence/2026-10-19-final-source-regressions/workspace-tests.log",
+      "sha256": "52c7b73e42639dcaaa1623a34335b0c1c72d2932270eed7d60cb59ad20d62f1e"
+    },
+    {
+      "label": "Browser extension tests",
+      "path": "evals/evidence/2026-10-19-final-source-regressions/browser-tests.log",
+      "sha256": "63691868438daacd52314176567a25bbed6456b3425abf298ec64a42f0c1e049"
+    },
+    {
+      "label": "Native-control contracts",
+      "path": "evals/evidence/2026-10-19-final-source-regressions/native-contracts.log",
+      "sha256": "ab85599d11e0784248e73fae02c98f526760370bf36ca53952de5c3f0a91184e"
+    },
+    {
+      "label": "MacOSX26.5 SageMac product build",
+      "path": "evals/evidence/2026-10-19-final-source-regressions/macos-build.log",
+      "sha256": "378ae16d699d9fc4d95b5a3610ebd631600c423385a9887b96521e9db7c439c9"
+    }
+  ]
+}

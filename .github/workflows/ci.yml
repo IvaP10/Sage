@@ -44,6 +44,9 @@ jobs:
       - name: Verify inference worker App Sandbox
         run: python3 scripts/test-inference-worker-sandbox.py
 
+      - name: Verify document worker sandbox and resource budgets
+        run: python3 scripts/test-document-worker-sandbox.py
+
       - name: Lint inference worker sandbox probe
         run: cargo clippy -p sage-inference-worker --all-targets --features sandbox-probe --locked -- -D warnings
 
@@ -51,6 +54,7 @@ jobs:
         run: |
           node --test integrations/browser/background.test.mjs
           python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 scripts/test-macos-signing.py
           python3 scripts/check-v2-release.py
 
       - name: Build and test native macOS client

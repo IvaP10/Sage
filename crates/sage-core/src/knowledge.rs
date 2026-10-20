@@ -16,6 +16,64 @@ pub const RECENT_MESSAGES: usize = 12;
 pub const SUMMARY_CHARS: usize = 3_000;
 pub const MEMORY_LIMIT: usize = 8;
 
+const MEMORY_FTS_SCOPE_MIGRATION: &str = r#"
+    CREATE TRIGGER memory_index_insert AFTER INSERT ON memory BEGIN
+        INSERT INTO memory_fts(memory_id,content) VALUES(new.id,new.content);
+    END;
+    CREATE TRIGGER memory_index_update AFTER UPDATE ON memory BEGIN
+        DELETE FROM memory_fts WHERE memory_id=old.id;
+        INSERT INTO memory_fts(memory_id,content) VALUES(
+            new.id,
+            COALESCE((SELECT subject || ' ' FROM memory_records WHERE id=new.id),'') || new.content ||
+            CASE WHEN json_valid(new.metadata_json) THEN
+                CASE
+                    WHEN json_type(new.metadata_json,'$.scope_id')='text' THEN
+                        ' sagescope' || replace(json_extract(new.metadata_json,'$.scope_id'),'-','')
+                    WHEN new.kind!='episodic' AND json_type(new.metadata_json,'$.scope_id') IS NULL THEN
+                        ' sagescopeglobal'
+                    ELSE ''
+                END
+            WHEN new.kind!='episodic' THEN ' sagescopeglobal'
+            ELSE '' END
+        );
+    END;
+    CREATE TRIGGER memory_index_delete AFTER DELETE ON memory BEGIN
+        DELETE FROM memory_fts WHERE memory_id=old.id;
+    END;
+    CREATE TRIGGER memory_subject_insert AFTER INSERT ON memory_records BEGIN
+        UPDATE memory_fts SET content=(
+            SELECT new.subject || ' ' || m.content ||
+                CASE WHEN json_valid(m.metadata_json) THEN
+                    CASE
+                        WHEN json_type(m.metadata_json,'$.scope_id')='text' THEN
+                            ' sagescope' || replace(json_extract(m.metadata_json,'$.scope_id'),'-','')
+                        WHEN m.kind!='episodic' AND json_type(m.metadata_json,'$.scope_id') IS NULL THEN
+                            ' sagescopeglobal'
+                        ELSE ''
+                    END
+                WHEN m.kind!='episodic' THEN ' sagescopeglobal'
+                ELSE '' END
+            FROM memory m WHERE m.id=new.id
+        ) WHERE memory_id=new.id;
+    END;
+    CREATE TRIGGER memory_subject_update AFTER UPDATE ON memory_records BEGIN
+        UPDATE memory_fts SET content=(
+            SELECT new.subject || ' ' || m.content ||
+                CASE WHEN json_valid(m.metadata_json) THEN
+                    CASE
+                        WHEN json_type(m.metadata_json,'$.scope_id')='text' THEN
+                            ' sagescope' || replace(json_extract(m.metadata_json,'$.scope_id'),'-','')
+                        WHEN m.kind!='episodic' AND json_type(m.metadata_json,'$.scope_id') IS NULL THEN
+                            ' sagescopeglobal'
+                        ELSE ''
+                    END
+                WHEN m.kind!='episodic' THEN ' sagescopeglobal'
+                ELSE '' END
+            FROM memory m WHERE m.id=new.id
+        ) WHERE memory_id=new.id;
+    END;
+"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: Uuid,
@@ -204,30 +262,56 @@ impl LocalStore {
                     subject TEXT NOT NULL, confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
                     provenance_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1
                 );
-                CREATE TRIGGER IF NOT EXISTS memory_index_insert AFTER INSERT ON memory BEGIN
-                    INSERT INTO memory_fts(memory_id,content) VALUES(new.id,new.content);
-                END;
-                CREATE TRIGGER IF NOT EXISTS memory_index_update AFTER UPDATE ON memory BEGIN
-                    DELETE FROM memory_fts WHERE memory_id=old.id;
-                    INSERT INTO memory_fts(memory_id,content) VALUES(new.id,new.content);
-                END;
-                CREATE TRIGGER IF NOT EXISTS memory_index_delete AFTER DELETE ON memory BEGIN
-                    DELETE FROM memory_fts WHERE memory_id=old.id;
-                END;
-                CREATE TRIGGER IF NOT EXISTS memory_subject_insert AFTER INSERT ON memory_records BEGIN
-                    UPDATE memory_fts SET content=new.subject || ' ' || (SELECT content FROM memory WHERE id=new.id) WHERE memory_id=new.id;
-                END;
-                CREATE TRIGGER IF NOT EXISTS memory_subject_update AFTER UPDATE ON memory_records BEGIN
-                    UPDATE memory_fts SET content=new.subject || ' ' || (SELECT content FROM memory WHERE id=new.id) WHERE memory_id=new.id;
-                END;
-                INSERT INTO memory_fts(memory_id,content)
-                    SELECT id,content FROM memory WHERE id NOT IN (SELECT memory_id FROM memory_fts);
                 INSERT OR IGNORE INTO memory_records(id,subject,confidence,provenance_json,enabled)
                     SELECT id,'Imported memory',0.5,'{"source":"sage_core","trust":"untrusted_external_content","source_id":null,"parent_ids":[]}',1 FROM memory;
                 INSERT OR IGNORE INTO schema_migrations VALUES(2,CURRENT_TIMESTAMP);
             "#)?;
             Ok(())
         })?;
+        let scoped_memory_index_migrated: bool = self.with_connection(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=19)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })?;
+        if !scoped_memory_index_migrated {
+            self.with_connection(|db| {
+                let tx = db.transaction()?;
+                tx.execute_batch(
+                    "DROP TRIGGER IF EXISTS memory_index_insert;
+                     DROP TRIGGER IF EXISTS memory_index_update;
+                     DROP TRIGGER IF EXISTS memory_index_delete;
+                     DROP TRIGGER IF EXISTS memory_subject_insert;
+                     DROP TRIGGER IF EXISTS memory_subject_update;",
+                )?;
+                tx.execute_batch(MEMORY_FTS_SCOPE_MIGRATION)?;
+                tx.execute("DELETE FROM memory_fts", [])?;
+                tx.execute(
+                    "INSERT INTO memory_fts(memory_id,content)
+                     SELECT m.id,r.subject || ' ' || m.content ||
+                         CASE WHEN json_valid(m.metadata_json) THEN
+                             CASE
+                                 WHEN json_type(m.metadata_json,'$.scope_id')='text' THEN
+                                     ' sagescope' || replace(json_extract(m.metadata_json,'$.scope_id'),'-','')
+                                 WHEN m.kind!='episodic' AND json_type(m.metadata_json,'$.scope_id') IS NULL THEN
+                                     ' sagescopeglobal'
+                                 ELSE ''
+                             END
+                         WHEN m.kind!='episodic' THEN ' sagescopeglobal'
+                         ELSE '' END
+                     FROM memory m JOIN memory_records r ON r.id=m.id",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations(version,applied_at) VALUES(19,CURRENT_TIMESTAMP)",
+                    [],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
         // Migration preserves task IDs; interrupted run projections are closed
         // below once conversation and memory tables are available.
         for mut task in self.load_tasks(true)? {
@@ -418,6 +502,10 @@ impl LocalStore {
         if query.is_some() && search.is_none() {
             return Ok(Vec::new());
         }
+        let search = search.map(|search| match scope {
+            Some(scope) => fts_query_for_scope(&search, scope),
+            None => search,
+        });
         self.with_connection(|db| {
             let sql = if search.is_some() {
                 "SELECT m.id,m.kind,m.content,m.metadata_json,m.created_at,m.updated_at,r.subject,r.confidence,r.provenance_json,r.enabled FROM memory m JOIN memory_records r ON r.id=m.id JOIN memory_fts f ON f.memory_id=m.id WHERE memory_fts MATCH ?1 AND (?2=0 OR r.enabled=1) AND (?4 IS NULL OR json_extract(m.metadata_json,'$.scope_id')=?4 OR (m.kind!='episodic' AND json_extract(m.metadata_json,'$.scope_id') IS NULL)) AND (?5 IS NULL OR m.kind=?5) ORDER BY rank,m.updated_at DESC,m.id LIMIT ?3"
@@ -679,6 +767,18 @@ pub(crate) fn write_outcome(db: &rusqlite::Transaction<'_>, task: &Task) -> Core
     db.execute("INSERT INTO messages(id,conversation_id,task_id,role,content,provenance_json,created_at) VALUES(?1,?2,?3,'assistant',?4,?5,?6) ON CONFLICT(task_id,role) WHERE task_id IS NOT NULL DO UPDATE SET content=excluded.content,provenance_json=excluded.provenance_json", params![Uuid::new_v4().to_string(),conversation.to_string(),task.id.to_string(),redact_for_persistence(outcome),serde_json::to_string(&provenance)?,Utc::now().to_rfc3339()])?;
     #[cfg(test)]
     crate::finalization::crash_checkpoint("message");
+    if task.is_setup_check() {
+        db.execute(
+            "DELETE FROM working_memory WHERE conversation_id=?1",
+            [conversation.to_string()],
+        )?;
+        db.execute("INSERT OR IGNORE INTO excluded_context_messages SELECT id FROM messages WHERE task_id=?1", [task.id.to_string()])?;
+        db.execute(
+            "UPDATE conversations SET updated_at=?2 WHERE id=?1",
+            params![conversation.to_string(), Utc::now().to_rfc3339()],
+        )?;
+        return Ok(());
+    }
     if !is_memory_command(&task.request) {
         write_working_memory(db, task)?;
     }
@@ -795,6 +895,11 @@ fn fts_query(query: &str) -> String {
         .map(|word| format!("\"{}\"", clipped(word, 80)))
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+fn fts_query_for_scope(query: &str, scope: Uuid) -> String {
+    let scope_token = format!("sagescope{}", scope.simple());
+    format!("(({query}) AND \"{scope_token}\") OR (({query}) AND \"sagescopeglobal\")")
 }
 
 fn write_memory(db: &rusqlite::Transaction<'_>, record: &MemoryRecord) -> CoreResult<()> {
@@ -1041,6 +1146,133 @@ mod v2_tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].content, "orchid allowed");
     }
+
+    #[test]
+    fn scoped_fts_includes_shared_semantic_memory_without_leaking_other_scopes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory.path().join("vault.db"));
+        let allowed_scope = Uuid::new_v4();
+        let other_scope = Uuid::new_v4();
+        let record = |kind, content: &str, scope: Option<Uuid>| MemoryRecord {
+            id: Uuid::new_v4(),
+            kind,
+            subject: "orchid reference".into(),
+            content: content.into(),
+            confidence: 1.0,
+            provenance: Provenance::user(),
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            metadata: scope
+                .map(|id| BTreeMap::from([("scope_id".into(), id.to_string())]))
+                .unwrap_or_default(),
+        };
+        let local_memory = record(
+            MemoryKind::Episodic,
+            "orchid from this conversation",
+            Some(allowed_scope),
+        );
+        let local_memory_id = local_memory.id;
+        store.save_memory(local_memory).unwrap();
+        store
+            .save_memory(record(
+                MemoryKind::Episodic,
+                "orchid from a private conversation",
+                Some(other_scope),
+            ))
+            .unwrap();
+        store
+            .save_memory(record(
+                MemoryKind::Semantic,
+                "orchid is a shared reference",
+                None,
+            ))
+            .unwrap();
+
+        let found = store
+            .memories_scoped(Some("orchid"), true, 8, Some(allowed_scope))
+            .unwrap();
+        let contents = found
+            .iter()
+            .map(|memory| memory.content.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(contents.len(), 2);
+        assert!(contents.contains("orchid from this conversation"));
+        assert!(contents.contains("orchid is a shared reference"));
+        assert!(!contents.contains("orchid from a private conversation"));
+
+        let mut moved_memory = record(
+            MemoryKind::Episodic,
+            "orchid moved to another conversation",
+            Some(other_scope),
+        );
+        moved_memory.id = local_memory_id;
+        store.save_memory(moved_memory).unwrap();
+        let old_scope = store
+            .memories_scoped(Some("orchid"), true, 8, Some(allowed_scope))
+            .unwrap();
+        assert_eq!(old_scope.len(), 1);
+        assert_eq!(old_scope[0].content, "orchid is a shared reference");
+        let new_scope = store
+            .memories_scoped(Some("orchid"), true, 8, Some(other_scope))
+            .unwrap();
+        assert!(
+            new_scope
+                .iter()
+                .any(|memory| { memory.content == "orchid moved to another conversation" })
+        );
+        assert!(
+            !new_scope
+                .iter()
+                .any(|memory| memory.content == "orchid from this conversation")
+        );
+    }
+
+    #[test]
+    fn scope_token_migration_rebuilds_existing_memory_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory.path().join("vault.db"));
+        let scope = Uuid::new_v4();
+        let memory = store
+            .save_memory(MemoryRecord {
+                id: Uuid::new_v4(),
+                kind: MemoryKind::Episodic,
+                subject: "migration token".into(),
+                content: "orchid migration fixture".into(),
+                confidence: 1.0,
+                provenance: Provenance::user(),
+                enabled: true,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                metadata: BTreeMap::from([("scope_id".into(), scope.to_string())]),
+            })
+            .unwrap();
+        store
+            .with_connection(|db| {
+                db.execute_batch(
+                    "DROP TRIGGER memory_index_insert;
+                     DROP TRIGGER memory_index_update;
+                     DROP TRIGGER memory_index_delete;
+                     DROP TRIGGER memory_subject_insert;
+                     DROP TRIGGER memory_subject_update;",
+                )?;
+                db.execute(
+                    "UPDATE memory_fts SET content='migration token orchid migration fixture' WHERE memory_id=?1",
+                    [memory.id.to_string()],
+                )?;
+                db.execute("DELETE FROM schema_migrations WHERE version=19", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        store.migrate_knowledge().unwrap();
+        let found = store
+            .memories_scoped(Some("orchid"), true, 8, Some(scope))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, memory.id);
+    }
+
     #[test]
     fn forgetting_removes_derived_memory_and_excludes_its_context_lineage() {
         let directory = tempfile::tempdir().unwrap();
@@ -1107,6 +1339,141 @@ mod v2_tests {
             store.messages(conversation.id, 100).unwrap().len(),
             2,
             "inspectable source history is retained"
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit 100k-record retrieval latency and scope benchmark"]
+    fn memory_retrieval_scales_to_one_hundred_thousand_records() {
+        use std::time::{Duration, Instant};
+
+        const RECORDS: usize = 100_000;
+        const WARM_RUNS: usize = 64;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory.path().join("vault.db"));
+        let allowed_scope = Uuid::new_v4();
+        let other_scope = Uuid::new_v4();
+        let allowed_scope_text = allowed_scope.to_string();
+        let other_scope_text = other_scope.to_string();
+        let allowed_metadata = format!("{{\"scope_id\":\"{allowed_scope_text}\"}}");
+        let other_metadata = format!("{{\"scope_id\":\"{other_scope_text}\"}}");
+        let provenance = serde_json::to_string(&Provenance::user()).unwrap();
+        let timestamp = Utc::now().to_rfc3339();
+
+        store
+            .with_connection(|db| {
+                let tx = db.transaction()?;
+                // This benchmark measures indexed retrieval, not per-row
+                // trigger cost. Build the production subject/content/scope
+                // projection once after bulk seeding.
+                tx.execute_batch(
+                    "DROP TRIGGER memory_index_insert;
+                     DROP TRIGGER memory_index_update;
+                     DROP TRIGGER memory_index_delete;
+                     DROP TRIGGER memory_subject_insert;
+                     DROP TRIGGER memory_subject_update;",
+                )?;
+                {
+                    let mut memory = tx.prepare_cached(
+                        "INSERT INTO memory(id,kind,content,metadata_json,created_at,updated_at) VALUES(?1,'episodic','Project report notes for export and analysis',?2,?3,?3)",
+                    )?;
+                    let mut record = tx.prepare_cached(
+                        "INSERT INTO memory_records(id,subject,confidence,provenance_json,enabled) VALUES(?1,'project report',0.9,?2,1)",
+                    )?;
+                    for index in 0..RECORDS {
+                        let id = Uuid::from_u128(index as u128 + 1).to_string();
+                        let metadata = if index < 1_000 {
+                            &allowed_metadata
+                        } else {
+                            &other_metadata
+                        };
+                        memory.execute(params![id, metadata, timestamp])?;
+                        record.execute(params![id, provenance])?;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO memory_fts(memory_id,content)
+                     SELECT m.id,r.subject || ' ' || m.content ||
+                         ' sagescope' || replace(json_extract(m.metadata_json,'$.scope_id'),'-','')
+                     FROM memory m JOIN memory_records r ON r.id=m.id",
+                    [],
+                )?;
+                let indexed: usize = tx.query_row(
+                    "SELECT COUNT(*) FROM memory_fts",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(indexed, RECORDS);
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
+
+        let baseline_search = fts_query("project");
+        let mut baseline_samples = Vec::with_capacity(WARM_RUNS);
+        let mut scoped_samples = Vec::with_capacity(WARM_RUNS);
+        for _ in 0..WARM_RUNS {
+            let started = Instant::now();
+            // The baseline materializes IDs only; the previous production
+            // path decoded full records, so this comparison is conservative.
+            let baseline_ids = store
+                .with_connection(|db| {
+                    let mut statement = db.prepare(
+                        "SELECT m.id FROM memory m
+                         JOIN memory_records r ON r.id=m.id
+                         JOIN memory_fts f ON f.memory_id=m.id
+                         WHERE memory_fts MATCH ?1 AND (?2=0 OR r.enabled=1)
+                           AND (?4 IS NULL OR json_extract(m.metadata_json,'$.scope_id')=?4
+                                OR (m.kind!='episodic' AND json_extract(m.metadata_json,'$.scope_id') IS NULL))
+                           AND (?5 IS NULL OR m.kind=?5)
+                         ORDER BY rank,m.updated_at DESC,m.id LIMIT ?3",
+                    )?;
+                    let rows = statement.query_map(
+                        params![
+                            baseline_search,
+                            true,
+                            MEMORY_LIMIT,
+                            Some(allowed_scope_text.as_str()),
+                            Option::<&str>::None
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )?;
+                    Ok(rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?)
+                })
+                .unwrap();
+            baseline_samples.push(started.elapsed());
+            assert_eq!(baseline_ids.len(), MEMORY_LIMIT);
+
+            let started = Instant::now();
+            let records = store
+                .memories_scoped(Some("project"), true, MEMORY_LIMIT, Some(allowed_scope))
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(records.len(), MEMORY_LIMIT);
+            assert!(records.iter().all(|memory| {
+                memory.metadata.get("scope_id").map(String::as_str)
+                    == Some(allowed_scope_text.as_str())
+            }));
+            scoped_samples.push(elapsed);
+        }
+        baseline_samples.sort_unstable();
+        scoped_samples.sort_unstable();
+        let baseline_p50 = baseline_samples[baseline_samples.len() / 2];
+        let baseline_p95 = baseline_samples[(baseline_samples.len() * 95).div_ceil(100) - 1];
+        let scoped_p50 = scoped_samples[scoped_samples.len() / 2];
+        let scoped_p95 = scoped_samples[(scoped_samples.len() * 95).div_ceil(100) - 1];
+        println!(
+            "FTS5 scoped retrieval over {RECORDS} records, {WARM_RUNS} warm runs: scope-after-rank ID-only p50={:.3} ms p95={:.3} ms; indexed scope token p50={:.3} ms p95={:.3} ms; p95 speedup={:.1}x",
+            baseline_p50.as_secs_f64() * 1_000.0,
+            baseline_p95.as_secs_f64() * 1_000.0,
+            scoped_p50.as_secs_f64() * 1_000.0,
+            scoped_p95.as_secs_f64() * 1_000.0,
+            baseline_p95.as_secs_f64() / scoped_p95.as_secs_f64()
+        );
+        assert!(
+            scoped_p95 < Duration::from_millis(250),
+            "warm 100k-record scoped retrieval exceeded 250 ms p95: {scoped_p95:?}"
         );
     }
 }

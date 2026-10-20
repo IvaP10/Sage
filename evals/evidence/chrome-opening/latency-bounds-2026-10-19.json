@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "scope": "macos-browser-accessibility-message-deadline",
+  "recorded_at_utc": "2026-10-19T15:10:14Z",
+  "source_digest": "432421654861d07512478d551c3b6516763a7dacc18b0456eaf1fa478a4507ee",
+  "implementation": {
+    "overall_post_dispatch_window_seconds": 0.85,
+    "maximum_accessibility_message_seconds": 0.05,
+    "each_message_timeout": "min(50ms, remaining verification deadline)",
+    "per_window_visited_element_limit": 512,
+    "per_window_enqueued_element_limit": 1024,
+    "queue_traversal": "linear cursor, no repeated front removal",
+    "reported_verification_duration": "monotonic uptime beginning when URL dispatch returns; excludes preparation and user approval wait"
+  },
+  "checks": {
+    "native_contracts": "passed; helper checks timeout cap, deadline clamping, expiry, non-finite values and URL contracts",
+    "macos_product_build": "passed with MacOSX26.5 SDK",
+    "rust_format": "passed",
+    "diff_check": "passed",
+    "macos_only_repository_guard": "passed",
+    "release_gate_definitions": "valid; 22 qualification gates remain unfinished",
+    "browser_timing_contracts": "passed; monotonic duration uses the dispatch-to-readback interval and clamps invalid/backwards clocks to zero"
+  },
+  "live_acceptance": "not performed: computer-use snapshot currently reports the Mac locked; the changed source has not been packaged or installed into the previously permission-granted app",
+  "claim_boundary": "These checks establish per-message timeout configuration and source/build correctness. They do not establish a real Chrome tab creation, successful YouTube navigation, page rendering or a one-second end-to-end result.",
+  "artifacts": [
+    {
+      "label": "native contract smoke",
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-browser-ax-deadline-native-contracts.log",
+      "sha256": "5ebe417fc8c9eff0d638695063e53c00b985a4d5555e7a6a43ce635ab352437e"
+    },
+    {
+      "label": "SDK 26.5 SageMac build",
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-browser-ax-deadline-sdk26-build.log",
+      "sha256": "329ced965097a11b85fe4ab90c8a3835dfa4f238f6cc0d627b53a7382b9381dc"
+    }
+  ]
+}

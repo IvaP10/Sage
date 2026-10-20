@@ -1,4 +1,5 @@
-//! Explicitly configured remote planner using the OpenAI Responses API.
+//! One explicitly selected Responses or Chat Completions endpoint. Transport
+//! selection is configuration, never a retry or provider fallback.
 //!
 //! Every request body is also the exact byte sequence used for Core's
 //! per-turn data-release preview and approval digest. The API key is never
@@ -14,12 +15,12 @@ use crate::{
         MAX_TURN_BYTES, ModelProvider, ModelRole, ModelTurn, PlanningContext, ProviderDescriptor,
         ReplanContext, TurnContext, UntrustedContext,
     },
-    qwen_prompt::format_turn_prompt,
+    qwen_prompt::format_api_turn_prompt,
     secrets::SecretBytes,
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-const DEFAULT_MODEL: &str = "gpt-6-astra";
+pub const DEFAULT_MODEL: &str = "gpt-6-astra";
 const API_KEY_ENV: &str = "SAGE_OPENAI_API_KEY";
 const BASE_URL_ENV: &str = "SAGE_OPENAI_BASE_URL";
 const MODEL_ENV: &str = "SAGE_OPENAI_MODEL";
@@ -37,6 +38,13 @@ pub struct OpenAIResponsesProvider {
     endpoint: Url,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApiProtocol {
+    Responses,
+    ChatCompletions,
+    OllamaChat,
+}
+
 impl std::fmt::Debug for OpenAIResponsesProvider {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -49,33 +57,48 @@ impl std::fmt::Debug for OpenAIResponsesProvider {
 }
 
 impl OpenAIResponsesProvider {
-    /// Select the remote provider only when an API key is explicitly present.
-    /// No key means local/unconfigured behavior; there is no implicit fallback.
+    pub fn configured(api_key: SecretBytes, model: String, base_url: &str) -> CoreResult<Self> {
+        let endpoint = responses_endpoint(base_url)?;
+        if !api_key.expose().is_empty() || !crate::network::exact_loopback(&endpoint) {
+            validate_api_key(api_key.expose())?;
+        }
+        validate_model_id(&model)?;
+        Ok(Self {
+            api_key,
+            model,
+            endpoint,
+        })
+    }
+
+    pub(crate) fn validate_configuration(model: &str, base_url: &str) -> CoreResult<String> {
+        validate_model_id(model)?;
+        Ok(responses_endpoint(base_url)?.to_string())
+    }
+    /// Select only an explicitly configured endpoint or API key. A keyless
+    /// connection is accepted only for exact loopback; no provider is inferred.
     pub fn from_environment() -> CoreResult<Option<Self>> {
-        let Some(raw_key) = std::env::var_os(API_KEY_ENV) else {
+        let raw_key = std::env::var_os(API_KEY_ENV);
+        if raw_key.is_none() && std::env::var_os(BASE_URL_ENV).is_none() {
             return Ok(None);
-        };
-        let key = raw_key.into_string().map_err(|_| {
+        }
+        let key = raw_key.unwrap_or_default().into_string().map_err(|_| {
             CoreError::InvalidAction(format!("{API_KEY_ENV} must contain UTF-8 text"))
         })?;
         let key = Zeroizing::new(key);
-        validate_api_key(key.as_bytes())?;
-
         let base_url = environment_text(BASE_URL_ENV, DEFAULT_BASE_URL)?;
         let model = environment_text(MODEL_ENV, DEFAULT_MODEL)?;
-        validate_model_id(&model)?;
-        let endpoint = responses_endpoint(&base_url)?;
-
-        Ok(Some(Self {
-            api_key: SecretBytes::new(key.as_bytes().to_vec()),
-            model,
-            endpoint,
-        }))
+        Self::configured(SecretBytes::new(key.as_bytes().to_vec()), model, &base_url).map(Some)
     }
 
     fn request_body(&self, context: &TurnContext) -> CoreResult<Vec<u8>> {
-        let prompt = format_turn_prompt(context)?;
-        let body = json!({
+        let prompt = format_api_turn_prompt(context)?;
+        let maximum_output_tokens = if self.is_local() {
+            2048
+        } else {
+            MAX_OUTPUT_TOKENS
+        };
+        let body = match self.protocol() {
+            ApiProtocol::Responses => json!({
             "model": self.model,
             "input": [
                 { "role": "system", "content": prompt.system_message },
@@ -89,9 +112,28 @@ impl OpenAIResponsesProvider {
                     "schema": prompt.output_schema,
                 }
             },
-            "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "max_output_tokens": maximum_output_tokens,
             "store": false,
-        });
+            }),
+            ApiProtocol::ChatCompletions => json!({
+                "model": self.model,
+                "messages": [
+                    {"role":"system","content":prompt.system_message},
+                    {"role":"user","content":prompt.user_message},
+                ],
+                "response_format": {"type":"json_schema","json_schema":{
+                    "name":"sage_planner_turn","strict":true,"schema":prompt.output_schema,
+                }},
+                "max_tokens": maximum_output_tokens,
+                "stream": false,
+            }),
+            ApiProtocol::OllamaChat => json!({
+                "model":self.model,
+                "messages":[{"role":"system","content":prompt.system_message},{"role":"user","content":prompt.user_message}],
+                "format":ollama_turn_schema(prompt.output_schema), "stream":false, "think":false,
+                "options":{"num_ctx":8192,"num_predict":2048}, "keep_alive":"2m",
+            }),
+        };
         let encoded = serde_json::to_vec(&body)?;
         if encoded.is_empty() || encoded.len() > MAX_REQUEST_BYTES {
             return Err(CoreError::Model(
@@ -126,27 +168,35 @@ impl OpenAIResponsesProvider {
         task_id: uuid::Uuid,
     ) -> CoreResult<ModelTurn> {
         let client = crate::network::safe_http_client(self.endpoint.as_str()).await?;
-        let mut bearer = Zeroizing::new(Vec::with_capacity(7 + self.api_key.expose().len()));
-        bearer.extend_from_slice(b"Bearer ");
-        bearer.extend_from_slice(self.api_key.expose());
-        let authorization =
-            reqwest::header::HeaderValue::from_bytes(bearer.as_slice()).map_err(|_| {
-                CoreError::Model("Configured provider key is not a valid HTTP token".into())
-            })?;
-        bearer.zeroize();
-
-        let response = client
+        let mut request = client
             .post(self.endpoint.clone())
-            .header(reqwest::header::AUTHORIZATION, authorization)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if !self.api_key.expose().is_empty() {
+            let mut bearer = Zeroizing::new(Vec::with_capacity(7 + self.api_key.expose().len()));
+            bearer.extend_from_slice(b"Bearer ");
+            bearer.extend_from_slice(self.api_key.expose());
+            let authorization = reqwest::header::HeaderValue::from_bytes(bearer.as_slice())
+                .map_err(|_| {
+                    CoreError::Model("Configured provider key is not a valid HTTP token".into())
+                })?;
+            bearer.zeroize();
+            request = request.header(reqwest::header::AUTHORIZATION, authorization);
+        }
+        let response = request
             .body(body)
             .send()
             .await
-            .map_err(|_| CoreError::Model("Remote planner request failed".into()))?;
+            .map_err(|error| CoreError::Model(if error.is_timeout() {
+                "The selected model endpoint timed out. No other endpoint was called.".into()
+            } else if error.is_connect() {
+                "Could not connect to the selected model endpoint. Start the configured server and check its address.".into()
+            } else {
+                "The selected model request failed before a complete response was received.".into()
+            }))?;
         let status = response.status();
         if !status.is_success() {
             return Err(CoreError::Model(format!(
-                "Remote planner returned HTTP {}",
+                "The selected model endpoint returned HTTP {}. Check its API protocol, model ID and authentication settings.",
                 status.as_u16()
             )));
         }
@@ -177,17 +227,66 @@ impl OpenAIResponsesProvider {
             }
             bytes.extend_from_slice(&chunk);
         }
-        decode_response(&bytes, task_id)
+        match self.protocol() {
+            ApiProtocol::Responses => decode_response(&bytes, task_id),
+            ApiProtocol::ChatCompletions => decode_chat_response(&bytes, task_id),
+            ApiProtocol::OllamaChat => decode_ollama_response(&bytes, task_id),
+        }
     }
+
+    fn is_local(&self) -> bool {
+        crate::network::exact_loopback(&self.endpoint)
+    }
+
+    fn protocol(&self) -> ApiProtocol {
+        if self.endpoint.path().ends_with("/api/chat") {
+            ApiProtocol::OllamaChat
+        } else if self.endpoint.path().ends_with("/chat/completions") {
+            ApiProtocol::ChatCompletions
+        } else {
+            ApiProtocol::Responses
+        }
+    }
+}
+
+/// Ollama's decoder must enforce the same answer-or-plan choice as the broker.
+/// A plain object schema permits an empty turn or an answer mixed with actions.
+/// Keep this union specific to the native protocol: hosted strict-schema APIs
+/// do not all accept a union at the root.
+fn ollama_turn_schema(schema: Value) -> Value {
+    let mut answer = schema.clone();
+    answer["properties"]["answer"]["minLength"] = json!(1);
+    answer["properties"]["actions"] =
+        json!({"type":"array","maxItems":0,"items":{"type":"string"}});
+    if schema["properties"]["actions"]["maxItems"] == 0 {
+        return answer;
+    }
+    let mut plan = schema;
+    plan["properties"]["answer"] = json!({"type":"string","enum":[""]});
+    plan["properties"]["actions"]["minItems"] = json!(1);
+    json!({"anyOf":[answer,plan]})
 }
 
 #[async_trait::async_trait]
 impl ModelProvider for OpenAIResponsesProvider {
     fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
-            id: "openai-responses".into(),
-            display_name: format!("OpenAI Responses ({})", self.model),
-            local: false,
+            id: match self.protocol() {
+                ApiProtocol::Responses => "openai-responses",
+                ApiProtocol::ChatCompletions => "openai-chat-completions",
+                ApiProtocol::OllamaChat => "ollama-chat",
+            }
+            .into(),
+            display_name: format!(
+                "{} ({})",
+                if self.is_local() {
+                    "On-device LLM"
+                } else {
+                    "Configured LLM"
+                },
+                self.model
+            ),
+            local: self.is_local(),
             roles: vec![ModelRole::Reasoning],
         }
     }
@@ -257,7 +356,7 @@ impl ModelProvider for OpenAIResponsesProvider {
     }
 
     fn data_destination(&self) -> CoreResult<Option<String>> {
-        Ok(Some(self.endpoint.as_str().to_owned()))
+        Ok((!self.is_local()).then(|| self.endpoint.as_str().to_owned()))
     }
 }
 
@@ -288,9 +387,9 @@ fn environment_text(name: &str, default: &str) -> CoreResult<String> {
 fn validate_model_id(model: &str) -> CoreResult<()> {
     if model.is_empty()
         || model.len() > MAX_MODEL_ID_BYTES
-        || !model
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+        || !model.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        })
     {
         return Err(CoreError::InvalidAction(
             "Configured provider model identifier is invalid".into(),
@@ -307,7 +406,18 @@ fn responses_endpoint(base_url: &str) -> CoreResult<Url> {
     }
     let mut endpoint = crate::network::endpoint(base_url)?;
     let base_path = endpoint.path().trim_end_matches('/');
-    let path = format!("{base_path}/responses");
+    let path = if base_path.ends_with("/api/chat") {
+        if !crate::network::exact_loopback(&endpoint) {
+            return Err(CoreError::InvalidAction(
+                "Ollama's native API must use an on-device loopback address".into(),
+            ));
+        }
+        base_path.to_owned()
+    } else if base_path.ends_with("/responses") || base_path.ends_with("/chat/completions") {
+        base_path.to_owned()
+    } else {
+        format!("{base_path}/responses")
+    };
     endpoint.set_path(&path);
     if endpoint.as_str().len() > MAX_ENDPOINT_BYTES {
         return Err(CoreError::InvalidAction(
@@ -315,6 +425,70 @@ fn responses_endpoint(base_url: &str) -> CoreResult<Url> {
         ));
     }
     Ok(endpoint)
+}
+
+fn decode_ollama_response(bytes: &[u8], task_id: uuid::Uuid) -> CoreResult<ModelTurn> {
+    if bytes.is_empty() || bytes.len() > MAX_RESPONSE_BYTES || task_id.is_nil() {
+        return Err(CoreError::Model(
+            "Ollama returned empty or oversized output".into(),
+        ));
+    }
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| CoreError::Model("Ollama returned invalid JSON".into()))?;
+    if value["done"] != true
+        || value["done_reason"] != "stop"
+        || value["message"]["role"] != "assistant"
+        || value.get("error").is_some_and(|error| !error.is_null())
+        || has_unsupported_tool_calls(&value["message"])
+    {
+        return Err(CoreError::Model(
+            "Ollama did not return one complete planner response. No action was dispatched.".into(),
+        ));
+    }
+    let output = value["message"]["content"]
+        .as_str()
+        .filter(|output| !output.is_empty() && output.len() <= MAX_TURN_BYTES)
+        .ok_or_else(|| CoreError::Model("Ollama returned no bounded planner content".into()))?;
+    crate::model::parse_turn(output, task_id)
+}
+
+fn has_unsupported_tool_calls(message: &Value) -> bool {
+    message.get("tool_calls").is_some_and(|calls| {
+        !calls.is_null() && calls.as_array().is_none_or(|calls| !calls.is_empty())
+    })
+}
+
+fn decode_chat_response(bytes: &[u8], task_id: uuid::Uuid) -> CoreResult<ModelTurn> {
+    if bytes.is_empty() || bytes.len() > MAX_RESPONSE_BYTES || task_id.is_nil() {
+        return Err(CoreError::Model(
+            "The selected model returned empty or oversized output.".into(),
+        ));
+    }
+    let response: Value = serde_json::from_slice(bytes)
+        .map_err(|_| CoreError::Model("The selected model returned malformed JSON.".into()))?;
+    let choices = response["choices"]
+        .as_array()
+        .filter(|choices| choices.len() == 1)
+        .ok_or_else(|| {
+            CoreError::Model("The selected model must return exactly one completed choice.".into())
+        })?;
+    let choice = &choices[0];
+    if choice["finish_reason"] != "stop"
+        || choice["message"]["role"] != "assistant"
+        || has_unsupported_tool_calls(&choice["message"])
+    {
+        return Err(CoreError::Model(
+            "The selected model response was incomplete or attempted an unsupported tool call."
+                .into(),
+        ));
+    }
+    let text = choice["message"]["content"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_TURN_BYTES)
+        .ok_or_else(|| {
+            CoreError::Model("The selected model omitted its structured answer or plan.".into())
+        })?;
+    crate::model::parse_turn(text, task_id)
 }
 
 fn decode_response(bytes: &[u8], task_id: uuid::Uuid) -> CoreResult<ModelTurn> {
@@ -405,6 +579,181 @@ fn replan_planning_context(context: &ReplanContext) -> CoreResult<PlanningContex
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn native_ollama_request_uses_explicit_bounded_non_thinking_configuration() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = OpenAIResponsesProvider::configured(
+            SecretBytes::new(Vec::new()),
+            "sage-small".into(),
+            &format!("http://{address}/api/chat"),
+        )
+        .unwrap();
+        assert_eq!(provider.descriptor().id, "ollama-chat");
+        assert!(provider.descriptor().local);
+        assert_eq!(provider.data_destination().unwrap(), None);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let end = loop {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(position) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break position + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&request[..end]).unwrap();
+            assert!(headers.starts_with("POST /api/chat HTTP/1.1\r\n"));
+            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            while request.len() < end + length {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body: Value = serde_json::from_slice(&request[end..end + length]).unwrap();
+            assert_eq!(body["model"], "sage-small");
+            assert_eq!(body["think"], false);
+            assert_eq!(body["stream"], false);
+            assert_eq!(body["options"]["num_ctx"], 8192);
+            assert_eq!(body["options"]["num_predict"], 2048);
+            assert_eq!(body["keep_alive"], "2m");
+            assert_eq!(body["format"]["anyOf"][0]["type"], "object");
+            assert_eq!(
+                body["format"]["anyOf"][0]["properties"]["actions"]["maxItems"],
+                0
+            );
+            assert_eq!(
+                body["format"]["anyOf"][0]["properties"]["answer"]["minLength"],
+                1
+            );
+            assert_eq!(
+                body["format"]["anyOf"][1]["properties"]["answer"]["enum"],
+                json!([""])
+            );
+            assert_eq!(
+                body["format"]["anyOf"][1]["properties"]["actions"]["minItems"],
+                1
+            );
+            assert!(body.get("response_format").is_none());
+            let encoded = serde_json::to_vec(&json!({"done":true,"done_reason":"stop","message":{"role":"assistant","content":"{\"actions\":[],\"answer\":\"Fixture answer\",\"goal\":\"Answer\"}"}})).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        encoded.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(&encoded).await.unwrap();
+        });
+        let mut context = context();
+        context.planning.available_tools = crate::features::descriptors();
+        assert!(
+            matches!(provider.next_turn(context).await.unwrap(), ModelTurn::Answer(answer) if answer == "Fixture answer")
+        );
+        server.await.unwrap();
+        assert!(responses_endpoint("https://provider.example/api/chat").is_err());
+    }
+
+    #[test]
+    fn native_ollama_answer_only_schema_cannot_generate_an_action_branch() {
+        let schema = ollama_turn_schema(crate::model::turn_schema(&[]));
+        assert!(schema.get("anyOf").is_none());
+        assert_eq!(schema["properties"]["actions"]["maxItems"], 0);
+        assert_eq!(schema["properties"]["answer"]["minLength"], 1);
+    }
+
+    #[test]
+    fn native_ollama_decoder_rejects_incomplete_and_ambiguous_generation() {
+        let valid = json!({"done":true,"done_reason":"stop","message":{"role":"assistant","content":"{\"actions\":[],\"answer\":\"391\",\"goal\":\"Answer\"}","tool_calls":null}});
+        let task = Uuid::new_v4();
+        assert!(
+            matches!(decode_ollama_response(&serde_json::to_vec(&valid).unwrap(), task), Ok(ModelTurn::Answer(answer)) if answer == "391")
+        );
+        for (key, value) in [
+            ("done", json!(false)),
+            ("done_reason", json!("length")),
+            ("error", json!("unavailable")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(decode_ollama_response(&serde_json::to_vec(&invalid).unwrap(), task).is_err());
+        }
+        let mut tool_call = valid;
+        tool_call["message"]["tool_calls"] = json!([{"function":{"name":"untyped_tool"}}]);
+        assert!(decode_ollama_response(&serde_json::to_vec(&tool_call).unwrap(), task).is_err());
+    }
+
+    #[test]
+    fn local_chat_endpoint_is_explicit_keyless_and_uses_only_available_tools() {
+        let provider = OpenAIResponsesProvider::configured(
+            SecretBytes::new(Vec::new()),
+            "Qwen/Qwen3.5-4B".into(),
+            "http://127.0.0.1:11434/v1/chat/completions",
+        )
+        .unwrap();
+        assert!(provider.descriptor().local);
+        assert_eq!(provider.data_destination().unwrap(), None);
+        let bytes = provider.data_release_payload(&context()).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["max_tokens"], 2048);
+        assert!(body.get("input").is_none());
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(
+            body["response_format"]["json_schema"]["schema"]["properties"]["actions"]["maxItems"],
+            0
+        );
+        assert!(
+            !body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Closed output schema")
+        );
+        assert!(
+            OpenAIResponsesProvider::configured(
+                SecretBytes::new(Vec::new()),
+                "model".into(),
+                "https://api.example.com/v1"
+            )
+            .is_err()
+        );
+        assert!(
+            responses_endpoint("http://127.0.0.1:8000/v1/responses")
+                .unwrap()
+                .path()
+                .ends_with("/v1/responses")
+        );
+    }
+
+    #[test]
+    fn chat_decoder_rejects_incomplete_and_ambiguous_output_without_an_alternate_parse() {
+        let task = Uuid::new_v4();
+        let answer = r#"{"goal":"Answer","answer":"Hello","actions":[]}"#;
+        let response = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":answer}}]});
+        assert!(
+            matches!(decode_chat_response(&serde_json::to_vec(&response).unwrap(), task), Ok(ModelTurn::Answer(text)) if text == "Hello")
+        );
+        for finish in ["length", "tool_calls", "content_filter"] {
+            let mut response = response.clone();
+            response["choices"][0]["finish_reason"] = json!(finish);
+            assert!(decode_chat_response(&serde_json::to_vec(&response).unwrap(), task).is_err());
+        }
+        let response =
+            json!({"choices":[response["choices"][0].clone(), response["choices"][0].clone()]});
+        assert!(decode_chat_response(&serde_json::to_vec(&response).unwrap(), task).is_err());
+    }
     use super::*;
     use crate::{
         contracts::{DataLabel, ToolResult, Verdict},
@@ -616,11 +965,150 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn keyless_chat_uses_one_exact_route_and_never_retries_a_failure() {
+        for case in ["answer", "http_error", "truncated"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let provider = OpenAIResponsesProvider::configured(
+                SecretBytes::new(Vec::new()),
+                "local/model".into(),
+                &format!("http://{address}/v1/chat/completions"),
+            )
+            .unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(position) =
+                        request.windows(4).position(|value| value == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                    assert!(request.len() < 16 * 1024);
+                };
+                let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+                assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                while request.len() < header_end + length {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+                assert_eq!(body["model"], "local/model");
+                assert_eq!(body["response_format"]["type"], "json_schema");
+                assert_eq!(body["max_tokens"], 2048);
+                assert!(body.get("input").is_none());
+                let answer = json!({"choices":[{"finish_reason":if case == "truncated" {"length"} else {"stop"},
+                    "message":{"role":"assistant","content":"{\"goal\":\"Answer\",\"answer\":\"Local fixture answer\",\"actions\":[]}"}}]});
+                let encoded = serde_json::to_vec(&answer).unwrap();
+                let status = if case == "http_error" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            encoded.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                stream.write_all(&encoded).await.unwrap();
+                drop(stream);
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err(),
+                    "A failed request must not cause a second endpoint/protocol attempt"
+                );
+            });
+            let result = provider.next_turn(context()).await;
+            if case == "answer" {
+                assert!(
+                    matches!(result, Ok(ModelTurn::Answer(answer)) if answer == "Local fixture answer")
+                );
+            } else if case == "http_error" {
+                assert!(result.unwrap_err().to_string().contains("HTTP 404"));
+            } else {
+                assert!(result.is_err());
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn api_prompt_grounds_tool_arguments_without_repeated_internal_metadata() {
+        let provider = provider(responses_endpoint(DEFAULT_BASE_URL).unwrap());
+        let mut context = context();
+        context.planning.available_tools = crate::features::descriptors();
+        let old_prompt = crate::qwen_prompt::format_turn_prompt(&context).unwrap();
+        let old_body = serde_json::to_vec(&json!({
+            "model":"test-model", "input":[
+                {"role":"system","content":old_prompt.system_message},
+                {"role":"user","content":old_prompt.user_message}],
+            "text":{"format":{"type":"json_schema","name":"sage_planner_turn","strict":true,"schema":old_prompt.output_schema}},
+            "max_output_tokens":8192,"store":false,
+        })).unwrap();
+        let bytes = provider.data_release_payload(&context).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let user: Value =
+            serde_json::from_str(body["input"][1]["content"].as_str().unwrap()).unwrap();
+        assert!(
+            user["available_tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["input_schema"].is_object()
+                    && tool.get("version").is_none()
+                    && tool.get("output_schema").is_none())
+        );
+        assert!(
+            !body["input"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Closed output schema")
+        );
+        println!(
+            "Same {} tools and context: previous duplicated request={} bytes; compact grounded request={} bytes",
+            context.planning.available_tools.len(),
+            old_body.len(),
+            bytes.len()
+        );
+        context
+            .planning
+            .available_tools
+            .retain(|tool| tool.name == "read_file");
+        let filtered: Value =
+            serde_json::from_slice(&provider.data_release_payload(&context).unwrap()).unwrap();
+        let schema = filtered["text"]["format"]["schema"].to_string();
+        assert!(schema.contains("read_file"));
+        assert!(!schema.contains("write_file"));
+        assert!(!schema.contains("open_application"));
+    }
+
     #[test]
     fn request_configuration_rejects_invalid_keys_and_model_names() {
         assert!(validate_api_key(b"bad\r\nkey").is_err());
         assert!(validate_api_key(&vec![b'a'; MAX_API_KEY_BYTES + 1]).is_err());
-        assert!(validate_model_id("model/route").is_err());
+        assert!(validate_model_id("model/route").is_ok());
         assert!(validate_model_id(&"m".repeat(MAX_MODEL_ID_BYTES + 1)).is_err());
     }
 }

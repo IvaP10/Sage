@@ -8,6 +8,59 @@
 
 use std::io;
 
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessMemorySnapshot {
+    pub resident_bytes: u64,
+    pub physical_footprint_bytes: u64,
+    pub process_start_ticks: u64,
+}
+
+/// Charged process memory, read independently by its supervising broker.
+/// None means the process has already exited; other errors fail closed.
+#[cfg(target_os = "macos")]
+pub fn process_memory_snapshot(process_id: u32) -> io::Result<Option<ProcessMemorySnapshot>> {
+    let pid = i32::try_from(process_id)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process identity"))?;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: RUSAGE_INFO_V2 writes exactly libc's SDK-defined v2 record.
+    // The PID belongs to the caller's supervised child or the caller itself.
+    let result =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, usage.as_mut_ptr().cast()) };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: The successful call above initialized the complete v2 record.
+    let usage = unsafe { usage.assume_init() };
+    Ok(Some(ProcessMemorySnapshot {
+        resident_bytes: usage.ri_resident_size,
+        physical_footprint_bytes: usage.ri_phys_footprint,
+        process_start_ticks: usage.ri_proc_start_abstime,
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_memory_snapshot(_process_id: u32) -> io::Result<Option<ProcessMemorySnapshot>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process memory accounting is unavailable",
+    ))
+}
+
+/// Virtual mappings include large OS/allocator reservations on macOS. Workers
+/// must add a bounded growth allowance rather than cap total mappings at a
+/// value below their startup footprint.
+#[cfg(target_os = "macos")]
+pub fn current_virtual_size_bytes() -> io::Result<u64> {
+    platform::current_virtual_size_bytes()
+}
+
 /// Return bytes currently available for another Sage workload.
 ///
 /// On macOS this is the minimum of the current task's remaining dirty-memory
@@ -363,6 +416,14 @@ mod platform {
     }
 
     fn task_memory_limit_remaining() -> io::Result<u64> {
+        task_memory_info().map(|info| info.limit_bytes_remaining)
+    }
+
+    pub(super) fn current_virtual_size_bytes() -> io::Result<u64> {
+        task_memory_info().map(|info| info.virtual_size)
+    }
+
+    fn task_memory_info() -> io::Result<TaskVmInfoRev4> {
         const REV4_BYTES: usize = 344;
         if size_of::<TaskVmInfoRev4>() != REV4_BYTES {
             return Err(io::Error::new(
@@ -427,7 +488,7 @@ mod platform {
         }
 
         // Copy the packed field by value; do not create an unaligned reference.
-        Ok(info.limit_bytes_remaining)
+        Ok(info)
     }
 
     struct HostPort(u32);
@@ -751,6 +812,24 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_memory_accounting_is_bound_to_live_kernel_identity() {
+        let memory = super::process_memory_snapshot(std::process::id())
+            .unwrap()
+            .unwrap();
+        assert!(memory.resident_bytes > 0);
+        assert!(memory.physical_footprint_bytes > 0);
+        assert!(memory.process_start_ticks > 0);
+        assert!(super::current_virtual_size_bytes().unwrap() >= memory.resident_bytes);
+        assert!(super::process_memory_snapshot(0).is_err());
+        assert!(
+            super::process_memory_snapshot(i32::MAX as u32)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn native_probe_returns_a_nonzero_snapshot() {
         assert!(super::available_bytes().expect("native memory probe") > 0);

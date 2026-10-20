@@ -1,0 +1,91 @@
+{
+  "artifact_directory": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections",
+  "base_commit": "4237122d3a9255b635dafe8241dbc8c67e862fc3",
+  "binary_sha256": {
+    "app": "61e78e9df2ba3aa001e43be5cc53620d332478b14295ae38c7efffae262916a2",
+    "core": "80c3603659198752649b27efb1a4d4f37ce9685064cef929ec8f7171d0c052af",
+    "document_worker": "185bd045f32b649a7d56a4f0d204bc8e56def9b889326180bc44fd95303526af"
+  },
+  "checks": {
+    "debug_package_deep_strict_signature": "passed",
+    "format_and_patch_whitespace": "passed",
+    "macos_sdk_26_5_native_build": "passed",
+    "native_contracts_and_contrast": "passed",
+    "new_model_configuration_cases_passed": 19,
+    "new_protocol_redaction_cases_passed": 1,
+    "optional_qwen35_worker_generate_source_check": "passed; no model admission or generation",
+    "repository_check": "passed",
+    "strict_workspace_all_target_clippy": "passed",
+    "unfinished_release_gates": 22,
+    "workspace_tests": {
+      "failed": 0,
+      "ignored": 53,
+      "passed": 683
+    }
+  },
+  "log_sha256": {
+    "clippy": "7358da5e04b78eb10905348f2b8e07e912e4fd43217c537b15c01f64f1dcb821",
+    "codesign": "33b985da1ed09eefb10703051ca43f8e6d23a6a087e197b8666423615d33c564",
+    "macos-build": "5cc985326e21b866e70c3cd6b7eac667361806a1e0517673e738fe4dbff3536a",
+    "native-checks": "4da064d2c371eb22dc5f7f4825e41f27e389b6a61475a17ae96766fd31510184",
+    "package": "028c809208ea90967d8f8e55f4abca3aa99fed891b3ae7b203a375924ec94084",
+    "release-gates": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa",
+    "repository-check": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634",
+    "worker-feature-check": "5347a9f3fccff37e90ffcf29ba59adc8d025457497cf498a38425eec15e9a22b",
+    "workspace-tests": "131121b97d571b01d78c57af01323c964afe4eabec09a8a241f13f75a5c08acf"
+  },
+  "logs": {
+    "clippy": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/clippy.log",
+    "codesign": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/codesign.log",
+    "macos-build": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/macos-build.log",
+    "native-checks": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/native-checks.log",
+    "package": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/package.log",
+    "release-gates": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/release-gates.log",
+    "repository-check": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/repository-check.log",
+    "worker-feature-check": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/worker-feature-check.log",
+    "workspace-tests": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-connections/workspace-tests.log"
+  },
+  "native_acceptance": {
+    "blocker": "Computer use reports Mac locked; existing unlock request remains pending",
+    "live_service_account_or_model_quality_exercised": false,
+    "model_settings_window_exercised": false,
+    "new_live_keychain_save_removal_exercised": false
+  },
+  "package": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/packages/macos/arm64/development/Sage Development.app",
+  "platform": "macOS arm64 only",
+  "recorded_at_utc": "2026-10-17T07:21:43.192476+00:00",
+  "signing": "ad hoc; not notarized",
+  "source_checkout_kib_including_git": 35788,
+  "source_sha256": {
+    "Cargo.lock": "2649e2f0dc6176ea605e243da3752e451cec0b3323e23aa50c53efef6dd410f7",
+    "README.md": "191cbd1e7df5e09862d6665aa225432f9d961a848c7053f30d381270a16a6871",
+    "apps/macos/Sources/SageMac/AppModel.swift": "8279deafc6df561a59b9da37d7324baa15d5b50559f48167b44d7b3492ca6a4b",
+    "apps/macos/Sources/SageMac/Generated/sage/ipc/v2/sage.pb.swift": "3fb4d4ed93255dcdbf8d53e935f8ca52a203f57f6bb44366ade265fd82744212",
+    "apps/macos/Sources/SageMac/MainView.swift": "0b22fa5a513204942cececb297ae9f5577d6fb12a443f04fa45203b8f5042f89",
+    "apps/macos/Sources/SageMac/ModelConnectionsSettings.swift": "7c4266312b33e04bcdc1331d7bf81e1a1db5138f4955c13904fe6bc3705df7e5",
+    "apps/macos/Sources/SageMac/SageCoreClient.swift": "6127b825749b24f6d2b0320332596321e6da99d90889b17ae41fdf10ed17762c",
+    "apps/macos/Sources/SageMac/SageRuntimePaths.swift": "a01b75ce680d67cc5bd17cf0637cbbb0910387d00ab4dee24cafa4369e04c828",
+    "apps/macos/Sources/SageMac/SettingsView.swift": "b897120916bd530c383713370e353878f4ec9a7d75a363f755afb4040d9e1e01",
+    "crates/sage-core/src/engine.rs": "5fa3688c4945ba91160a791515564805ac6c4619ef1bab727a2d2d035f1603ef",
+    "crates/sage-core/src/ipc/codec.rs": "141aa5885513fba3ac459a5040ec0e87e76ccd90098cf0bc11b9b602641809da",
+    "crates/sage-core/src/ipc/server.rs": "4a9664d5cefdf4c4548d6b82921bb6cc948848f6fa16f185dd79f0679d1df696",
+    "crates/sage-core/src/lib.rs": "02aac1a265f5aead9b9350e36c630e8cb25e75ae84d664fdf2784639e8db7021",
+    "crates/sage-core/src/model_configuration.rs": "f85f4b7933c3288cc216cb44908ac43a5118cd6eb5811ebe426ea9eeff5ce549",
+    "crates/sage-core/src/openai_provider.rs": "d75cd85d384953082ccfc56f61034dd5efd01356d741dd60683ada2f770f4c44",
+    "crates/sage-core/src/storage.rs": "1d8d633be7dc9ef7b6e6726b658730b44bae7f40b936bce8043befc5ef7a1ce3",
+    "crates/sage-protocol/Cargo.toml": "a4fc4698fb1342c2797d189ce87829e624d5b8bafd8dba9dc33de5446594277c",
+    "crates/sage-protocol/build.rs": "ca586a61b6bad049abe500e77f9ca43886a674e9dac9eb3d2ec25f7162e63645",
+    "crates/sage-protocol/src/lib.rs": "070a12121459f44340df8c31d9f72aa84d51a5391edbb2a042c055d0d8a2cacd",
+    "docs/architecture.md": "e66c4211633deb3efe01d0e7fe1d7679016b2428821f7aef8e0c1c6dbeeadaf0",
+    "docs/model_setup.md": "c98bbe66d17ed89d96b9f628cf3b59cc6c40b327c19f88185439c744ae8a262b",
+    "docs/v3/implementation-ledger.md": "a24dd7823c59d18b6fd450673f5617e7f4aa27c08a622e9d85d66f76d7b5c4a3",
+    "proto/sage/ipc/v2/sage.proto": "55a7486fdde34b22656cc44f7d938e1bf892a7ccdd0b68acb1b3c782f69ab155",
+    "scripts/runtime-paths-smoke.swift": "58d0fe5eecfdd9232649436eac6ba3fb702136c56f0aedddd70db810caaa167b"
+  },
+  "source_state": "dirty main checkout; exact relevant file hashes below",
+  "versions": {
+    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05) (Homebrew)",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18) (Homebrew)",
+    "swift": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)\nTarget: arm64-apple-macosx27.0.0"
+  }
+}

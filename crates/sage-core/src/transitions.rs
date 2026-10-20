@@ -42,6 +42,7 @@ impl VerifiedAction {
         observation: &Observation,
         mode: VerificationMode,
     ) -> CoreResult<Self> {
+        let output_label = crate::plan_bindings::output_label(current, proposal)?;
         let mut task = current.clone();
         if !task.action_is_current(proposal.id) {
             return Err(CoreError::Cancelled);
@@ -108,7 +109,7 @@ impl VerifiedAction {
             verdict: Verdict::Confirmed,
             summary: summary.clone(),
             output,
-            label: DataLabel::private(task.id, proposal.id.to_string()),
+            label: output_label,
             observed_at: observation.observed_at,
         });
         task.touch();
@@ -830,15 +831,18 @@ fn retain_output(input: &Value) -> CoreResult<(Value, Option<Artifact>)> {
         id: Uuid::new_v4(),
         bytes,
     };
+    let artifact_sha256 = format!("{:x}", Sha256::digest(&artifact.bytes));
     let text = String::from_utf8_lossy(&artifact.bytes);
     if input.get("bytes_base64").is_some() {
-        output = json!({"bytes":artifact.bytes.len(),"sha256":format!("{:x}",Sha256::digest(&artifact.bytes))});
+        output = json!({"bytes":artifact.bytes.len(),"sha256":artifact_sha256});
     }
     output["text"] = json!(redact_for_persistence(
         &text.chars().take(8000).collect::<String>()
     ));
     output["truncated"] = json!(text.chars().count() > 8000);
     output["artifact_ref"] = json!(artifact.id);
+    output["artifact_sha256"] = json!(artifact_sha256);
+    output["artifact_bytes"] = json!(artifact.bytes.len());
     Ok((output, Some(artifact)))
 }
 

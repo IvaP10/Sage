@@ -1,5 +1,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod heap_budget;
+#[global_allocator]
+static ALLOCATOR: heap_budget::BoundedAllocator =
+    heap_budget::BoundedAllocator::new(heap_budget::MAX_HEAP_BYTES);
+
 use std::io::{self, Cursor, Read, Write};
 
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
@@ -59,6 +64,7 @@ struct DocumentExtraction {
     format: DocumentFormat,
     source_sha256: String,
     complete: bool,
+    ocr_pages: Vec<u32>,
     sections: Vec<DocumentSection>,
 }
 
@@ -67,20 +73,44 @@ struct DocumentExtraction {
 struct DocumentSection {
     location: String,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<DocumentRegion>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentRegion {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
 }
 
 struct ExtractedSections {
     sections: Vec<DocumentSection>,
+    ocr_pages: Vec<u32>,
     text_bytes: usize,
     complete: bool,
 }
 
 fn main() {
-    if let Err(error) = apply_resource_limits().and_then(|()| run()) {
+    if let Err(error) = apply_resource_limits().and_then(|()| {
+        #[cfg(all(target_os = "macos", feature = "sandbox-probe"))]
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|argument| argument == "--sandbox-probe")
+        {
+            return sandbox_probe::run();
+        }
+        run()
+    }) {
         eprintln!("sage-document-worker: {error}");
         std::process::exit(2);
     }
 }
+
+#[cfg(all(target_os = "macos", feature = "sandbox-probe"))]
+mod sandbox_probe;
 
 fn run() -> io::Result<()> {
     if std::env::args_os().len() != 1 {
@@ -172,6 +202,7 @@ fn write_response(nonce: &[u8; 32], status: u8, payload: &[u8]) -> io::Result<()
 fn extract(format: DocumentFormat, source: &[u8]) -> Result<DocumentExtraction, String> {
     let mut result = ExtractedSections {
         sections: Vec::new(),
+        ocr_pages: Vec::new(),
         text_bytes: 0,
         complete: true,
     };
@@ -185,7 +216,7 @@ fn extract(format: DocumentFormat, source: &[u8]) -> Result<DocumentExtraction, 
         | DocumentFormat::Xlsm
         | DocumentFormat::Ods => extract_spreadsheet(source, format, &mut result)?,
     }
-    if result.sections.is_empty() {
+    if result.sections.is_empty() && result.ocr_pages.is_empty() {
         result.complete = false;
     }
     Ok(DocumentExtraction {
@@ -193,6 +224,7 @@ fn extract(format: DocumentFormat, source: &[u8]) -> Result<DocumentExtraction, 
         format,
         source_sha256: format!("{:x}", Sha256::digest(source)),
         complete: result.complete,
+        ocr_pages: result.ocr_pages,
         sections: result.sections,
     })
 }
@@ -207,6 +239,10 @@ fn extract_pdf(source: &[u8], result: &mut ExtractedSections) -> Result<(), Stri
         result.complete = false;
     }
     for (index, page) in pages.into_iter().take(MAX_PDF_PAGES).enumerate() {
+        if page.trim().is_empty() {
+            result.ocr_pages.push((index + 1) as u32);
+            continue;
+        }
         if !push_section(result, format!("page:{}", index + 1), &page) {
             break;
         }
@@ -353,7 +389,7 @@ fn checked_archive(source: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, String> {
     }
     let mut archive = ZipArchive::new(Cursor::new(source))
         .map_err(|_| "Office package directory is malformed".to_owned())?;
-    if archive.len() == 0 || archive.len() > MAX_ARCHIVE_ENTRIES {
+    if archive.is_empty() || archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err("Office package contains an unsupported number of entries".into());
     }
     let mut unique_names = std::collections::BTreeSet::new();
@@ -428,18 +464,18 @@ fn extract_ooxml_paragraphs(xml: &[u8]) -> Result<(Vec<String>, bool), String> {
                     current = Some(String::new());
                 } else if local_name == "t" && current.is_some() {
                     in_text = true;
-                } else if local_name == "tab" || local_name == "br" {
-                    if let Some(text) = current.as_mut() {
-                        append_bounded(text, " ", MAX_TEXT_BYTES);
-                    }
+                } else if (local_name == "tab" || local_name == "br")
+                    && let Some(text) = current.as_mut()
+                {
+                    append_bounded(text, " ", MAX_TEXT_BYTES);
                 }
             }
             Event::Empty(element) => {
                 let local_name = element.name().local_name().into_inner();
-                if local_name == "tab" || local_name == "br" {
-                    if let Some(text) = current.as_mut() {
-                        append_bounded(text, " ", MAX_TEXT_BYTES);
-                    }
+                if (local_name == "tab" || local_name == "br")
+                    && let Some(text) = current.as_mut()
+                {
+                    append_bounded(text, " ", MAX_TEXT_BYTES);
                 }
             }
             Event::Text(text) if in_text => {
@@ -473,16 +509,16 @@ fn extract_ooxml_paragraphs(xml: &[u8]) -> Result<(Vec<String>, bool), String> {
                 let local_name = element.name().local_name().into_inner();
                 if local_name == "t" {
                     in_text = false;
-                } else if local_name == "p" {
-                    if let Some(text) = current.take() {
-                        let text = text.trim().to_owned();
-                        if !text.is_empty() {
-                            if paragraphs.len() >= MAX_SEGMENTS {
-                                complete = false;
-                                break;
-                            }
-                            paragraphs.push(text);
+                } else if local_name == "p"
+                    && let Some(text) = current.take()
+                {
+                    let text = text.trim().to_owned();
+                    if !text.is_empty() {
+                        if paragraphs.len() >= MAX_SEGMENTS {
+                            complete = false;
+                            break;
                         }
+                        paragraphs.push(text);
                     }
                 }
             }
@@ -516,7 +552,11 @@ fn push_section(result: &mut ExtractedSections, location: String, text: &str) ->
         result.complete = false;
     }
     result.text_bytes = result.text_bytes.saturating_add(text.len());
-    result.sections.push(DocumentSection { location, text });
+    result.sections.push(DocumentSection {
+        location,
+        text,
+        region: None,
+    });
     if result.text_bytes >= MAX_TEXT_BYTES {
         result.complete = false;
         return false;
@@ -564,20 +604,47 @@ fn cell_reference(row: u32, column: u32) -> Option<String> {
 
 #[cfg(unix)]
 fn apply_resource_limits() -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let virtual_ceiling = sage_host_memory::current_virtual_size_bytes()?
+        .checked_add(512 * 1024 * 1024)
+        .ok_or_else(|| io::Error::other("document virtual memory budget overflow"))?;
+    #[cfg(not(target_os = "macos"))]
+    let virtual_ceiling = 512 * 1024 * 1024;
     let memory = libc::rlimit {
-        rlim_cur: (512_u64 * 1024 * 1024) as libc::rlim_t,
-        rlim_max: (512_u64 * 1024 * 1024) as libc::rlim_t,
+        rlim_cur: virtual_ceiling as libc::rlim_t,
+        rlim_max: virtual_ceiling as libc::rlim_t,
     };
     let cpu = libc::rlimit {
         rlim_cur: 12,
         rlim_max: 15,
     };
-    // SAFETY: Both limits only lower this short-lived worker's own resource ceilings.
-    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &memory) } != 0 {
+    lower_limit(libc::RLIMIT_AS, memory)?;
+    lower_limit(libc::RLIMIT_CPU, cpu)?;
+    // The parser never needs subprocesses. This limit applies to this worker's
+    // attempts to fork, without reducing the broker's process limit.
+    lower_limit(
+        libc::RLIMIT_NPROC,
+        libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lower_limit(resource: libc::c_int, mut limit: libc::rlimit) -> io::Result<()> {
+    let mut inherited = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: The current process writes one rlimit into a valid buffer.
+    if unsafe { libc::getrlimit(resource, inherited.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: The values are small positive CPU-second limits for this process only.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CPU, &cpu) } != 0 {
+    // SAFETY: getrlimit initialized this record.
+    let inherited = unsafe { inherited.assume_init() };
+    limit.rlim_max = limit.rlim_max.min(inherited.rlim_max);
+    limit.rlim_cur = limit.rlim_cur.min(inherited.rlim_cur).min(limit.rlim_max);
+    // SAFETY: This only lowers the current worker's own limits.
+    if unsafe { libc::setrlimit(resource, &limit) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -704,6 +771,7 @@ mod tests {
 
         let mut result = ExtractedSections {
             sections: Vec::new(),
+            ocr_pages: Vec::new(),
             text_bytes: 0,
             complete: true,
         };

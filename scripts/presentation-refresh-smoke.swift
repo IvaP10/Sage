@@ -3,6 +3,16 @@ import Foundation
 @main
 struct PresentationRefreshSmoke {
     @MainActor static func main() async throws {
+        for kind in ["task_started", "task_status_changed", "plan_generated", "action_proposed",
+                     "policy_denied", "approval_resolved", "action_started", "action_succeeded",
+                     "action_failed", "verification_failed", "replanning_started", "undo_changed",
+                     "sandbox_terminated", "model_disconnected"] {
+            precondition(TaskPresentationInvalidation.requiresSnapshot(kind: kind, hasKnownTask: true))
+        }
+        for kind in ["model_response", "reference_context", "observation_received", "notification", "unknown"] {
+            precondition(!TaskPresentationInvalidation.requiresSnapshot(kind: kind, hasKnownTask: true))
+            precondition(TaskPresentationInvalidation.requiresSnapshot(kind: kind, hasKnownTask: false))
+        }
         var sends = 0
         var failures = 0
         let refresh = PresentationRefreshCoordinator(delay: .milliseconds(10), timeout: .milliseconds(120), send: {

@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Fingerprint runtime sources and record the binaries of one finished package."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+
+def runtime_sources(root):
+    files = {root / "Cargo.toml", root / "Cargo.lock", root / "apps/macos/Package.swift"}
+    for directory in ["crates", "proto", "apps/macos/Sources", "integrations/browser", "assets"]:
+        files.update(path for path in (root / directory).rglob("*") if path.is_file())
+    files.update(path for path in (root / "apps/macos").glob("*") if path.suffix in [".plist", ".entitlements"])
+    files.update(root / "scripts" / name for name in ["package-macos.sh", "check-macos-signing.sh", "with-build-cache.sh", "install-browser-host.py", "build-provenance.py"])
+    return sorted(path for path in files if path.is_file() and "__pycache__" not in path.parts)
+
+
+def fingerprint(root):
+    digest = hashlib.sha256()
+    for path in runtime_sources(root):
+        relative = str(path.relative_to(root)).encode()
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-id", action="store_true")
+    parser.add_argument("--package", type=Path)
+    parser.add_argument("--expected-source-id")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    source = fingerprint(root)
+    if args.expected_source_id and args.expected_source_id != source:
+        parser.error("Runtime source changed during packaging; build again from one source state")
+    if args.source_id:
+        print(source)
+        return
+    if not args.package:
+        parser.error("Specify --source-id or --package")
+    package = args.package.resolve(strict=True)
+    binaries = sorted(path for path in (package / "Contents").rglob("*") if path.is_file()
+                      and (path.parent.name == "MacOS" or path.name in ["sage-core", "sage-browser-worker"]))
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root))
+    print(json.dumps({"source_id": source, "commit": commit, "dirty": dirty,
+                      "application": str(package), "binaries": {
+                          str(path.relative_to(package)): hashlib.sha256(path.read_bytes()).hexdigest()
+                          for path in binaries}}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

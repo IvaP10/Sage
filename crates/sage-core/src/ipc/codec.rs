@@ -11,13 +11,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> CoreResult<Fram
             "frame length {length} is outside the accepted range"
         )));
     }
-    let mut bytes = vec![0_u8; length];
+    let mut bytes = zeroize::Zeroizing::new(vec![0_u8; length]);
     reader.read_exact(&mut bytes).await?;
     Frame::decode(bytes.as_slice()).map_err(|error| CoreError::Protocol(error.to_string()))
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> CoreResult<()> {
-    let bytes = frame.encode_to_vec();
+    let bytes = zeroize::Zeroizing::new(frame.encode_to_vec());
     if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
         return Err(CoreError::Protocol(
             "encoded frame is outside the accepted size range".into(),

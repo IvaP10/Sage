@@ -1,0 +1,249 @@
+{
+  "artifacts": {
+    "check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/check.log",
+      "sha256": "1e3bf2a8f5b05ea9b3390b1a736a289a7ae92fcd33652d70444f3d43dd72cdd9"
+    },
+    "clippy-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/clippy-final.log",
+      "sha256": "74050ae39ea02370cbff224f3ebb071b72dbbdcb0ef69943b3fbeb43c97c41de"
+    },
+    "clippy-review-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/clippy-review-final.log",
+      "sha256": "780242a51a22100d3a163b0df42a08861eeec4f00783a993f1a6dab2130f04d5"
+    },
+    "clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/clippy.log",
+      "sha256": "40dfbf678e96f639eec7a0ed96dd3346298a66189763ca4a9c0a6598825e3c20"
+    },
+    "core-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/core-tests.log",
+      "sha256": "a365c63764532a37e11997c66a55a57fc16bef6a7c359587213007eeb93e4bfe"
+    },
+    "diff-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/diff-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "fmt-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/fmt-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "integration-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/integration-final.log",
+      "sha256": "d80df2fa2e1e46e56c3094e0f87758f8540ec7b66065012ed071782e96f7d3a3"
+    },
+    "integration-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/integration-rerun.log",
+      "sha256": "ce6852693e2eb98a4cf3557f008123740bd2aa56c97332b0737597278024d8c6"
+    },
+    "integration-review-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/integration-review-rerun.log",
+      "sha256": "8afd4a515125f6250f8e1a46fc8065431c1daea1e238dbcd225f90c32f9df795"
+    },
+    "integration-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/integration-tests.log",
+      "sha256": "5c46d519f1d56dfc9503829eb98f3651e38fd238cb66a0129a79046bea26fc46"
+    },
+    "native-check-boundary.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/native-check-boundary.txt",
+      "sha256": "6d283b5f9bec66fe5292fda360295b726218fcb8b0e639b53422a94813fe47d4"
+    },
+    "optional-clippy-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/optional-clippy-final.log",
+      "sha256": "e12b53aaa5586f925adc6a1ab1b8cbb70d4a66fd9b7d75049f7c80c450ef8982"
+    },
+    "optional-clippy-review-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/optional-clippy-review-final.log",
+      "sha256": "4c6b6eec77ded3af86d6d1371347af13edac29877989b91be0a88898d39e3449"
+    },
+    "optional-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/optional-clippy.log",
+      "sha256": "4386747f377f94cd5396eafa90056198d7920a775dbc626aa2e993a405ec9ef9"
+    },
+    "optional-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/optional-final.log",
+      "sha256": "4a61eaa56094bf68e31a8f36e93e5fc64c98d65be2a68c75937cc8dd07350c9b"
+    },
+    "optional-preview-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/optional-preview-final.log",
+      "sha256": "f5a7776169b3509e5718eae7f00ed6945fb92133aa7201b8fe11256b49bb9e7a"
+    },
+    "optional-review-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/optional-review-final.log",
+      "sha256": "77113eab5ab254a0ca0c15a8e1d3336f2ffbbd1ed2ddbc7efcb271f49c6e6fed"
+    },
+    "optional-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/optional-tests.log",
+      "sha256": "f4fa7330ccc18daeef5808705fcd4f4a170248c67cbdae0462c157bad4238124"
+    },
+    "package-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package-final.log",
+      "sha256": "f6080beaf1b10ce934d509590d2781a1b31730f226b7f073c9b7f6c5908b60ef"
+    },
+    "package-review-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package-review-final.log",
+      "sha256": "0b37080a5b2107882e11f651eb0cb5f45d72e70a55c5cb03c2e6ce5ebbc5ccf8"
+    },
+    "package.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package.log",
+      "sha256": "8eb090a7031700ca4c91fe4bee76a31502fffd258cde7af7c8f05aa0007440fe"
+    },
+    "release-gates-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/release-gates-final.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "repository-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/repository-final.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "unit-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/unit-tests.log",
+      "sha256": "f558061fb0e1bb10e5bf3feea221855b55eb2ce650a8b2628dc0a0cff1d38c89"
+    },
+    "workspace-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/workspace-final.log",
+      "sha256": "d90b3c1b068aed0f3bca8c3a1aad411d35ef925061190e3764ccfc2dbe65d982"
+    },
+    "workspace-preview-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/workspace-preview-final.log",
+      "sha256": "b2fd43b09bfce8aac69b09b172447573c01e87887cd92d2d39b24d6394f45f19"
+    },
+    "workspace-review-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/workspace-review-final.log",
+      "sha256": "f097f71817a18b7ed6c0d48d973cc411584188468c8b554a295787a22f26a65f"
+    },
+    "workspace-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/workspace-tests.log",
+      "sha256": "5b8248af3f7fb9a473a0a894b954b867de492cc0a5be6dc08e06367030b3c8fd"
+    }
+  },
+  "base_commit": "4237122d3a9255b635dafe8241dbc8c67e862fc3",
+  "binary_sha256": {
+    "app": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package/Sage Development.app/Contents/MacOS/Sage",
+      "sha256": "173116b3bb3a261524c2ae492290d1c204b36d938e34a4def7559b2881a57660"
+    },
+    "browser_worker": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package/Sage Development.app/Contents/Helpers/sage-browser-worker",
+      "sha256": "eb984dc859b0f96cffb7dc641f36e6e0d0902f7d175e24022ac7df68c4d36678"
+    },
+    "core": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package/Sage Development.app/Contents/Helpers/sage-core",
+      "sha256": "9abc96e94026c31e152e41b171558b9fe5e44050d82628f9fe36fcfd0e722a59"
+    },
+    "document_worker": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package/Sage Development.app/Contents/Helpers/SageDocumentWorker.app/Contents/MacOS/sage-document-worker",
+      "sha256": "185bd045f32b649a7d56a4f0d204bc8e56def9b889326180bc44fd95303526af"
+    },
+    "inference_worker": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package/Sage Development.app/Contents/Helpers/SageInferenceWorker.app/Contents/MacOS/sage-inference-worker",
+      "sha256": "f6042478befc1accc25f0192c171ebc51444aba673060be2de9331bd3091bd01"
+    }
+  },
+  "checks": {
+    "deep_strict_ad_hoc_signature_verification": "passed",
+    "format_patch_whitespace_repository": "passed",
+    "optional_core_tests": {
+      "failed": 0,
+      "ignored": 9,
+      "passed": 494
+    },
+    "sdk_26_5_development_package": "passed",
+    "strict_optional_core_all_target_clippy": "passed",
+    "strict_workspace_all_target_clippy": "passed",
+    "suites_overlap": true,
+    "unfinished_release_gates": 22,
+    "workspace_all_target_tests": {
+      "failed": 0,
+      "ignored": 53,
+      "passed": 732
+    }
+  },
+  "commands": {
+    "guards": [
+      "./scripts/with-build-cache.sh cargo fmt --all -- --check",
+      "git diff --check",
+      "./scripts/check-repository.sh",
+      "python3 scripts/check-v2-release.py"
+    ],
+    "optional": "CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only ./scripts/with-build-cache.sh cargo test -p sage-core --features qwen35-worker-generate,qwen35-evaluation --locked --offline -- --test-threads=4",
+    "optional_clippy": "CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only ./scripts/with-build-cache.sh cargo clippy -p sage-core --all-targets --features qwen35-worker-generate,qwen35-evaluation --locked --offline -- -D warnings",
+    "package": "CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only SAGE_MACOS_CONFIGURATION=debug SAGE_MACOS_PACKAGE_FORMAT=app SAGE_MACOS_SWIFT_BUILD_SYSTEM=native SAGE_MACOS_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk SAGE_MACOS_OUTPUT_ROOT=/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package ./scripts/package-macos.sh",
+    "workspace": "CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only ./scripts/with-build-cache.sh cargo test --workspace --all-targets --locked --offline -- --test-threads=4",
+    "workspace_clippy": "CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only ./scripts/with-build-cache.sh cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
+  },
+  "evidence_type": "development checkpoint; not a release-gate proof",
+  "final_logs": {
+    "optional": "optional-review-final.log",
+    "optional_clippy": "optional-clippy-review-final.log",
+    "package": "package-review-final.log",
+    "workspace": "workspace-review-final.log",
+    "workspace_clippy": "clippy-review-final.log"
+  },
+  "functional_fixture": {
+    "additional_model_calls_for_reviewed_replay": 0,
+    "cases": [
+      "success",
+      "denied approval",
+      "artifact removed during approval",
+      "artifact expired during approval",
+      "result lineage changed during approval"
+    ],
+    "encrypted_store_reopen_preserved_binding": true,
+    "guarded_undo_restored_previous_report": true,
+    "intermediate_model_calls_between_reads_and_write": 0,
+    "invalid_source_result_owner_label_cases": 14,
+    "model_calls_for_first_plan_and_answer": 2,
+    "native_gui_used_for_this_plan": false,
+    "prefix_decoder_part_counts": [
+      1,
+      32
+    ],
+    "real_provider_used": false,
+    "reviewed_workflow_replayed_changed_input": true,
+    "skill_review_preview": "literal text and source-step numbers in content order, prerequisites displayed first",
+    "skill_review_through_workflow_command": true,
+    "truncated_chat_preview_not_used_as_full_input": true,
+    "verified_steps_per_successful_plan": 4
+  },
+  "limitations": [
+    "Full redesign and all 22 release gates remain open.",
+    "Real-file Core fixtures use an in-process planner; no real model or provider acceptance.",
+    "No end-to-end wall-time latency benchmark or report-quality claim.",
+    "Sources are complete read_file/fetch_public text only; no general scalar/path binding, transformations or conditional ordinary plan.",
+    "File fixture uses UTF-8 files; this does not newly qualify real PDF/Office parsing or public network execution.",
+    "New package has not been launched; native acceptance is pending OS access."
+  ],
+  "native_acceptance": {
+    "desktop_state": "computer-use tool reports Mac locked",
+    "keychain_operation_performed": false,
+    "new_package_launched": false,
+    "os_permission_changed_by_agent": false,
+    "owned_native_control_fixture": "still pending user OS access",
+    "running_app_replaced": false
+  },
+  "package": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/plan-content-bindings/package/Sage Development.app",
+  "platform": "macOS arm64 only",
+  "recorded_at_utc": "2026-10-18T11:08:48.894388+00:00",
+  "signing": "ad hoc; not notarized",
+  "source_checkout_kib_including_git": 39832,
+  "source_digest": "f1521ef85da3a0d7687c8a8e640f185bbb7b634966b2fad523aa7825eeca4926",
+  "source_sha256": {
+    "README.md": "594e49aee70ae8dd909541b607ee4134ce33689dc8cb8d7ddabe5f0167b41df3",
+    "crates/sage-core/src/compiler.rs": "7a4d6f5fd389e3d5afae2cccb8554af195c5c19849b56927e858cbc8785cb0c6",
+    "crates/sage-core/src/contracts.rs": "5eac72f264778699b5af98b7f5c186b4a59fd5d63c9d1b81b1abfbffd25fa7f8",
+    "crates/sage-core/src/domain/action.rs": "c985c81c78dc6855c0b9d8bd9896e022ea5266ca4bff319a2bd548d0525bca66",
+    "crates/sage-core/src/engine.rs": "79d9acda7b6b020757a7b42713b729aea05fb942c597dd31eaf3d2c194e4da27",
+    "crates/sage-core/src/features.rs": "e21e7cb404f83a166c6c3603842305eab1ee909ab6fc94f8651957556fe1c2cf",
+    "crates/sage-core/src/lib.rs": "9aaccc5d64aa9a7321d458fd2616cfb930fbd88177e9ff36f96d42e255ea0a39",
+    "crates/sage-core/src/model.rs": "77a4859f35dea42137132437306f5d2f622ac006b5840756e2e57b7e8ea776b0",
+    "crates/sage-core/src/plan_bindings.rs": "5d156c5762a4d18438aa9a79da668363a8dcf02d2c9145e519de4f288fa76939",
+    "crates/sage-core/src/qwen_prompt.rs": "ad904c3615fbf7902c3c5356230651cf6190cfa2dbb32bd16bb77160025b3cc7",
+    "crates/sage-core/src/transitions.rs": "82db55b3f437bf1bac7118392db0b311869c4c390369fd4970f2f5d844934843",
+    "crates/sage-core/src/workflows.rs": "4b3371c755c49c76fda2fc8a57a599ec64a931454f5569e791c50dadd3faa86d",
+    "docs/architecture.md": "eea65e65089ac39cffd95b2d3a7936746d9e2c6fc61cb09e1ad4e79719e387cb",
+    "docs/model_setup.md": "646c6389a2f6498d1976517360e162a60f0cec085d6c8a510a55e9723b793d7a",
+    "docs/v3/implementation-ledger.md": "21703ebec5c37a0a5f41aa958e075203f511523cfde23943f818295a14915ae5"
+  },
+  "source_state": "dirty main; accumulated authorized changes retained; no commit or push"
+}

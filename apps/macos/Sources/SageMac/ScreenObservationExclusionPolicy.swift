@@ -32,7 +32,7 @@ enum ScreenObservationExclusionPolicy {
     }
 
     private static func normalize(_ value: String) -> String? {
-        var identifier = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let identifier = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !identifier.isEmpty,
               identifier.utf8.count <= 255,
               identifier.unicodeScalars.allSatisfy({ scalar in

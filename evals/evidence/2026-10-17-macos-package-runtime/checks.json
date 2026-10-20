@@ -1,0 +1,17 @@
+{
+  "macos_package": "ad-hoc signature verified",
+  "native_contracts_and_theme_contrast": "passed",
+  "probe_feature_clippy": "passed with -D warnings",
+  "release_gates_pending": 22,
+  "versions": {
+    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05) (Homebrew)",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18) (Homebrew)",
+    "swift": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)\nTarget: arm64-apple-macosx27.0.0"
+  },
+  "workspace_all_target_clippy": "passed with -D warnings",
+  "workspace_tests": {
+    "failed": 0,
+    "ignored": 53,
+    "passed": 663
+  }
+}

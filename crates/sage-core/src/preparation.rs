@@ -112,7 +112,8 @@ impl SageCore {
             .steps
             .iter()
             .filter_map(|step| match &step.action {
-                crate::domain::Action::OpenApplication { application } => {
+                crate::domain::Action::OpenApplication { application }
+                | crate::domain::Action::OpenBrowserTab { application, .. } => {
                     Some(application.as_str())
                 }
                 _ => None,

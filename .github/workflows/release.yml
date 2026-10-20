@@ -42,7 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b4f984c1e7daae8e175614de3e73a8411a20333c # 1.89.0
       - name: Install protobuf compiler
         run: brew install protobuf
-      - name: Package unsigned preview
+      - name: Package signed preview
         env:
           SAGE_MACOS_ARCH: ${{ matrix.architecture }}
           SAGE_MACOS_SIGN_IDENTITY: ${{ secrets.SAGE_MACOS_SIGN_IDENTITY }}
@@ -81,6 +81,8 @@ jobs:
           SAGE_NOTARY_PROFILE: ${{ secrets.SAGE_NOTARY_PROFILE }}
         run: |
           set -euo pipefail
+          sh scripts/check-macos-signing.sh
+          identity="$SAGE_MACOS_SIGN_IDENTITY"
           rm -rf dist/macos/universal dist/macos/Sage.app
           mkdir -p dist/macos/universal/Sage.app/Contents/{MacOS,Helpers,Resources}
           cp dist/macos/arm64/Sage.app/Contents/Info.plist dist/macos/universal/Sage.app/Contents/Info.plist
@@ -105,24 +107,13 @@ jobs:
               "dist/macos/x86_64/Sage.app/$helper/MacOS/sage-$worker-worker" \
               -output "dist/macos/universal/Sage.app/$helper/MacOS/sage-$worker-worker"
           done
-          identity="${SAGE_MACOS_SIGN_IDENTITY:--}"
-          if [ "$identity" = "-" ]; then
-            for bundle in SageInferenceWorker SageDocumentWorker; do
-              codesign --force --sign - --entitlements apps/macos/SageInferenceWorker.entitlements "dist/macos/universal/Sage.app/Contents/Helpers/$bundle.app"
-            done
-            for helper in sage-core sage-browser-worker; do
-              codesign --force --sign - "dist/macos/universal/Sage.app/Contents/Helpers/$helper"
-            done
-            codesign --force --sign - --entitlements apps/macos/Sage.entitlements dist/macos/universal/Sage.app
-          else
-            for bundle in SageInferenceWorker SageDocumentWorker; do
-              codesign --force --timestamp --options runtime --entitlements apps/macos/SageInferenceWorker.entitlements --sign "$identity" "dist/macos/universal/Sage.app/Contents/Helpers/$bundle.app"
-            done
-            for helper in sage-core sage-browser-worker; do
-              codesign --force --timestamp --options runtime --sign "$identity" "dist/macos/universal/Sage.app/Contents/Helpers/$helper"
-            done
-            codesign --force --timestamp --options runtime --entitlements apps/macos/Sage.entitlements --sign "$identity" dist/macos/universal/Sage.app
-          fi
+          for bundle in SageInferenceWorker SageDocumentWorker; do
+            codesign --force --timestamp --options runtime --entitlements apps/macos/SageInferenceWorker.entitlements --sign "$identity" "dist/macos/universal/Sage.app/Contents/Helpers/$bundle.app"
+          done
+          for helper in sage-core sage-browser-worker; do
+            codesign --force --timestamp --options runtime --sign "$identity" "dist/macos/universal/Sage.app/Contents/Helpers/$helper"
+          done
+          codesign --force --timestamp --options runtime --entitlements apps/macos/Sage.entitlements --sign "$identity" dist/macos/universal/Sage.app
           codesign --verify --deep --strict --verbose=2 dist/macos/universal/Sage.app
           lipo -info dist/macos/universal/Sage.app/Contents/MacOS/Sage
           hdiutil create -volname Sage -srcfolder dist/macos/universal/Sage.app -ov -format UDZO dist/macos/Sage-1.0.1-macos-universal-preview.dmg

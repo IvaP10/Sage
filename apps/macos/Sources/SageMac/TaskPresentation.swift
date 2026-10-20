@@ -10,15 +10,15 @@ enum TaskPresentation {
     static func label(_ status: Sage_Ipc_V2_TaskStatus) -> String {
         switch status {
         case .pending: "Queued"
-        case .planning: "Thinking"
-        case .running: "Working"
-        case .waitingForApproval: "Approval needed"
-        case .waitingForUser: "Your answer is needed"
+        case .planning: "Preparing"
+        case .running: "Running"
+        case .waitingForApproval: "Waiting for your approval"
+        case .waitingForUser: "Waiting for your answer"
         case .paused: "Paused"
-        case .succeeded: "Actions verified"
+        case .succeeded: "Completed"
         case .answered: "Answered"
         case .partial: "Partially completed"
-        case .failed: "Could not finish"
+        case .failed: "Couldn't complete"
         case .cancelled: "Stopped"
         case .interrupted: "Interrupted"
         default: "Waiting for state"
@@ -29,7 +29,23 @@ enum TaskPresentation {
         if messages.contains(where: { $0.taskId == task.taskID && $0.role == "assistant" }) { return nil }
         let text = isFinished(task.status) && !task.finalOutcome.isEmpty
             ? task.finalOutcome : (streamed?.isEmpty == false ? streamed! : task.finalOutcome)
-        return text.isEmpty ? nil : text
+        return text.isEmpty ? nil : SageErrorPresentation.conversationCopy(for: text)
+    }
+
+    static func failureCopy(for task: Sage_Ipc_V2_TaskUpdate) -> String {
+        let candidate = [task.finalOutcome, task.summary]
+            .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        guard let candidate else { return "Sage couldn't complete this task." }
+        return SageErrorPresentation.conversationCopy(for: candidate)
+    }
+
+    static func technicalDetails(for task: Sage_Ipc_V2_TaskUpdate) -> String? {
+        let details = [task.finalOutcome, task.summary]
+            .filter { SageErrorPresentation.isDiagnostic($0) }
+            .reduce(into: [String]()) { result, item in
+                if !result.contains(item) { result.append(item) }
+            }
+        return details.isEmpty ? nil : details.joined(separator: "\n\n")
     }
 
     static func verifiedCount(_ task: Sage_Ipc_V2_TaskUpdate) -> UInt32 {

@@ -84,19 +84,93 @@ struct NativeActivationPermit: Sendable {
     }
 }
 
+struct NativeToggleAnchor: Codable, Equatable, Sendable {
+    let bindingID: String
+    let processID: UInt32
+    let windowID: String
+    let windowTitle: String
+    let controlID: String
+    let expiresAtUnixMs: Int64
+    let beforeValue: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case bindingID = "binding_id", processID = "process_id"
+        case windowID = "window_id", windowTitle = "window_title"
+        case controlID = "control_id", expiresAtUnixMs = "expires_at_unix_ms"
+        case beforeValue = "before_value"
+    }
+}
+
+struct NativeToggleIntent: Equatable, Sendable {
+    let selector: NativeActivationSelector
+    let value: Bool
+
+    func validate() throws {
+        try selector.validate(activation: false)
+        guard ["checkbox", "switch"].contains(selector.role) else {
+            throw NativeActivationError.invalidSelector
+        }
+    }
+}
+
+struct NativeToggleReadback: Sendable {
+    let bindingID: String
+    let controlID: String
+    let selector: NativeActivationSelector
+    let value: Bool
+    let observedAt: Date
+}
+
+struct NativeTogglePermit: Sendable {
+    let anchor: NativeToggleAnchor
+    let intent: NativeToggleIntent
+    private(set) var attempted = false
+
+    func validate(processID: pid_t, anchor: NativeToggleAnchor, intent: NativeToggleIntent, attempted: Bool, now: Date = Date()) throws {
+        try intent.validate()
+        guard processID > 0, UInt32(processID) == anchor.processID,
+              self.anchor == anchor, self.intent == intent, self.attempted == attempted,
+              anchor.beforeValue != intent.value,
+              anchor.expiresAtUnixMs > Int64(now.timeIntervalSince1970 * 1000) else {
+            throw NativeActivationError.consumed
+        }
+    }
+
+    mutating func consume(now: Date = Date()) throws {
+        guard let processID = pid_t(exactly: anchor.processID) else { throw NativeActivationError.consumed }
+        try validate(processID: processID, anchor: anchor, intent: intent, attempted: false, now: now)
+        attempted = true
+    }
+}
+
+enum NativeToggleValue {
+    /// AX checkboxes may expose CFBoolean or numeric 0/1. Mixed state (2),
+    /// strings, missing values and nonfinite numbers are not Boolean evidence.
+    static func decode(_ value: CFTypeRef?) throws -> Bool {
+        guard let value,
+              CFGetTypeID(value) == CFBooleanGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID(),
+              let number = value as? NSNumber,
+              number.doubleValue == 0 || number.doubleValue == 1 else {
+            throw NativeActivationError.unsupportedValue
+        }
+        return number.doubleValue == 1
+    }
+}
+
 enum NativeActivationError: LocalizedError {
-    case invalidSelector, permissionRequired, targetChanged, unavailable, ambiguous, scanIncomplete, alreadySatisfied, consumed
+    case invalidSelector, permissionRequired, targetChanged, unavailable, unsupportedValue, ambiguous, scanIncomplete, alreadySatisfied, consumed
 
     var errorDescription: String? {
         switch self {
         case .invalidSelector: "Use an exact native accessibility role and label."
-        case .permissionRequired: "Enable Accessibility for Sage before activating native controls."
+        case .permissionRequired: "Enable Accessibility for Sage before controlling native UI."
         case .targetChanged: "The prepared application, window, focus or control changed."
         case .unavailable: "The control is hidden, covered, protected, disabled or does not expose a press action."
+        case .unsupportedValue: "The checkbox or switch does not expose an unambiguous on or off value."
         case .ambiguous: "More than one visible native element has this role and label."
         case .scanIncomplete: "The native interface could not be completely inspected within its bounds."
         case .alreadySatisfied: "The requested UI condition is already satisfied; no activation is needed."
-        case .consumed: "The prepared native activation expired or was already attempted."
+        case .consumed: "The prepared native control expired or was already attempted."
         }
     }
 }
@@ -116,7 +190,19 @@ actor NativeControlActivation {
         var intent: NativeActivationIntent { permit.intent }
     }
 
+    private struct ToggleBinding {
+        var permit: NativeTogglePermit
+        let window: AXUIElement
+        let windowContext: String
+        let element: AXUIElement
+        let focusedElement: AXUIElement?
+
+        var anchor: NativeToggleAnchor { permit.anchor }
+        var intent: NativeToggleIntent { permit.intent }
+    }
+
     private var bindings: [String: Binding] = [:]
+    private var toggleBindings: [String: ToggleBinding] = [:]
     private var expiryTasks: [String: Task<Void, Never>] = [:]
     private let maximumNodes = 512
 
@@ -135,7 +221,7 @@ actor NativeControlActivation {
         let before = expected != nil
         guard before != intent.expectedVisible else { throw NativeActivationError.alreadySatisfied }
         pruneExpired()
-        guard bindings.count < 64 else { throw NativeActivationError.unavailable }
+        guard bindings.count + toggleBindings.count < 64 else { throw NativeActivationError.unavailable }
         let bindingID = UUID().uuidString.lowercased()
         let anchor = NativeActivationAnchor(
             bindingID: bindingID,
@@ -195,6 +281,107 @@ actor NativeControlActivation {
                 )
             }
             try await Task.sleep(for: .milliseconds(75))
+        }
+    }
+
+    func prepareToggle(processID: pid_t, intent: NativeToggleIntent) throws -> NativeToggleAnchor {
+        try intent.validate()
+        try requirePermission()
+        guard processID > 0 else { throw NativeActivationError.targetChanged }
+        let app = application(processID)
+        try requireNonSecureFocus(app)
+        let window = try focusedWindow(app)
+        let context = try windowContext(window)
+        let nodes = try visibleNodes(app, within: window).filter { belongs($0, to: window) }
+        guard let element = try unique(intent.selector, in: nodes, allowSageCover: true) else {
+            throw NativeActivationError.unavailable
+        }
+        try requirePressable(element, allowSageCover: true)
+        let before = try NativeToggleValue.decode(attribute(kAXValueAttribute, from: element))
+        guard before != intent.value else { throw NativeActivationError.alreadySatisfied }
+        pruneExpired()
+        guard bindings.count + toggleBindings.count < 64 else { throw NativeActivationError.unavailable }
+        let identifier = UUID().uuidString.lowercased()
+        let anchor = NativeToggleAnchor(
+            bindingID: identifier, processID: UInt32(processID),
+            windowID: digest("\(processID)|toggle-window|\(identifier)|\(context.digest)"),
+            windowTitle: context.title,
+            controlID: digest("\(processID)|toggle|\(intent.selector.role)|\(intent.selector.label)|\(identifier)"),
+            expiresAtUnixMs: Int64(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000),
+            beforeValue: before
+        )
+        toggleBindings[identifier] = ToggleBinding(
+            permit: NativeTogglePermit(anchor: anchor, intent: intent), window: window,
+            windowContext: context.digest, element: element,
+            focusedElement: axElement(kAXFocusedUIElementAttribute, from: app)
+        )
+        expiryTasks[identifier] = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(120)) } catch { return }
+            await self?.expire(identifier)
+        }
+        return anchor
+    }
+
+    func refreshToggle(processID: pid_t, anchor: NativeToggleAnchor, intent: NativeToggleIntent) throws -> NativeToggleAnchor {
+        let binding = try boundToggle(processID, anchor, intent, attempted: false)
+        try revalidateToggle(binding, processID: processID, beforeDispatch: true, allowSageCover: true)
+        return anchor
+    }
+
+    func setToggle(processID: pid_t, anchor: NativeToggleAnchor, intent: NativeToggleIntent, deadline: Date) throws {
+        var binding = try boundToggle(processID, anchor, intent, attempted: false)
+        try binding.permit.consume()
+        toggleBindings[anchor.bindingID] = binding
+        try revalidateToggle(binding, processID: processID, beforeDispatch: true, allowSageCover: false)
+        try Task.checkCancellation()
+        guard deadline > Date() else { throw NativeActivationError.consumed }
+        // Exactly one press, even when the call fails or readback does not settle.
+        guard AXUIElementPerformAction(binding.element, kAXPressAction as CFString) == .success else {
+            throw NativeActivationError.unavailable
+        }
+    }
+
+    func readToggle(processID: pid_t, anchor: NativeToggleAnchor, intent: NativeToggleIntent) async throws -> NativeToggleReadback {
+        let deadline = Date().addingTimeInterval(2)
+        while true {
+            let binding = try boundToggle(processID, anchor, intent, attempted: true)
+            try revalidateToggle(binding, processID: processID, beforeDispatch: false, allowSageCover: false)
+            let value = try NativeToggleValue.decode(attribute(kAXValueAttribute, from: binding.element))
+            if value == intent.value || Date() >= deadline {
+                return NativeToggleReadback(
+                    bindingID: anchor.bindingID, controlID: anchor.controlID,
+                    selector: intent.selector, value: value, observedAt: Date()
+                )
+            }
+            try await Task.sleep(for: .milliseconds(75))
+        }
+    }
+
+    private func boundToggle(_ processID: pid_t, _ anchor: NativeToggleAnchor, _ intent: NativeToggleIntent, attempted: Bool) throws -> ToggleBinding {
+        try Task.checkCancellation()
+        try intent.validate()
+        try requirePermission()
+        guard let binding = toggleBindings[anchor.bindingID] else { throw NativeActivationError.consumed }
+        try binding.permit.validate(processID: processID, anchor: anchor, intent: intent, attempted: attempted)
+        return binding
+    }
+
+    private func revalidateToggle(_ binding: ToggleBinding, processID: pid_t, beforeDispatch: Bool, allowSageCover: Bool) throws {
+        let app = application(processID)
+        try requireNonSecureFocus(app, allowSageForeground: allowSageCover)
+        let window = try focusedWindow(app)
+        guard CFEqual(window, binding.window), try windowContext(window).digest == binding.windowContext,
+              !beforeDispatch || same(axElement(kAXFocusedUIElementAttribute, from: app), binding.focusedElement) else {
+            throw NativeActivationError.targetChanged
+        }
+        let nodes = try visibleNodes(app, within: window).filter { belongs($0, to: window) }
+        guard let element = try unique(binding.intent.selector, in: nodes, allowSageCover: allowSageCover),
+              CFEqual(element, binding.element) else { throw NativeActivationError.targetChanged }
+        if beforeDispatch {
+            try requirePressable(element, allowSageCover: allowSageCover)
+            guard try NativeToggleValue.decode(attribute(kAXValueAttribute, from: element)) == binding.anchor.beforeValue else {
+                throw NativeActivationError.targetChanged
+            }
         }
     }
 
@@ -283,11 +470,16 @@ actor NativeControlActivation {
         }
     }
 
-    private func visibleNodes(_ app: AXUIElement) throws -> [AXUIElement] {
+    private func visibleNodes(_ app: AXUIElement, within window: AXUIElement? = nil) throws -> [AXUIElement] {
         let deadline = Date().addingTimeInterval(1.5)
-        var roots = try elements(kAXWindowsAttribute, from: app, maximum: 32)
-            .filter { !boolean(kAXMinimizedAttribute, from: $0, default: false) }
-        if let menu = axElement(kAXMenuBarAttribute, from: app) { roots.append(menu) }
+        var roots: [AXUIElement]
+        if let window {
+            roots = [window]
+        } else {
+            roots = try elements(kAXWindowsAttribute, from: app, maximum: 32)
+                .filter { !boolean(kAXMinimizedAttribute, from: $0, default: false) }
+            if let menu = axElement(kAXMenuBarAttribute, from: app) { roots.append(menu) }
+        }
         var queue = roots.map { ($0, 0) }
         var visited: [AXUIElement] = []
         var visible: [AXUIElement] = []
@@ -452,10 +644,12 @@ actor NativeControlActivation {
     }
     private func expire(_ bindingID: String) {
         bindings.removeValue(forKey: bindingID)
+        toggleBindings.removeValue(forKey: bindingID)
         expiryTasks.removeValue(forKey: bindingID)?.cancel()
     }
     private func pruneExpired() {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         for id in bindings.compactMap({ $0.value.anchor.expiresAtUnixMs <= now ? $0.key : nil }) { expire(id) }
+        for id in toggleBindings.compactMap({ $0.value.anchor.expiresAtUnixMs <= now ? $0.key : nil }) { expire(id) }
     }
 }

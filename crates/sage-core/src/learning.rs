@@ -975,7 +975,8 @@ fn candidate_evolution(
 pub(crate) fn record_outcome(db: &Transaction<'_>, task: &Task) -> CoreResult<()> {
     let intent_revision = task.intent.as_ref().map_or(1, |intent| intent.revision);
     let corrected = intent_revision > 1;
-    if task.status != TaskStatus::Succeeded
+    if task.is_setup_check()
+        || task.status != TaskStatus::Succeeded
         || !ExecutionFacts::for_task(task).all_verified()
         || task.undo.is_some()
         || crate::knowledge::outcome_retired(db, task.id)?

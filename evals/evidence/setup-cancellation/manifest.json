@@ -1,0 +1,165 @@
+{
+  "artifacts": {
+    "sage-setup-cancellation-check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-check.log",
+      "sha256": "aebf09b26856354dda2d149808c7ceaa09a6831532471f5ef2494fe00b297a96"
+    },
+    "sage-setup-cancellation-clippy-current.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-clippy-current.log",
+      "sha256": "babae2be064c8524944854fa026d58dd8f729fd57a94ee9c8e0de9e25523171c"
+    },
+    "sage-setup-cancellation-clippy-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-clippy-final.log",
+      "sha256": "269d2658d70df6a0eccd8d7e2e44a143ae711b25e5cf3f85cb016fb3010d2f1a"
+    },
+    "sage-setup-cancellation-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-clippy.log",
+      "sha256": "b53dfb60cfdab28d30cbb10d4d3b64e583cb4ccd74742a9e32ba58d157f157ab"
+    },
+    "sage-setup-cancellation-focused-native-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-focused-native-compile.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-setup-cancellation-focused-native.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-focused-native.log",
+      "sha256": "376c3048da69d587be4086178ad82c4fe0bf71987bb8bb5b94f40e7060d2f713"
+    },
+    "sage-setup-cancellation-format-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-format-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-setup-cancellation-native.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-native.log",
+      "sha256": "8fecf0c129f5fc67ee9351e46f58a2afe6ce59d93b3ee0d66f17dc2376294fb8"
+    },
+    "sage-setup-cancellation-optional-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-optional-clippy.log",
+      "sha256": "162e46bd300c8ee5524a26a9a64ad40c8d5d9e3d2be8890f1b5ae2424fb8f8ce"
+    },
+    "sage-setup-cancellation-optional-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-optional-final.log",
+      "sha256": "664bd27ca00eac428fc4f29f73b7a34231d75df0040c8a1e7b1646082e80dc79"
+    },
+    "sage-setup-cancellation-optional.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-optional.log",
+      "sha256": "bb5b9156d7d7b16d9ceb14a6a9084dbbc5e7cd2e56068fbcf6b25400448c15ae"
+    },
+    "sage-setup-cancellation-release-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-release-final.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "sage-setup-cancellation-repository-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-repository-final.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "sage-setup-cancellation-repository.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-repository.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "sage-setup-cancellation-setup-final-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-setup-final-rerun.log",
+      "sha256": "2413e64ab5a2dbb6a4e1b52a88fad70ae20a236e706e0f29ae913d1ffc4f26a3"
+    },
+    "sage-setup-cancellation-setup-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-setup-final.log",
+      "sha256": "203c32e3ab1f6447ead38f1e59532a453f74b2eb0989d2d59f3ff3509d9501a8"
+    },
+    "sage-setup-cancellation-setup-regression.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-setup-regression.log",
+      "sha256": "fb82fd9519b84d6b441378662bce3d609b8dd205d6482c1aa55ac4795d8d16ce"
+    },
+    "sage-setup-cancellation-swift.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-swift.log",
+      "sha256": "7e39f3c6e1464cf77cb256c1b1d92aaee0d0064300b11fa3c3650eb0e71d5256"
+    },
+    "sage-setup-cancellation-tests-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-tests-rerun.log",
+      "sha256": "606b64157de8dcd8dce3f8ec5d59f382eb12b14a35b998eecc6e0329ac92c38d"
+    },
+    "sage-setup-cancellation-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-tests.log",
+      "sha256": "0933672ecf3030f80a1d5a7f7529f74e3622bd1febdbe0c920595504f3ad6b25"
+    },
+    "sage-setup-cancellation-whitespace-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-whitespace-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-setup-cancellation-whitespace.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-whitespace.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-setup-cancellation-wire-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-wire-compile.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-setup-cancellation-wire-final-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-wire-final-compile.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-setup-cancellation-wire-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-wire-final.log",
+      "sha256": "5c18d52da557df9d94873c13085f81098589519fca3cd4e3949250e2c852004a"
+    },
+    "sage-setup-cancellation-wire.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-wire.log",
+      "sha256": "c0aebbd8340c0ae1004b60b99512f02c0f6d09e978f5dfbd65e350a779bc2608"
+    },
+    "sage-setup-cancellation-workspace-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-workspace-final.log",
+      "sha256": "502186a72aa40a84f75acffd0f3aa6a47313eb37e79196a662257d12e4bbfb53"
+    },
+    "sage-setup-cancellation-workspace.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-cancellation-workspace.log",
+      "sha256": "afa692e7a62c7df5a2009e2faa0bcd0ccb89ba2e33010dcd7309fa65b1481408"
+    },
+    "sage-setup-wire-check.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-wire-check.swift",
+      "sha256": "9e84a487896d9a6cca92392dbb44dfbcb8be6d59e5cb956e9d476a3c2a7f73b6"
+    },
+    "sage-setup-wire-objects.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/logs/sage-setup-wire-objects.txt",
+      "sha256": "9c9f8a7d138cc0a886197aa3da051ca95e1c9ccaa4a81842584b02df3a1baedf"
+    },
+    "source-manifest.json": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/source-manifest.json",
+      "sha256": "3bd8ac3f6b861838d4834608576df1e0cbc9cf76fc4c81ceede2c6362f7527c6"
+    }
+  },
+  "current_live_blocker": "computer-use tool reports Mac locked; pending Privacy & Security authorization precedes exact-app selection",
+  "full_redesign_complete": false,
+  "live_browser_verified": false,
+  "live_restart_cancellation_verified": false,
+  "native_build": "passed with SDK 26.5, separate build only",
+  "native_contracts": "passed; current setup ledger/outbox suite rerun separately; no native UI effect",
+  "one_second_end_to_end_verified": false,
+  "open_release_gates": 22,
+  "optional_core_tests": {
+    "failed": 0,
+    "ignored": 9,
+    "passed": 513,
+    "suites": 6
+  },
+  "recorded_at_utc": "2026-10-19T04:29:34.156586+00:00",
+  "schema_version": 1,
+  "scope": "setup-cancellation",
+  "source_digest": "b9f510a6c483bdbb3249a14a84c13d599458a4dacc6a20ccb322ea31409164a1",
+  "source_hash_method": "SHA256 over sorted path NUL file-SHA256 newline records; input paths and hashes in source-manifest.json",
+  "source_packaged_over_live_app": false,
+  "strict_clippy": {
+    "optional_core": "passed",
+    "workspace": "passed"
+  },
+  "unchanged_live_package": {
+    "core_sha256": "d503f6cc51efbd38ec2d3b06b599b04f2920e4f7d6c52413e65e34dbe2310502",
+    "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app",
+    "source_digest": "75b21062e215e298757446d08df716e3c6c563661c0ea522cacf5e1d1e0907a0",
+    "ui_sha256": "a0ba4e17eec2854747a685c65b2a207e8dc6af6abeba52e503e5cb13ef408137"
+  },
+  "wire_fixtures": "current generated Swift model and folder encoders match Rust bytes/digests",
+  "workspace_tests": {
+    "failed": 0,
+    "ignored": 53,
+    "passed": 751,
+    "suites": 23
+  }
+}

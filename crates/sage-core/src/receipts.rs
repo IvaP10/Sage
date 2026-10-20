@@ -96,9 +96,9 @@ impl LocalStore {
             let projected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_receipt_projections WHERE request_id=?1 AND kind=?2)",
                 params![key.request_id,key.kind.as_str()], |row| row.get(0))?;
             if projected { return Ok(None); }
-            let receipt: Option<(String,String)> = tx.query_row("SELECT action_id,action_digest FROM worker_receipts WHERE request_id=?1 AND kind=?2 AND run_id=?3",
-                params![key.request_id,key.kind.as_str(),task.id.to_string()], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-            let (action_id,digest) = receipt.ok_or_else(|| CoreError::Protocol("Saved receipt does not match this task".into()))?;
+            let receipt: Option<(String,String,Option<Vec<u8>>)> = tx.query_row("SELECT r.action_id,r.action_digest,a.content FROM worker_receipts r LEFT JOIN private_artifacts a ON a.id=r.artifact_id AND a.task_id=r.run_id WHERE r.request_id=?1 AND r.kind=?2 AND r.run_id=?3",
+                params![key.request_id,key.kind.as_str(),task.id.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+            let (action_id,digest,body) = receipt.ok_or_else(|| CoreError::Protocol("Saved receipt does not match this task".into()))?;
             let action_id = Uuid::parse_str(&action_id).map_err(|_| CoreError::Storage("Invalid receipt action identity".into()))?;
             let journal: Option<(String,String)> = tx.query_row("SELECT action_digest,state FROM action_journal WHERE run_id=?1 AND action_id=?2",
                 params![task.id.to_string(),action_id.to_string()], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
@@ -107,15 +107,32 @@ impl LocalStore {
             let verified = same_action && task.actions[&action_id].status == ActionStatus::Succeeded
                 && task.tool_results.iter().rev().find(|result| result.action_id==action_id).is_some_and(|result| result.verdict==Verdict::Confirmed)
                 && journal.as_ref().is_some_and(|(_,state)| state=="confirmed");
+            use prost::Message;
+            use sage_protocol::sage::ipc::v2::{AdapterEffectState, AdapterResult};
+            let undispatched = if key.kind == ReceiptKind::Response {
+                body.as_deref().and_then(|bytes| AdapterResult::decode(bytes).ok())
+                    .filter(|response| response.request_id == key.request_id && !response.success
+                        && response.effect_state == AdapterEffectState::NotDispatched as i32)
+            } else { None };
+            let not_dispatched = undispatched.is_some()
+                && journal.as_ref().is_some_and(|(_, state)| state == "failed");
             let summary = if !same_action {
-                "A saved worker receipt belongs to an earlier action identity. The current action state was preserved."
+                "A saved worker receipt belongs to an earlier action identity. The current action state was preserved.".to_owned()
             } else if verified && key.kind != ReceiptKind::CancelAcknowledged {
-                "An additional worker receipt was recorded for an independently verified action."
+                "An additional worker receipt was recorded for an independently verified action.".to_owned()
+            } else if not_dispatched {
+                let error = &undispatched.as_ref().expect("checked response").error;
+                if error.trim().is_empty() { "The action failed before external dispatch.".to_owned() }
+                else { crate::redaction::redact_for_persistence(error) }
             } else {
                 match key.kind {
-                    ReceiptKind::Response => "A worker reply was recorded after its waiter stopped. Its effects require independent verification.",
-                    ReceiptKind::CancelAcknowledged => "The worker received Stop. This does not establish whether an effect already occurred.",
-                    ReceiptKind::NeverSent => "The broker stopped this operation before sending it to the worker.",
+                    ReceiptKind::Response => {
+                        let reason = task.actions.get(&action_id).and_then(|action| action.error.as_deref())
+                            .or(task.final_outcome.as_deref()).unwrap_or("The worker reply arrived after its waiter stopped.");
+                        format!("The action's effects could not be verified. {reason}")
+                    },
+                    ReceiptKind::CancelAcknowledged => "The worker received Stop. This does not establish whether an effect already occurred.".to_owned(),
+                    ReceiptKind::NeverSent => "The broker stopped this operation before sending it to the worker.".to_owned(),
                 }
             };
             if same_action && key.kind != ReceiptKind::CancelAcknowledged && !verified {
@@ -124,22 +141,27 @@ impl LocalStore {
                     return Err(CoreError::VerificationFailed("The journal does not establish that this worker operation was unsent".into()).into());
                 }
                 let action = task.actions.get_mut(&action_id).expect("matched receipt action");
-                action.status = if never_sent { ActionStatus::Failed } else { ActionStatus::Uncertain };
-                action.error = Some(summary.into());
+                let settled_failure = never_sent || not_dispatched;
+                action.status = if settled_failure { ActionStatus::Failed } else { ActionStatus::Uncertain };
+                action.error = Some(summary.clone());
                 task.tool_results.push(ToolResult {
-                    action_id, tool: "worker_receipt".into(), verdict: if never_sent { Verdict::Cancelled } else { Verdict::Uncertain },
-                    summary: summary.into(), output: json!({"request_id":key.request_id,"never_sent":never_sent}),
+                    action_id, tool: "worker_receipt".into(), verdict: if never_sent { Verdict::Cancelled } else if not_dispatched { Verdict::Failed } else { Verdict::Uncertain },
+                    summary: summary.clone(), output: json!({"request_id":key.request_id,"never_sent":never_sent,"not_dispatched":not_dispatched}),
                     label: DataLabel::private(task.id, action_id.to_string()), observed_at: Utc::now(),
                 });
-                if task.status != TaskStatus::Cancelled { task.status=TaskStatus::Interrupted; }
-                task.final_outcome=Some(summary.into());
-                if !never_sent {
+                if task.status != TaskStatus::Cancelled {
+                    task.status = if settled_failure {
+                        if task.tool_results.iter().any(|result| result.verdict == Verdict::Confirmed) { TaskStatus::Partial } else { TaskStatus::Failed }
+                    } else { TaskStatus::Interrupted };
+                }
+                task.final_outcome=Some(summary.clone());
+                if !settled_failure {
                     tx.execute("UPDATE action_journal SET state='uncertain',updated_at=?3 WHERE run_id=?1 AND action_id=?2 AND state IN ('prepared','dispatched','failed','cancelled','uncertain')",
                         params![task.id.to_string(),action_id.to_string(),Utc::now().to_rfc3339()])?;
                 }
             }
             task.touch();
-            let event = CoreEvent::new(Some(task.id), CoreEventKind::ObservationReceived { action_id, summary: summary.into() });
+            let event = CoreEvent::new(Some(task.id), CoreEventKind::ObservationReceived { action_id, summary });
             let revision = write_task(&tx, &task)?;
             let finalized: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM run_finalizations WHERE task_id=?1 AND execution_attempt=?2)", params![task.id.to_string(),task.execution_attempt], |row|row.get(0))?;
             if finalized && same_action && key.kind != ReceiptKind::CancelAcknowledged && !verified {
@@ -182,6 +204,65 @@ fn crash_checkpoint(stage: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_correlated_pre_dispatch_failure_stays_failed_after_restart() {
+        use prost::Message;
+        use sage_protocol::sage::ipc::v2::{AdapterEffectState, AdapterResult};
+        let root = tempfile::tempdir().unwrap();
+        let (store, mut task, _, binding) = fixture(&root.path().join("receipt.db"));
+        task.status = TaskStatus::Running;
+        store.save_task(&mut task).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let response = AdapterResult {
+            request_id: id.clone(),
+            success: false,
+            error: "Enable Accessibility for Sage in System Settings to use this action".into(),
+            effect_state: AdapterEffectState::NotDispatched as i32,
+            ..Default::default()
+        };
+        store
+            .record_worker_receipt(
+                &id,
+                "fixture-session",
+                &binding,
+                "response",
+                &response.encode_to_vec(),
+            )
+            .unwrap();
+        let key = ReceiptKey {
+            request_id: id,
+            kind: ReceiptKind::Response,
+        };
+        let (task, _) = store
+            .commit_worker_receipt_projection(task, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(
+            task.actions[&binding.action_id].status,
+            ActionStatus::Failed
+        );
+        assert_eq!(task.final_outcome.as_deref(), Some(response.error.as_str()));
+        assert_eq!(task.tool_results.last().unwrap().verdict, Verdict::Failed);
+        assert!(store.pending_worker_receipts(None).unwrap().is_empty());
+        drop(store);
+        let reopened = LocalStore::open_encrypted(
+            &root.path().join("receipt.db"),
+            &SecretBytes::new(vec![33; 32]),
+        )
+        .unwrap();
+        reopened.reconcile_stored_worker_receipts().unwrap();
+        assert_eq!(
+            reopened
+                .load_tasks(true)
+                .unwrap()
+                .iter()
+                .find(|saved| saved.id == task.id)
+                .unwrap()
+                .status,
+            TaskStatus::Failed
+        );
+    }
     use super::*;
     use crate::contracts::PreparedAction;
     use crate::domain::{

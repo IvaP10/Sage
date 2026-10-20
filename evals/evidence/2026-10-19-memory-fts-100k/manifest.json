@@ -1,0 +1,70 @@
+{
+  "recorded_at_utc": "2026-10-19 16:05:49 UTC",
+  "base_commit": "4237122d3a9255b635dafe8241dbc8c67e862fc3",
+  "branch": "main",
+  "working_tree": "dirty; evidence is tied to the exact current file hashes below, not a committed revision",
+  "change": "Version 19 FTS5 scope-token migration and query path for low-latency scoped task memory retrieval.",
+  "source_sha256": {
+    "crates/sage-core/src/knowledge.rs": "58ecc947361ea5abd3d2deabe01dac954e35c5fd2f9334ad5b323b93174a23c0",
+    "docs/architecture.md": "114dc455532353c28528fd4ede2fc3ca15c78f5683fdec29d9cb6812ba621a74",
+    "docs/v3/implementation-ledger.md": "675a1a4a9c483f8fabb6e7afcd13a026f70361f5247f8cadb967c4a4e155b534",
+    "evals/release-gates.json": "d79eab00892bb29a30088f9956ec3f4b898a23f43dd0220f52786d0df13d0e4a"
+  },
+  "evidence_sha256": {
+    "verification.md": "1612a16e45cf2287bf3fcefb9b02c41a46199c8e0b0871aaebf1eae2707715c2",
+    "benchmark.log": "68373f1fcc59eed4c92519b1f36b0247edd982f530e360b97d8081a23c1c8853",
+    "workspace-tests.log": "90b012861d2c87b714af2e6990f13ed31316953476002f5fb79761aac6177237",
+    "clippy.log": "c792ef59ab40be57afcd66141b1ba2bae821b53ae38da6fefc88a19f06f634a8"
+  },
+  "benchmark": {
+    "store": "encrypted LocalStore with synthetic records",
+    "records": 100000,
+    "records_in_scope": 1000,
+    "warm_runs": 64,
+    "result_limit": 8,
+    "baseline": "scope filtering after FTS ranking; returns IDs only (conservative)",
+    "scope_after_rank_id_only": {
+      "p50_ms": 209.144,
+      "nearest_rank_p95_ms": 210.9
+    },
+    "indexed_scope_token_full_records": {
+      "p50_ms": 15.175,
+      "nearest_rank_p95_ms": 15.324
+    },
+    "nearest_rank_p95_speedup": 13.8
+  },
+  "checks": [
+    {
+      "command": "./scripts/with-build-cache.sh cargo test --workspace --locked",
+      "result": "passed: 757 passed, 0 failed, 54 ignored across 33 result suites"
+    },
+    {
+      "command": "./scripts/with-build-cache.sh cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "./scripts/with-build-cache.sh cargo test --locked -p sage-core --lib memory_retrieval_scales_to_one_hundred_thousand_records -- --ignored --nocapture",
+      "result": "passed; 64-run benchmark captured in benchmark.log"
+    },
+    {
+      "command": "cargo fmt --all -- --check && git diff --check",
+      "result": "passed"
+    },
+    {
+      "command": "./scripts/check-repository.sh",
+      "result": "passed; macOS-only repository guard"
+    },
+    {
+      "command": "python3 scripts/check-v2-release.py",
+      "result": "valid; 22 qualification gates remain unfinished"
+    }
+  ],
+  "live_acceptance": {
+    "sage_app_bundle_found": false,
+    "system_settings_sage_entry_found": false,
+    "chrome_or_notes_task_via_sage": "not run; no Sage app bundle was available to select or launch",
+    "tcc_state_modified": false
+  },
+  "retrieval_100k_gate": "pending: embeddings, vector/hybrid relevance, tokenizer budgets and cold live-store evidence remain",
+  "release_gates_open": 22
+}

@@ -44,6 +44,15 @@ pub struct NativeExecutor {
     platform: Arc<dyn PlatformController>,
     files: Arc<super::files::FileBroker>,
     store: crate::storage::LocalStore,
+    documents: Arc<crate::document_cache::DocumentCache>,
+}
+
+enum ReadContent {
+    Bytes(Vec<u8>),
+    Document {
+        source: crate::document_cache::DocumentSource,
+        source_bytes: usize,
+    },
 }
 
 impl std::fmt::Debug for NativeExecutor {
@@ -67,7 +76,16 @@ impl NativeExecutor {
             platform,
             files,
             store,
+            documents: Arc::new(crate::document_cache::DocumentCache::default()),
         }
+    }
+
+    pub(crate) fn with_document_cache(
+        mut self,
+        documents: Arc<crate::document_cache::DocumentCache>,
+    ) -> Self {
+        self.documents = documents;
+        self
     }
 
     async fn execute_file(
@@ -97,46 +115,70 @@ impl NativeExecutor {
                 let pinned = self.files.take(proposal, capability)?;
                 let maximum = *max_bytes;
                 let expiry = capability.expires_at;
-                let bytes = super::io::bounded_read(move |cancelled| {
+                let format = crate::document_worker_process::DocumentFormat::for_path(path);
+                let read_path = path.clone();
+                let content = super::io::bounded_read(move |cancelled| {
                     if expiry <= Utc::now() {
                         return Err(CoreError::CapabilityRejected("Read grant expired".into()));
                     }
+                    let identity = pinned.snapshot_identity()?;
                     let bytes = pinned.read(maximum)?;
                     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                         return Err(CoreError::Cancelled);
                     }
-                    Ok(bytes)
+                    match format {
+                        Some(format) => {
+                            let identity = identity.ok_or_else(|| {
+                                CoreError::VerificationFailed("Document identity is missing".into())
+                            })?;
+                            let source_bytes = bytes.len();
+                            let source =
+                                crate::document_cache::DocumentSource::from_authorized_read(
+                                    &read_path, &read_path, &identity, format, bytes,
+                                )?;
+                            Ok(ReadContent::Document {
+                                source,
+                                source_bytes,
+                            })
+                        }
+                        None => Ok(ReadContent::Bytes(bytes)),
+                    }
                 })
                 .await?;
-                if let Some(format) = crate::document_worker_process::DocumentFormat::for_path(path)
-                {
-                    let source_bytes = bytes.len();
-                    let extraction = crate::document_worker_process::extract(format, bytes).await?;
-                    let section_count = extraction.sections.len();
-                    let text = extraction.render_text();
-                    return Ok(ExecutionReceipt {
-                        executor: self.name().into(),
-                        summary: format!(
-                            "extracted {section_count} located sections from a {} ({} source bytes){}",
-                            format.name(),
-                            source_bytes,
-                            if extraction.complete {
-                                ""
-                            } else {
-                                "; extraction is incomplete"
-                            }
-                        ),
-                        transient_data: json!({
-                            "text": text,
-                            "document_format": format,
-                            "source_bytes": source_bytes,
-                            "source_sha256": extraction.source_sha256,
-                            "section_count": section_count,
-                            "complete": extraction.complete,
-                        }),
-                        rollback: None,
-                    });
-                }
+                let bytes = match content {
+                    ReadContent::Bytes(bytes) => bytes,
+                    ReadContent::Document {
+                        source,
+                        source_bytes,
+                    } => {
+                        let extraction = self.documents.extract(source).await?;
+                        let format = extraction.format;
+                        let section_count = extraction.sections.len();
+                        let text = extraction.render_text();
+                        return Ok(ExecutionReceipt {
+                            executor: self.name().into(),
+                            summary: format!(
+                                "extracted {section_count} located sections from a {} ({} source bytes){}",
+                                format.name(),
+                                source_bytes,
+                                if extraction.complete {
+                                    ""
+                                } else {
+                                    "; extraction is incomplete"
+                                }
+                            ),
+                            transient_data: json!({
+                                "text": text,
+                                "document_format": format,
+                                "source_bytes": source_bytes,
+                                "source_sha256": &extraction.source_sha256,
+                                "section_count": section_count,
+                                "complete": extraction.complete,
+                            }),
+                            rollback: None,
+                        });
+                    }
+                };
                 Ok(ExecutionReceipt {
                     executor: self.name().into(),
                     summary: format!("read {} bytes from {}", bytes.len(), path.display()),
@@ -173,9 +215,14 @@ impl NativeExecutor {
             } => {
                 require_exact_file(capability, root)?;
                 let pinned = self.files.take(proposal, capability)?;
-                let report =
-                    super::search::inspect(Some(pinned), root.clone(), query.clone(), *max_results)
-                        .await?;
+                let report = super::search::inspect_with_cache(
+                    Some(pinned),
+                    root.clone(),
+                    query.clone(),
+                    *max_results,
+                    Some(self.documents.clone()),
+                )
+                .await?;
                 Ok(ExecutionReceipt {
                     executor: self.name().into(),
                     summary: report.summary(),

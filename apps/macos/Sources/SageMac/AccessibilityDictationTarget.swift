@@ -48,25 +48,47 @@ struct AccessibilityDictationTarget {
     private let selection: CFRange
 
     static var isAccessibilityTrusted: Bool {
-        AXIsProcessTrusted()
+        AccessibilityPermissionRequest().currentStatus { AXIsProcessTrusted() }
     }
 
-    static func canDictateInto(role: String, subrole: String?) -> Bool {
+    static var accessibilityWasRequested: Bool {
+        AccessibilityPermissionRequest().wasRequested
+    }
+
+    /// Only explicit setup or first feature use calls this. Subsequent attempts
+    /// check the OS grant without repeating its permission prompt.
+    static func requestAccessibilityAccess() -> Bool {
+        AccessibilityPermissionRequest().request(isTrusted: { AXIsProcessTrusted() }) {
+            AXIsProcessTrustedWithOptions([
+                kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true,
+            ] as CFDictionary)
+        }
+    }
+
+    nonisolated static func canDictateInto(role: String, subrole: String?) -> Bool {
         guard subrole != (kAXSecureTextFieldSubrole as String) else { return false }
         return [kAXTextFieldRole as String, kAXTextAreaRole as String].contains(role)
     }
 
-    static func captureFocusedTextField() throws -> AccessibilityDictationTarget {
-        let options = [
-            kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true,
-        ] as CFDictionary
-        guard AXIsProcessTrustedWithOptions(options) else {
+    func matches(_ field: DictationFieldAnchor) -> Bool {
+        field.matches(processID: processID, element: element)
+    }
+
+    static func captureFocusedTextField(
+        expectedField: DictationFieldAnchor? = nil
+    ) throws -> AccessibilityDictationTarget {
+        guard requestAccessibilityAccess() else {
             throw AccessibilityDictationError.accessibilityPermissionRequired
         }
 
         let system = AXUIElementCreateSystemWide()
         _ = AXUIElementSetMessagingTimeout(system, 1.0)
         let (element, processID) = try focusedElement(in: system)
+        if let expectedField {
+            guard expectedField.permitsCapture(processID: processID, element: element) else {
+                throw AccessibilityDictationError.focusChanged
+            }
+        }
         _ = AXUIElementSetMessagingTimeout(element, 1.0)
         let role = stringAttribute(kAXRoleAttribute as CFString, from: element)
         let subrole = stringAttribute(kAXSubroleAttribute as CFString, from: element)

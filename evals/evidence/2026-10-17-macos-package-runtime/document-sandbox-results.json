@@ -1,0 +1,27 @@
+{
+  "docx_process_seconds": 0.006772,
+  "docx_round_trip": "passed",
+  "invalid_requests": {
+    "digest_mismatch": "rejected",
+    "malformed_document": "rejected",
+    "oversized_source": "rejected",
+    "trailing_bytes": "rejected",
+    "unknown_format": "rejected"
+  },
+  "sandboxed": {
+    "heap_budget": "denied",
+    "network": "denied",
+    "read": "denied",
+    "subprocess": "denied",
+    "virtual_growth": "denied",
+    "write": "denied"
+  },
+  "unconfined": {
+    "heap_budget": "denied",
+    "network": "allowed",
+    "read": "allowed",
+    "subprocess": "denied",
+    "virtual_growth": "denied",
+    "write": "allowed"
+  }
+}

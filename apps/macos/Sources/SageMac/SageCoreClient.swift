@@ -21,6 +21,30 @@ final class SageCoreClient: @unchecked Sendable {
         stateLock.withLock({ negotiatedFeatures.contains("sage_peer_discovery_v1") })
     }
 
+    var supportsModelConfiguration: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("model_configuration_v1") }
+    }
+
+    var supportsSetupChecks: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("setup_checks_v2") }
+    }
+
+    var sessionID: String { stateLock.withLock { authenticatedSessionID } }
+
+    func modelConfiguration(
+        _ operation: Sage_Ipc_V2_ModelConfigurationCommand.OneOf_Operation, requestID: String
+    ) async throws {
+        guard supportsModelConfiguration else {
+            throw SageClientError.connectionFailed("Update Sage to manage model connections.")
+        }
+        var configuration = Sage_Ipc_V2_ModelConfigurationCommand()
+        configuration.operation = operation
+        var command = Sage_Ipc_V2_UiCommand()
+        command.requestID = requestID
+        command.command = .modelConfigurationCommand(configuration)
+        try await send(command)
+    }
+
     var supportsSagePeerPairing: Bool {
         stateLock.withLock({
             negotiatedFeatures.contains("sage_peer_discovery_v1")
@@ -66,7 +90,14 @@ final class SageCoreClient: @unchecked Sendable {
         hello.domain = "native"
         hello.cancellationProtocol = 1
         try await sendPayload(.adapterHello(hello))
-        for entry in submissions.snapshot() { try await sendSubmission(entry) }
+        for entry in submissions.snapshot() {
+            let request = try Sage_Ipc_V2_SubmitTask(serializedBytes: entry.payload)
+            if request.modelConnectionCheck || request.setupFolderCheck {
+                // Reconnect invalidates setup proofs. The setup outbox fences
+                // a possibly accepted request without replaying its payload.
+                submissions.resolve(entry.requestID)
+            } else { try await sendSubmission(entry) }
+        }
     }
 
     func disconnect() {
@@ -91,7 +122,11 @@ final class SageCoreClient: @unchecked Sendable {
         streamedPrefix: Bool = false,
         finalizeStream: Bool = false,
         requestID: String? = nil,
-        onRequestIDStaged: (@MainActor @Sendable (String) -> Void)? = nil
+        modelConnectionCheck: Bool = false,
+        expectedModelRevision: UInt64 = 0,
+        setupFolderCheck: Bool = false,
+        onRequestIDStaged: (@MainActor @Sendable (String) -> Void)? = nil,
+        onSetupSubmissionStaged: (@MainActor @Sendable (String, String) -> Bool)? = nil
     ) async throws {
         var submit = Sage_Ipc_V2_SubmitTask()
         submit.text = text
@@ -101,9 +136,25 @@ final class SageCoreClient: @unchecked Sendable {
         submit.voiceStreamID = voiceStreamID
         submit.streamedPrefix = streamedPrefix
         submit.finalizeStream = finalizeStream
+        if modelConnectionCheck || setupFolderCheck {
+            guard supportsSetupChecks else {
+                throw SageClientError.connectionFailed("Update Sage to run setup checks.")
+            }
+        }
+        submit.modelConnectionCheck = modelConnectionCheck
+        submit.expectedModelRevision = expectedModelRevision
+        submit.setupFolderCheck = setupFolderCheck
         submit.resources = folders.map { path in var scope = Sage_Ipc_V2_ResourceScope(); scope.root = path; scope.effects = [.read]; return scope }
         let entry = try submissions.stage(submit.serializedData(), requestID: requestID)
+        if modelConnectionCheck || setupFolderCheck {
+            guard await onSetupSubmissionStaged?(entry.requestID, SetupSubmissionIdentity.digest(entry.payload)) == true else {
+                submissions.resolve(entry.requestID)
+                throw SageClientError.connectionFailed("The setup check was stopped before sending.")
+            }
+        }
         await onRequestIDStaged?(entry.requestID)
+        if modelConnectionCheck || setupFolderCheck,
+           !submissions.snapshot().contains(where: { $0.requestID == entry.requestID }) { return }
         try await sendSubmission(entry)
     }
 
@@ -114,9 +165,16 @@ final class SageCoreClient: @unchecked Sendable {
         try await send(command)
     }
 
-    func unlockStorage() async throws {
+    func withdrawSetupSubmission(_ requestID: String) {
+        guard let entry = submissions.snapshot().first(where: { $0.requestID == requestID }),
+              let request = try? Sage_Ipc_V2_SubmitTask(serializedBytes: entry.payload),
+              request.modelConnectionCheck || request.setupFolderCheck else { return }
+        submissions.resolve(requestID)
+    }
+
+    func unlockStorage(requestID: String) async throws {
         var command = Sage_Ipc_V2_UiCommand()
-        command.requestID = UUID().uuidString
+        command.requestID = requestID
         command.command = .unlockStorage(Sage_Ipc_V2_UnlockStorage())
         try await send(command)
     }
@@ -211,8 +269,9 @@ final class SageCoreClient: @unchecked Sendable {
             throw SageClientError.authenticationFailed("Could not generate client nonce")
         }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let expectedBuild = try SageBuildIdentity.feature(expectedID: Bundle.main.infoDictionary?["SageCoreBuildIdentifier"] as? String)
         let clientFeatures = challenge.supportedFeatures
-            .filter { ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_activation_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1"].contains($0) }
+            .filter { $0 == expectedBuild || ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_activation_v1", "application_toggle_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1", "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "browser_tab_opening_v1", "native_readiness_v1", "application_inspection_v1"].contains($0) }
             .sorted()
         var authentication = Sage_Ipc_V2_ClientAuthenticate()
         authentication.clientKind = .macos
@@ -251,6 +310,7 @@ final class SageCoreClient: @unchecked Sendable {
         guard HMAC<SHA256>.isValidAuthenticationCode(result.serverProof, authenticating: serverMessage, using: SymmetricKey(data: secret)) else {
             throw SageClientError.authenticationFailed("Core identity proof is invalid")
         }
+        try SageBuildIdentity.requireMatch(expectedFeature: expectedBuild, negotiated: negotiated)
         stateLock.withLock {
             authenticatedSessionID = result.sessionID
             negotiatedFeatures = Set(negotiated)
@@ -275,7 +335,13 @@ final class SageCoreClient: @unchecked Sendable {
         try await send(command)
     }
 
-    func worldModel(_ request: Sage_Ipc_V2_WorldModelCommand) async throws {
+    func worldModel(_ request: Sage_Ipc_V2_WorldModelCommand, requestID: String? = nil) async throws {
+        if request.operation == "cancel_setup_check", !supportsSetupChecks {
+            throw SageClientError.authenticationFailed("This Sage Core connection does not support setup cancellation")
+        }
+        if ["check_setup_accessibility", "check_setup_browser"].contains(request.operation), !supportsSetupChecks {
+            throw SageClientError.connectionFailed("Update Sage to run setup checks.")
+        }
         guard stateLock.withLock({ negotiatedFeatures.contains("world_model_v1") }) else {
             throw SageClientError.authenticationFailed(
                 "This Sage Core connection does not support world-model commands"
@@ -309,7 +375,7 @@ final class SageCoreClient: @unchecked Sendable {
             )
         }
         var command = Sage_Ipc_V2_UiCommand()
-        command.requestID = UUID().uuidString
+        command.requestID = requestID ?? UUID().uuidString
         command.command = .worldModelCommand(request)
         try await send(command)
     }
@@ -427,6 +493,7 @@ final class SageCoreClient: @unchecked Sendable {
         var response = Sage_Ipc_V2_AdapterResult()
         response.requestID = id
         response.error = message
+        response.effectState = .notDispatched
         try await sendAdapterPayload(.adapterResult(response), connection: connection)
     }
 
@@ -493,13 +560,9 @@ final class SageCoreClient: @unchecked Sendable {
     }
 
     private static func socketPath() throws -> String {
-        let support = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        return support.appendingPathComponent("Sage/sage-core.sock").path
+        let paths = try SageRuntimePaths.current()
+        try paths.prepareForUse()
+        return paths.socketPath
     }
 
     private static func proof(

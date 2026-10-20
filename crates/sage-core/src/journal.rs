@@ -107,6 +107,16 @@ impl LocalStore {
                 transaction.execute("UPDATE action_journal SET state='cancelled',updated_at=?3 WHERE run_id=?1 AND action_id=?2 AND state IN ('prepared','dispatched','uncertain')",
                     params![binding.task_id.to_string(),binding.action_id.to_string(),chrono::Utc::now().to_rfc3339()])?;
             }
+            if kind == "response" {
+                use prost::Message;
+                use sage_protocol::sage::ipc::v2::{AdapterEffectState, AdapterResult};
+                if AdapterResult::decode(bytes).is_ok_and(|response|
+                    response.request_id == request_id && !response.success
+                    && response.effect_state == AdapterEffectState::NotDispatched as i32) {
+                    transaction.execute("UPDATE action_journal SET state='failed',updated_at=?3 WHERE run_id=?1 AND action_id=?2 AND action_digest=?4 AND state IN ('prepared','dispatched','uncertain')",
+                        params![binding.task_id.to_string(),binding.action_id.to_string(),chrono::Utc::now().to_rfc3339(),binding.action_digest])?;
+                }
+            }
             transaction.commit()?;
             Ok(())
         })

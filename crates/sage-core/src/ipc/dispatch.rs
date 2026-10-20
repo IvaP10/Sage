@@ -375,6 +375,7 @@ impl CommandDispatcher {
         let sender = if intent_control
             || correction
             || streamed_submit
+            || matches!(command.command.as_ref(), Some(wire::ui_command::Command::WorldModelCommand(command)) if command.operation == "cancel_setup_check")
             || matches!(
                 command.command,
                 Some(
@@ -384,7 +385,7 @@ impl CommandDispatcher {
                 )
             ) {
             &self.control
-        } else if is_lan_observation_command(&command) {
+        } else if is_observation_command(&command) {
             &self.observation
         } else {
             &self.regular
@@ -425,11 +426,11 @@ impl CommandDispatcher {
     }
 }
 
-fn is_lan_observation_command(command: &wire::UiCommand) -> bool {
+fn is_observation_command(command: &wire::UiCommand) -> bool {
     matches!(
         command.command.as_ref(),
         Some(wire::ui_command::Command::WorldModelCommand(world_model))
-            if matches!(world_model.operation.as_str(), "discover_upnp_media_renderers" | "observe_upnp_transport" | "observe_upnp_protocol_info")
+            if matches!(world_model.operation.as_str(), "discover_upnp_media_renderers" | "observe_upnp_transport" | "observe_upnp_protocol_info" | "check_setup_accessibility" | "check_setup_browser")
     ) || matches!(
         command.command.as_ref(),
         Some(wire::ui_command::Command::PeerCommand(wire::PeerCommand {
@@ -631,7 +632,7 @@ mod tests {
                 },
             )),
         };
-        assert!(is_lan_observation_command(&lan_discovery));
+        assert!(is_observation_command(&lan_discovery));
 
         let renderer_state = wire::UiCommand {
             request_id: Uuid::new_v4().to_string(),
@@ -642,7 +643,7 @@ mod tests {
                 },
             )),
         };
-        assert!(is_lan_observation_command(&renderer_state));
+        assert!(is_observation_command(&renderer_state));
 
         let renderer_protocols = wire::UiCommand {
             request_id: Uuid::new_v4().to_string(),
@@ -653,7 +654,19 @@ mod tests {
                 },
             )),
         };
-        assert!(is_lan_observation_command(&renderer_protocols));
+        assert!(is_observation_command(&renderer_protocols));
+
+        for operation in ["check_setup_accessibility", "check_setup_browser"] {
+            assert!(is_observation_command(&wire::UiCommand {
+                request_id: Uuid::new_v4().to_string(),
+                command: Some(wire::ui_command::Command::WorldModelCommand(
+                    wire::WorldModelCommand {
+                        operation: operation.into(),
+                        ..Default::default()
+                    }
+                )),
+            }));
+        }
 
         let application_discovery = wire::UiCommand {
             request_id: Uuid::new_v4().to_string(),
@@ -664,10 +677,8 @@ mod tests {
                 },
             )),
         };
-        assert!(!is_lan_observation_command(&application_discovery));
-        assert!(!is_lan_observation_command(&stop(
-            Uuid::new_v4().to_string()
-        )));
+        assert!(!is_observation_command(&application_discovery));
+        assert!(!is_observation_command(&stop(Uuid::new_v4().to_string())));
 
         let peer_discovery = wire::UiCommand {
             request_id: Uuid::new_v4().to_string(),
@@ -680,7 +691,76 @@ mod tests {
                 )),
             })),
         };
-        assert!(is_lan_observation_command(&peer_discovery));
+        assert!(is_observation_command(&peer_discovery));
+    }
+
+    #[tokio::test]
+    async fn setup_cancellation_bypasses_a_saturated_regular_lane() {
+        let data = tempfile::tempdir().unwrap();
+        let core = SageCore::new_with_secret_store(
+            crate::config::CoreConfig::for_test(data.path()),
+            Arc::new(crate::model::UnconfiguredModelProvider),
+            Arc::new(crate::secrets::testing::MemorySecretStore::default()),
+        )
+        .unwrap();
+        core.unlock_storage().await.unwrap();
+        let (responses, mut receiver) = mpsc::channel(1);
+        let dispatcher = CommandDispatcher::new(core.clone(), responses);
+        let state = || wire::UiCommand {
+            request_id: Uuid::new_v4().to_string(),
+            command: Some(wire::ui_command::Command::GetState(Default::default())),
+        };
+        dispatcher.enqueue(state()).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while receiver.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        dispatcher.enqueue(state()).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while dispatcher.regular.capacity() != 16 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..16 {
+            dispatcher.enqueue(state()).unwrap();
+        }
+        let key = crate::commands::SubmissionKey {
+            id: Uuid::new_v4(),
+            digest: "a".repeat(64),
+        };
+        dispatcher
+            .enqueue(wire::UiCommand {
+                request_id: Uuid::new_v4().to_string(),
+                command: Some(wire::ui_command::Command::WorldModelCommand(
+                    wire::WorldModelCommand {
+                        operation: "cancel_setup_check".into(),
+                        id: key.id.to_string(),
+                        json: serde_json::json!({"submission_digest": key.digest}).to_string(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .unwrap();
+        timeout(Duration::from_secs(1), async {
+            while let Some(wire::frame::Payload::CoreEvent(event)) = receiver.recv().await {
+                if let Some(wire::core_event::Event::WorldModelState(state)) = event.event {
+                    let reply: serde_json::Value = serde_json::from_str(&state.json).unwrap();
+                    if reply["setup_check_cancelled"]["id"] == key.id.to_string() {
+                        return;
+                    }
+                }
+            }
+            panic!("setup cancellation response was lost");
+        })
+        .await
+        .expect("setup cancellation was held behind regular work");
+        drop(dispatcher);
+        drop(receiver);
     }
 
     #[tokio::test]

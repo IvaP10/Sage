@@ -1,12 +1,9 @@
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{CoreError, CoreResult};
 
-const SERVICE: &str = "com.ivanpadeliya.sage";
 const IPC_SECRET_ACCOUNT: &str = "local-ipc-v2";
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -32,75 +29,53 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, account: &str) -> CoreResult<Option<SecretBytes>>;
     fn set(&self, account: &str, secret: &SecretBytes) -> CoreResult<()>;
     fn delete(&self, account: &str) -> CoreResult<()>;
+    /// Backends with persistent files override this to publish atomically.
+    fn get_or_create(&self, account: &str, length: usize) -> CoreResult<SecretBytes> {
+        if !(1..=16 * 1024).contains(&length) {
+            return Err(CoreError::SecretStore(
+                "Local credential length is invalid".into(),
+            ));
+        }
+        if let Some(value) = self.get(account)? {
+            if value.expose().len() != length {
+                return Err(CoreError::SecretStore(
+                    "Local credential has an invalid length".into(),
+                ));
+            }
+            return Ok(value);
+        }
+        let value = random_secret(length)?;
+        self.set(account, &value)?;
+        Ok(value)
+    }
 }
 
-#[derive(Debug, Default)]
-pub struct OsSecretStore;
-
-impl SecretStore for OsSecretStore {
-    fn get(&self, account: &str) -> CoreResult<Option<SecretBytes>> {
-        let entry = keyring::Entry::new(SERVICE, account)
-            .map_err(|error| CoreError::SecretStore(error.to_string()))?;
-        let encoded = match entry.get_password() {
-            Ok(encoded) => Zeroizing::new(encoded),
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(error) => return Err(CoreError::SecretStore(error.to_string())),
-        };
-        let decoded = STANDARD
-            .decode(encoded.as_bytes())
-            .map_err(|_| CoreError::SecretStore("secure-store value was malformed".into()))?;
-        Ok(Some(SecretBytes::new(decoded)))
+pub(crate) fn random_secret(length: usize) -> CoreResult<SecretBytes> {
+    if !(1..=16 * 1024).contains(&length) {
+        return Err(CoreError::SecretStore(
+            "Local credential length is invalid".into(),
+        ));
     }
-
-    fn set(&self, account: &str, secret: &SecretBytes) -> CoreResult<()> {
-        let entry = keyring::Entry::new(SERVICE, account)
-            .map_err(|error| CoreError::SecretStore(error.to_string()))?;
-        let encoded = Zeroizing::new(STANDARD.encode(secret.expose()));
-        entry
-            .set_password(encoded.as_str())
-            .map_err(|error| CoreError::SecretStore(error.to_string()))
-    }
-
-    fn delete(&self, account: &str) -> CoreResult<()> {
-        let entry = keyring::Entry::new(SERVICE, account)
-            .map_err(|error| CoreError::SecretStore(error.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(CoreError::SecretStore(error.to_string())),
-        }
-    }
+    let mut bytes = Zeroizing::new(vec![0; length]);
+    getrandom::fill(bytes.as_mut_slice())
+        .map_err(|_| CoreError::SecretStore("Secure randomness unavailable".into()))?;
+    Ok(SecretBytes::new(std::mem::take(&mut *bytes)))
 }
 
 pub fn load_or_create_ipc_secret(store: Arc<dyn SecretStore>) -> CoreResult<SecretBytes> {
-    if let Some(secret) = store.get(IPC_SECRET_ACCOUNT)? {
-        if secret.expose().len() != 32 {
-            return Err(CoreError::SecretStore(
-                "local IPC key has an invalid length".into(),
-            ));
-        }
-        return Ok(secret);
-    }
-
-    let mut bytes = Zeroizing::new(vec![0_u8; 32]);
-    getrandom::fill(bytes.as_mut_slice())
-        .map_err(|error| CoreError::SecretStore(format!("secure randomness failed: {error}")))?;
-    let secret = SecretBytes::new(bytes.to_vec());
-    store.set(IPC_SECRET_ACCOUNT, &secret)?;
-    Ok(secret)
+    store.get_or_create(IPC_SECRET_ACCOUNT, 32)
 }
 
 /// Browser hosts receive only their role key, never the native UI credential.
 pub fn install_browser_ipc_secret(
     directory: &std::path::Path,
     root: &SecretBytes,
-    store: &dyn SecretStore,
 ) -> CoreResult<()> {
     let secret = crate::ipc::derive_browser_secret(root);
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let _ = store;
         std::fs::create_dir_all(directory)?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
         let staged = directory.join(format!(".browser-key-{}", uuid::Uuid::new_v4()));
@@ -116,14 +91,10 @@ pub fn install_browser_ipc_secret(
     Ok(())
 }
 
-pub fn load_browser_ipc_secret(
-    directory: &std::path::Path,
-    store: &dyn SecretStore,
-) -> CoreResult<SecretBytes> {
+pub fn load_browser_ipc_secret(directory: &std::path::Path) -> CoreResult<SecretBytes> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let _ = store;
         let path = directory.join("browser-ipc-v2.key");
         let metadata = std::fs::symlink_metadata(&path)?;
         if !metadata.is_file()

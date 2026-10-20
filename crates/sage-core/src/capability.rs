@@ -344,7 +344,21 @@ fn requirements(
                 BTreeSet::from([Op::Observe, Op::Control, Op::Network]),
             )
         }
+        Action::InspectBrowserPage {} => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(metadata.get("browser_target").ok_or_else(|| {
+                    CoreError::CapabilityRejected("Paired browser target is missing".into())
+                })?)?;
+            target.validate()?;
+            (
+                CapabilityResource::BrowserOrigin {
+                    origin: target.origin,
+                },
+                BTreeSet::from([Op::Observe]),
+            )
+        }
         Action::SetBrowserControl { .. }
+        | Action::SearchBrowserPage { .. }
         | Action::FillBrowserField { .. }
         | Action::SelectBrowserOption { .. }
         | Action::FollowBrowserLink { .. }
@@ -376,9 +390,17 @@ fn requirements(
                     .into(),
             ));
         }
+        Action::InspectApplication { application } => (
+            CapabilityResource::Application {
+                identifier: application.clone(),
+            },
+            BTreeSet::from([Op::Observe]),
+        ),
         Action::OpenApplication { application }
+        | Action::OpenBrowserTab { application, .. }
         | Action::SetApplicationControl { application, .. }
         | Action::ActivateApplicationControl { application, .. }
+        | Action::SetApplicationToggle { application, .. }
         | Action::ClickElement { application, .. }
         | Action::TypeText { application, .. }
         | Action::PressShortcut { application, .. }

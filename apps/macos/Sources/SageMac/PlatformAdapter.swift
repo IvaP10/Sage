@@ -3,18 +3,6 @@ import ApplicationServices
 import CryptoKit
 import Foundation
 
-/// A cancelled signature check may still be inside a synchronous system call.
-/// Keep preparation on one actor so repeated transcripts cannot start an
-/// unbounded set of inspections. Queued cancelled work is discarded on entry.
-private actor ApplicationIdentityPreparation {
-    func inspect(_ url: URL) throws -> Sage_Ipc_V2_ApplicationTarget {
-        try Task.checkCancellation()
-        let target = try SignedApplicationIdentity.inspect(url)
-        try Task.checkCancellation()
-        return target
-    }
-}
-
 private struct FocusedReferenceObservation: Sendable {
     var accessibilityAvailable: Bool
     var hasWindow: Bool
@@ -753,6 +741,7 @@ final class PlatformAdapter {
     private var previousApplication: NSRunningApplication?
     private var activationObserver: NSObjectProtocol?
     private var usedGrants: [String: Date] = [:]
+    private var dispatchedExecutionRequests: Set<String> = []
     private let applicationPreparation = ApplicationIdentityPreparation()
     private let referencePreparation = FocusedReferencePreparation()
     private let discoveryPreparation = InterfaceDiscoveryPreparation()
@@ -760,6 +749,7 @@ final class PlatformAdapter {
     private let textEntryPreparation = NativeTextEntryPreparation()
     private let controlActivation = NativeControlActivation()
     private let screenTextOCR = ScreenTextOCR()
+    private let browserTabOpening = BrowserTabOpening()
 
     init() {
         previousApplication = NSWorkspace.shared.frontmostApplication
@@ -781,6 +771,8 @@ final class PlatformAdapter {
             let payload = try JSONSerialization.jsonObject(with: Data(request.json.utf8)) as? [String: Any] ?? [:]
             let data: [String: Any]
             switch request.operation {
+            case "readiness":
+                data = ["accessibility_allowed": AXIsProcessTrusted()]
             case "reference": data = try await reference(payload)
             case "observe": data = try observe(payload)
             case "application_identity":
@@ -797,6 +789,20 @@ final class PlatformAdapter {
                 result.applicationTarget = target
                 result.observedProcessID = UInt32(pid)
                 data = [:]
+            case "observe_browser_tab":
+                guard request.hasApplicationTarget, let id = payload["binding_id"] as? String,
+                      UUID(uuidString: id) != nil, let url = payload["url"] as? String else { throw failure("Missing browser opening receipt") }
+                let target = request.applicationTarget
+                let app = try exactRunning(target)
+                let pid = app.processIdentifier
+                guard excludedReference(app) == nil else { throw failure("Browser observation is excluded in Sage settings") }
+                try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
+                let readback = try await browserTabOpening.observe(id: id, processID: pid, url: url, codeDigest: target.codeDigest,
+                    deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+                guard !app.isTerminated else { throw failure("Browser exited during verification") }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(pid)
+                data = ["binding_id": id, "url": readback.url, "new_tab": true, "navigation_verified_ms": readback.elapsedMilliseconds]
             case "observe_application_control":
                 guard request.hasApplicationTarget else { throw failure("Missing typed application identity") }
                 let target = request.applicationTarget
@@ -835,17 +841,56 @@ final class PlatformAdapter {
                     "value": interfaceValueJSON(readback.value),
                     "observed_at": formatter.string(from: readback.observedAt),
                 ]
+            case "prepare_application_toggle", "refresh_application_toggle", "observe_application_toggle":
+                guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
+                let target = request.applicationTarget
+                let app = try await controlApplication(target)
+                let processID = app.processIdentifier
+                let intent = try nativeToggleIntent(payload["action"] as? [String: Any] ?? payload)
+                if request.operation == "observe_application_toggle" {
+                    guard let value = payload["toggle_anchor"] else { throw failure("Missing native toggle binding") }
+                    let anchor = try decodeToggleAnchor(value)
+                    let readback = try await controlActivation.readToggle(processID: processID, anchor: anchor, intent: intent)
+                    try await validateControlApplication(app, target: target)
+                    let formatter = ISO8601DateFormatter()
+                    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                    data = [
+                        "binding_id": readback.bindingID, "control_id": readback.controlID,
+                        "selector": ["role": readback.selector.role, "label": readback.selector.label],
+                        "value": readback.value, "observed_at": formatter.string(from: readback.observedAt),
+                    ]
+                } else {
+                    let prior = payload["prior_anchor"]
+                    let anchor: NativeToggleAnchor
+                    if request.operation == "refresh_application_toggle" {
+                        guard let prior, !(prior is NSNull) else { throw failure("Missing prior native toggle binding") }
+                        anchor = try await controlActivation.refreshToggle(
+                            processID: processID, anchor: decodeToggleAnchor(prior), intent: intent
+                        )
+                    } else {
+                        guard prior == nil || prior is NSNull else { throw failure("Initial toggle cannot reuse a binding") }
+                        try requireAccessibility(firstUse: request)
+                        anchor = try await controlActivation.prepareToggle(processID: processID, intent: intent)
+                    }
+                    try await validateControlApplication(app, target: target)
+                    guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+                        throw failure("Native toggle preparation expired")
+                    }
+                    data = ["toggle_anchor": try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
             case "prepare_application_activation", "refresh_application_activation", "observe_application_activation":
                 guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
                 let target = request.applicationTarget
-                let app = try await activationApplication(target)
+                let app = try await controlApplication(target)
                 let processID = app.processIdentifier
                 let intent = try nativeActivationIntent(payload["action"] as? [String: Any] ?? payload)
                 if request.operation == "observe_application_activation" {
                     guard let value = payload["activation_anchor"] else { throw failure("Missing native activation binding") }
                     let anchor = try decodeActivationAnchor(value)
                     let readback = try await controlActivation.read(processID: processID, anchor: anchor, intent: intent)
-                    try await validateActivationApplication(app, target: target)
+                    try await validateControlApplication(app, target: target)
                     let formatter = ISO8601DateFormatter()
                     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
                     data = [
@@ -864,9 +909,10 @@ final class PlatformAdapter {
                         )
                     } else {
                         guard prior == nil || prior is NSNull else { throw failure("Initial activation cannot reuse a binding") }
+                        try requireAccessibility(firstUse: request)
                         anchor = try await controlActivation.prepare(processID: processID, intent: intent)
                     }
-                    try await validateActivationApplication(app, target: target)
+                    try await validateControlApplication(app, target: target)
                     guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
                         throw failure("Native activation preparation expired")
                     }
@@ -877,53 +923,29 @@ final class PlatformAdapter {
             case "prepare_application_text_entry":
                 guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
                 let target = request.applicationTarget
-                guard let active = currentExternalApplication(),
-                      active.bundleIdentifier == target.identifier,
-                      active.processIdentifier > 0 else {
-                    throw failure("The requested application is not the current external target")
-                }
-                let app = try exactRunning(target)
+                let app = try await controlApplication(target)
                 let processID = app.processIdentifier
-                guard active.processIdentifier == processID else {
-                    throw failure("The foreground application's process changed during text preparation")
-                }
-                try await Task.detached(priority: .userInitiated) {
-                    try SignedApplicationIdentity.validateProcess(processID, target: target)
-                }.value
                 guard payload["prior_anchor"] == nil || payload["prior_anchor"] is NSNull else {
                     throw failure("Initial focused text-entry preparation cannot reuse a prior binding")
                 }
                 let selector = try nativeTextEntrySelector(payload["selector"])
                 let text = payload["text"] as? String ?? ""
+                try requireAccessibility(firstUse: request)
                 let anchor = try await textEntryPreparation.prepare(
                     processID: processID,
                     selector: selector,
                     text: text
                 )
-                guard currentExternalApplication()?.processIdentifier == processID,
-                      NSRunningApplication(processIdentifier: processID)?.isTerminated == false,
-                      request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
-                    throw failure("The signed foreground app changed during text preparation")
-                }
+                try await validateControlApplication(app, target: target)
+                guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else { throw failure("Native text preparation expired") }
                 result.applicationTarget = target
                 result.observedProcessID = UInt32(processID)
                 data = ["text_entry_anchor": try textEntryAnchorJSON(anchor)]
             case "refresh_application_text_entry":
                 guard request.hasApplicationTarget else { throw failure("Missing signed application target") }
                 let target = request.applicationTarget
-                guard let active = currentExternalApplication(),
-                      active.bundleIdentifier == target.identifier,
-                      active.processIdentifier > 0 else {
-                    throw failure("The requested application is no longer the current external target")
-                }
-                let app = try exactRunning(target)
+                let app = try await controlApplication(target)
                 let processID = app.processIdentifier
-                guard active.processIdentifier == processID else {
-                    throw failure("The foreground application's process changed during text refresh")
-                }
-                try await Task.detached(priority: .userInitiated) {
-                    try SignedApplicationIdentity.validateProcess(processID, target: target)
-                }.value
                 guard let priorValue = payload["prior_anchor"], !(priorValue is NSNull) else {
                     throw failure("Focused text-entry refresh omitted the original binding")
                 }
@@ -938,11 +960,8 @@ final class PlatformAdapter {
                     anchor: priorAnchor,
                     text: text
                 )
-                guard currentExternalApplication()?.processIdentifier == processID,
-                      NSRunningApplication(processIdentifier: processID)?.isTerminated == false,
-                      request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
-                    throw failure("The signed foreground app changed during text refresh")
-                }
+                try await validateControlApplication(app, target: target)
+                guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else { throw failure("Native text preparation expired") }
                 result.applicationTarget = target
                 result.observedProcessID = UInt32(processID)
                 data = ["text_entry_anchor": try textEntryAnchorJSON(anchor)]
@@ -951,28 +970,14 @@ final class PlatformAdapter {
                 let target = request.applicationTarget
                 let controlID = payload["control_id"] as? String ?? ""
                 let bindingID = payload["binding_id"] as? String ?? ""
-                guard let active = currentExternalApplication(),
-                      active.bundleIdentifier == target.identifier,
-                      active.processIdentifier > 0 else {
-                    throw failure("The focused text-field target is no longer active")
-                }
-                let app = try exactRunning(target)
+                let app = try await controlApplication(target)
                 let processID = app.processIdentifier
-                guard active.processIdentifier == processID else {
-                    throw failure("The focused text-field process changed before readback")
-                }
-                try await Task.detached(priority: .userInitiated) {
-                    try SignedApplicationIdentity.validateProcess(processID, target: target)
-                }.value
                 let readback = try await textEntryPreparation.read(
                     processID: processID,
                     controlID: controlID,
                     bindingID: bindingID
                 )
-                guard currentExternalApplication()?.processIdentifier == processID,
-                      NSRunningApplication(processIdentifier: processID)?.isTerminated == false else {
-                    throw failure("The signed foreground app changed during text readback")
-                }
+                try await validateControlApplication(app, target: target)
                 result.applicationTarget = target
                 result.observedProcessID = UInt32(processID)
                 let formatter = ISO8601DateFormatter()
@@ -991,6 +996,7 @@ final class PlatformAdapter {
                 guard let app,
                       app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
                       !app.isTerminated,
+                      excludedReference(app) == nil,
                       let bundleURL = app.bundleURL else {
                     throw failure("There is no current external application to inspect")
                 }
@@ -1008,6 +1014,7 @@ final class PlatformAdapter {
                     || (visibleApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
                         && previousApplication?.processIdentifier == processID)
                 guard stillCurrent,
+                      excludedReference(app) == nil,
                       NSRunningApplication(processIdentifier: processID)?.isTerminated == false else {
                     throw failure("The foreground application changed during passive discovery")
                 }
@@ -1127,6 +1134,10 @@ final class PlatformAdapter {
             result.json = String(decoding: try JSONSerialization.data(withJSONObject: data), as: UTF8.self)
             result.success = true
         } catch { result.error = error.localizedDescription }
+        if request.operation == "execute" {
+            result.effectState = dispatchedExecutionRequests.remove(request.requestID) == nil
+                ? .notDispatched : .dispatched
+        }
         return result
     }
 
@@ -1404,13 +1415,14 @@ final class PlatformAdapter {
         let grant = request.grant
         let target = request.applicationTarget
         let actionKind = action["type"] as? String ?? ""
+        let expectedOperations: Set<String> = actionKind == "inspect_application" ? ["observe"] : ["observe", "control"]
         guard request.hasGrant, request.hasApplicationTarget, grant.policyVersion == 2, grant.domain == "native",
               UUID(uuidString: grant.grantID) != nil, UUID(uuidString: grant.runID) != nil,
               UUID(uuidString: grant.actionID) != nil, UUID(uuidString: grant.workerSession) != nil,
-              grant.operations.count == 2, Set(grant.operations) == ["observe", "control"],
+              grant.operations.count == expectedOperations.count, Set(grant.operations) == expectedOperations,
               grant.actionDigest.utf8.count == 64,
               grant.actionDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              ["open_application", "set_application_control", "type_text", "activate_application_control"].contains(actionKind),
+              ["open_application", "open_browser_tab", "inspect_application", "set_application_control", "type_text", "activate_application_control", "set_application_toggle"].contains(actionKind),
               action["application"] as? String == target.identifier,
               target.identifier != Bundle.main.bundleIdentifier,
               case .application(let identifier) = grant.resource, identifier == target.identifier else {
@@ -1421,9 +1433,26 @@ final class PlatformAdapter {
         guard expires > Date(), usedGrants[grant.grantID] == nil else { throw failure("Application grant expired or was already used") }
         // Consume before validation or dispatch. A failed attempt needs a fresh grant.
         usedGrants[grant.grantID] = expires
+        if actionKind == "open_browser_tab" { try requireAccessibility(firstUse: request) }
         try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validate(target) }.value
         guard !Task.isCancelled, expires > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
             throw failure("Application grant expired during validation")
+        }
+        if actionKind == "open_browser_tab" {
+            return try await executeBrowserTab(request, action, target, expires)
+        }
+        if actionKind == "inspect_application" {
+            try requireAccessibility(firstUse: request)
+            let app = try await controlApplication(target)
+            let observation = try await reference(["reference_kind": "application"])
+            try await validateControlApplication(app, target: target)
+            guard observation["active_application"] as? String == target.identifier,
+                  observation["available"] as? Bool == true,
+                  let controls = observation["visible_controls"] as? [[String: Any]], controls.count <= 128,
+                  try JSONSerialization.data(withJSONObject: observation).count <= 32 * 1024 else {
+                throw failure("The named application does not expose a bounded foreground interface snapshot")
+            }
+            return (app, ["observation": observation])
         }
         if actionKind == "set_application_control" {
             return try await executeApplicationControl(request, payload, action, target, expires)
@@ -1431,32 +1460,34 @@ final class PlatformAdapter {
         if actionKind == "type_text" {
             return try await executeApplicationTextEntry(request, payload, action, target, expires)
         }
+        if actionKind == "set_application_toggle" {
+            let app = try await controlApplication(target)
+            guard let value = payload["application_toggle_anchor"] else { throw failure("Missing prepared native toggle") }
+            let anchor = try decodeToggleAnchor(value)
+            let intent = try nativeToggleIntent(action)
+            let deadline = min(expires, Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+            _ = try await controlActivation.refreshToggle(processID: app.processIdentifier, anchor: anchor, intent: intent)
+            dispatchedExecutionRequests.insert(request.requestID)
+            try await foregroundPreparedApplication(app, deadline: deadline)
+            try await controlActivation.setToggle(
+                processID: app.processIdentifier, anchor: anchor, intent: intent, deadline: deadline
+            )
+            try await validateControlApplication(app, target: target)
+            return (app, ["attempted": true, "external_effects_verified": false])
+        }
         if actionKind == "activate_application_control" {
-            let app = try await activationApplication(target)
+            let app = try await controlApplication(target)
             guard let value = payload["application_activation_anchor"] else { throw failure("Missing prepared native activation") }
             let anchor = try decodeActivationAnchor(value)
             let intent = try nativeActivationIntent(action)
             let deadline = min(expires, Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
             _ = try await controlActivation.refresh(processID: app.processIdentifier, anchor: anchor, intent: intent)
-            try Task.checkCancellation()
-            guard deadline > Date(), !app.isTerminated,
-                  currentExternalApplication()?.processIdentifier == app.processIdentifier,
-                  excludedReference(app) == nil, app.activate() else {
-                throw failure("The approved application could not be activated")
-            }
-            let activationDeadline = min(deadline, Date().addingTimeInterval(0.5))
-            while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-                try Task.checkCancellation()
-                guard Date() < activationDeadline,
-                      currentExternalApplication()?.processIdentifier == app.processIdentifier else {
-                    throw failure("The foreground application changed before native activation")
-                }
-                try await Task.sleep(for: .milliseconds(25))
-            }
+            dispatchedExecutionRequests.insert(request.requestID)
+            try await foregroundPreparedApplication(app, deadline: deadline)
             try await controlActivation.activate(
                 processID: app.processIdentifier, anchor: anchor, intent: intent, deadline: deadline
             )
-            try await validateActivationApplication(app, target: target)
+            try await validateControlApplication(app, target: target)
             return (app, ["activated": true, "external_effects_verified": false])
         }
         if !NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier).isEmpty {
@@ -1466,18 +1497,65 @@ final class PlatformAdapter {
             guard !Task.isCancelled, expires > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
                 throw failure("Application grant expired during process validation")
             }
-            guard app.activate() else { throw failure("Application did not activate") }
+            if !app.isActive {
+                dispatchedExecutionRequests.insert(request.requestID)
+                NSApp.yieldActivation(to: app)
+                guard app.activate(from: .current, options: [.activateAllWindows]) else { throw failure("Application did not activate") }
+            }
             return (app, [:])
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = false
         // No arguments, environment, URLs or documents can be supplied by the model.
+        dispatchedExecutionRequests.insert(request.requestID)
         let app = try await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: target.bundlePath), configuration: configuration)
         guard app.bundleIdentifier == target.identifier,
               app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target.bundlePath else {
             throw failure("Launch result differs from the approved bundle")
         }
         return (app, [:])
+    }
+
+    private func executeBrowserTab(_ request: Sage_Ipc_V2_AdapterRequest, _ action: [String: Any],
+        _ target: Sage_Ipc_V2_ApplicationTarget, _ expiry: Date) async throws -> (NSRunningApplication, [String: Any]) {
+        let exclusions = UserDefaults.standard.string(forKey: ScreenObservationExclusionPolicy.settingsKey) ?? ""
+        guard !ScreenObservationExclusionPolicy.excludes(identifier: target.identifier, configuration: exclusions) else {
+            throw failure("Browser control and observation are excluded in Sage settings")
+        }
+        guard let raw = action["url"] as? String, let url = BrowserTabOpening.destination(raw),
+              let bundle = Bundle(url: URL(fileURLWithPath: target.bundlePath)),
+              let types = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]],
+              types.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains("https") == true }) else {
+            throw failure("The approved application is not an installed HTTPS URL handler")
+        }
+        let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier)
+        guard candidates.count <= 1 else { throw failure("Browser process is ambiguous") }
+        let existing = candidates.isEmpty ? nil : try exactRunning(target)
+        if let existing {
+            let pid = existing.processIdentifier
+            try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
+        }
+        let id = try await browserTabOpening.prepare(processID: existing?.processIdentifier, url: raw, codeDigest: target.codeDigest)
+        do {
+            try Task.checkCancellation()
+            guard expiry > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else { throw failure("Browser opening grant expired") }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = false
+            configuration.activates = true
+            configuration.addsToRecentItems = false
+            dispatchedExecutionRequests.insert(request.requestID)
+            NSApp.yieldActivation(toApplicationWithBundleIdentifier: target.identifier)
+            let started = Date()
+            let app = try await NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: target.bundlePath), configuration: configuration)
+            guard app.bundleIdentifier == target.identifier,
+                  app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target.bundlePath,
+                  existing == nil || existing?.processIdentifier == app.processIdentifier else { throw failure("URL dispatch returned another browser process") }
+            try await browserTabOpening.dispatched(id, processID: app.processIdentifier)
+            return (app, ["binding_id": id, "url_dispatched": true, "dispatch_ms": Int(Date().timeIntervalSince(started) * 1000)])
+        } catch {
+            await browserTabOpening.discard(id)
+            throw error
+        }
     }
 
     private func executeApplicationControl(
@@ -1542,6 +1620,7 @@ final class PlatformAdapter {
               request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
             throw failure("The approved foreground application changed during target validation")
         }
+        dispatchedExecutionRequests.insert(request.requestID)
         let setSucceeded = try await discoveryPreparation.setControlValue(
             processID: processID,
             controlID: controlID,
@@ -1582,34 +1661,15 @@ final class PlatformAdapter {
         if let selector, (selector.role != anchor.role || selector.label != anchor.label) {
             throw failure("Focused field differs from the approved selector")
         }
-        guard let active = currentExternalApplication(),
-              active.bundleIdentifier == target.identifier,
-              active.processIdentifier == pid_t(anchor.processID),
-              active.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            throw failure("The approved signed application is no longer the external target")
-        }
-        let app = try exactRunning(target)
+        let app = try await controlApplication(target)
         let processID = app.processIdentifier
-        guard active.processIdentifier == processID,
-              !app.isTerminated,
-              !Task.isCancelled,
-              grantExpiry > Date(),
-              request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+        let deadline = min(grantExpiry, Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+        guard UInt32(processID) == anchor.processID, !Task.isCancelled, deadline > Date() else {
             throw failure("The approved app or one-use text-entry grant changed before dispatch")
         }
-        try await Task.detached(priority: .userInitiated) {
-            try SignedApplicationIdentity.validateProcess(processID, target: target)
-        }.value
-        guard currentExternalApplication()?.processIdentifier == processID,
-              grantExpiry > Date(),
-              request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
-            throw failure("The approved application changed during target validation")
-        }
-        try await textEntryPreparation.insert(processID: processID, anchor: anchor, text: text)
-        guard currentExternalApplication()?.processIdentifier == processID,
-              NSRunningApplication(processIdentifier: processID)?.isTerminated == false else {
-            throw failure("The signed foreground target changed during text insertion")
-        }
+        dispatchedExecutionRequests.insert(request.requestID)
+        try await textEntryPreparation.insert(processID: processID, anchor: anchor, text: text, deadline: deadline)
+        try await validateControlApplication(app, target: target)
         return (app, [
             "control_id": anchor.controlID,
             "value_sha256": anchor.expectedValueSHA256,
@@ -1617,18 +1677,40 @@ final class PlatformAdapter {
         ])
     }
 
-    private func activationApplication(_ target: Sage_Ipc_V2_ApplicationTarget) async throws -> NSRunningApplication {
+    private func controlApplication(_ target: Sage_Ipc_V2_ApplicationTarget) async throws -> NSRunningApplication {
         let app = try exactRunning(target)
-        try await validateActivationApplication(app, target: target)
+        try await validateControlApplication(app, target: target)
         return app
     }
 
-    private func validateActivationApplication(_ app: NSRunningApplication, target: Sage_Ipc_V2_ApplicationTarget) async throws {
+    private func foregroundPreparedApplication(_ app: NSRunningApplication, deadline: Date) async throws {
+        try Task.checkCancellation()
+        guard deadline > Date(), !app.isTerminated,
+              currentExternalApplication()?.processIdentifier == app.processIdentifier,
+              excludedReference(app) == nil else {
+            throw failure("The approved application could not be activated")
+        }
+        if !app.isActive {
+            NSApp.yieldActivation(to: app)
+            guard app.activate(from: .current, options: [.activateAllWindows]) else { throw failure("The approved application could not be activated") }
+        }
+        let activationDeadline = min(deadline, Date().addingTimeInterval(0.5))
+        while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+            try Task.checkCancellation()
+            guard Date() < activationDeadline,
+                  currentExternalApplication()?.processIdentifier == app.processIdentifier else {
+                throw failure("The foreground application changed before native control")
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    private func validateControlApplication(_ app: NSRunningApplication, target: Sage_Ipc_V2_ApplicationTarget) async throws {
         let processID = app.processIdentifier
         guard processID > 0, !app.isTerminated,
               let active = currentExternalApplication(), active.processIdentifier == processID,
               active.bundleIdentifier == target.identifier, excludedReference(active) == nil else {
-            throw failure("The native activation target changed or is excluded from observation")
+            throw failure("The native control target changed or is excluded from observation")
         }
         try await Task.detached(priority: .userInitiated) {
             try SignedApplicationIdentity.validateProcess(processID, target: target)
@@ -1636,30 +1718,43 @@ final class PlatformAdapter {
         try Task.checkCancellation()
         guard currentExternalApplication()?.processIdentifier == processID,
               !app.isTerminated, excludedReference(app) == nil else {
-            throw failure("The native activation application changed during identity validation")
+            throw failure("The native control application changed during identity validation")
         }
     }
 
     private func nativeActivationIntent(_ value: [String: Any]) throws -> NativeActivationIntent {
-        func selector(_ key: String, activation: Bool) throws -> NativeActivationSelector {
-            guard let raw = value[key] as? [String: Any],
-                  Set(raw.keys).isSubset(of: ["role", "label", "automation_id", "browser_selector"]),
-                  raw["automation_id"] == nil || raw["automation_id"] is NSNull,
-                  raw["browser_selector"] == nil || raw["browser_selector"] is NSNull,
-                  let role = raw["role"] as? String, let label = raw["label"] as? String else {
-                throw NativeActivationError.invalidSelector
-            }
-            let result = NativeActivationSelector(role: role, label: label)
-            try result.validate(activation: activation)
-            return result
-        }
         guard let rawVisible = value["expected_visible"] as? NSNumber,
               CFGetTypeID(rawVisible) == CFBooleanGetTypeID() else { throw NativeActivationError.invalidSelector }
         return NativeActivationIntent(
-            selector: try selector("selector", activation: true),
-            expectedSelector: try selector("expected_selector", activation: false),
+            selector: try nativeSemanticSelector(value["selector"], activation: true),
+            expectedSelector: try nativeSemanticSelector(value["expected_selector"], activation: false),
             expectedVisible: rawVisible.boolValue
         )
+    }
+
+    private func nativeSemanticSelector(_ value: Any?, activation: Bool) throws -> NativeActivationSelector {
+        guard let raw = value as? [String: Any],
+              Set(raw.keys).isSubset(of: ["role", "label", "automation_id", "browser_selector"]),
+              raw["automation_id"] == nil || raw["automation_id"] is NSNull,
+              raw["browser_selector"] == nil || raw["browser_selector"] is NSNull,
+              let role = raw["role"] as? String, let label = raw["label"] as? String else {
+            throw NativeActivationError.invalidSelector
+        }
+        let result = NativeActivationSelector(role: role, label: label)
+        try result.validate(activation: activation)
+        return result
+    }
+
+    private func nativeToggleIntent(_ value: [String: Any]) throws -> NativeToggleIntent {
+        guard let boolean = value["value"] as? NSNumber,
+              CFGetTypeID(boolean) == CFBooleanGetTypeID() else { throw NativeActivationError.invalidSelector }
+        let intent = NativeToggleIntent(selector: try nativeSemanticSelector(value["selector"], activation: false), value: boolean.boolValue)
+        try intent.validate()
+        return intent
+    }
+
+    private func decodeToggleAnchor(_ value: Any) throws -> NativeToggleAnchor {
+        try JSONDecoder().decode(NativeToggleAnchor.self, from: JSONSerialization.data(withJSONObject: value))
     }
 
     private func decodeActivationAnchor(_ value: Any) throws -> NativeActivationAnchor {
@@ -1675,18 +1770,7 @@ final class PlatformAdapter {
     }
 
     private func nativeTextEntrySelector(_ value: Any?) throws -> NativeTextEntrySelector? {
-        guard let value, !(value is NSNull) else { return nil }
-        guard let selector = value as? [String: Any],
-              Set(selector.keys) == Set(["role", "label"]),
-              let role = selector["role"] as? String,
-              let label = selector["label"] as? String,
-              ["text_field", "text_area"].contains(role),
-              !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              label.utf8.count <= 160,
-              !label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
-            throw failure("Focused text-entry selector is malformed")
-        }
-        return NativeTextEntrySelector(role: role, label: label)
+        try NativeTextEntrySelector.decode(value)
     }
 
     private func validateTextEntryAnchor(_ anchor: NativeTextEntryAnchor) throws {
@@ -1743,8 +1827,20 @@ final class PlatformAdapter {
         return matches.count == 1 ? matches[0] : nil
     }
 
+    private func requireAccessibility(firstUse request: Sage_Ipc_V2_AdapterRequest) throws {
+        try Task.checkCancellation()
+        guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
+            throw failure("Adapter request expired before permission check")
+        }
+        guard AccessibilityDictationTarget.requestAccessibilityAccess() else {
+            throw failure("Enable Accessibility for Sage in System Settings to use this action")
+        }
+    }
+
     private func requireAccessibility() throws {
-        guard AXIsProcessTrusted() else { throw failure("Enable Accessibility for Sage in System Settings to use this action") }
+        guard AccessibilityDictationTarget.isAccessibilityTrusted else {
+            throw failure("Enable Accessibility for Sage in System Settings to use this action")
+        }
     }
 
     private func matching(_ app: NSRunningApplication, _ selector: [String: Any]) throws -> [AXUIElement] {

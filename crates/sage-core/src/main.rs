@@ -4,10 +4,11 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sage_core::config::{CoreConfig, IpcEndpoint};
+use sage_core::file_secret_store::FileSecretStore;
 use sage_core::ipc::{IpcAuthenticator, serve};
 use sage_core::model::{ModelProvider, UnconfiguredModelProvider};
 use sage_core::openai_provider::OpenAIResponsesProvider;
-use sage_core::secrets::{OsSecretStore, SecretBytes, SecretStore, load_or_create_ipc_secret};
+use sage_core::secrets::{SecretBytes, SecretStore, load_or_create_ipc_secret};
 use sage_core::{CoreError, CoreResult, SageCore};
 use tracing_subscriber::EnvFilter;
 
@@ -22,42 +23,34 @@ async fn main() -> anyhow::Result<()> {
 
     let mut config = CoreConfig::platform_default()?;
     let launch = apply_arguments(&mut config)?;
-    let secret_store: Arc<dyn SecretStore> = Arc::new(OsSecretStore);
+    if launch.development_profile {
+        #[cfg(debug_assertions)]
+        sage_core::development_profile::validate(&config.data_dir)?;
+        #[cfg(not(debug_assertions))]
+        return Err(CoreError::InvalidAction(
+            "Development profiles require a development build".into(),
+        )
+        .into());
+    }
+    let secret_store: Arc<dyn SecretStore> = Arc::new(FileSecretStore::open(&config.data_dir)?);
     let secret = if launch.bootstrap_stdin {
         read_bootstrap_secret()?
     } else {
         load_or_create_ipc_secret(Arc::clone(&secret_store))?
     };
-    sage_core::secrets::install_browser_ipc_secret(
-        &config.data_dir,
-        &secret,
-        secret_store.as_ref(),
-    )?;
+    sage_core::secrets::install_browser_ipc_secret(&config.data_dir, &secret)?;
     let authenticator = Arc::new(IpcAuthenticator::new(secret));
-    // Supervise only the restricted helper process. It currently reports that
-    // no model is admitted, so this does not enable generation or replace the
-    // fail-closed provider below.
-    let _inference_worker_supervisor = match sage_core::inference_worker_process::supervise_bundled(
-    ) {
-        Ok(Some(supervisor)) => {
-            tracing::info!(
-                "first-party inference worker supervision started; model generation remains unavailable"
-            );
-            Some(supervisor)
-        }
-        Ok(None) => None,
-        Err(error) => {
-            tracing::warn!(%error, "first-party inference worker could not be started; model generation remains unavailable");
-            None
-        }
-    };
-    // Remote inference is opt-in through an explicitly configured API key.
-    // Sage asks for exact per-turn data-release approval before every request;
-    // there is no cloud fallback when configuration is absent.
+    // The product uses the explicitly selected HTTP model connection. Candidate
+    // runtime evaluation remains opt-in; starting a health-only helper must not
+    // imply that a bundled model is available or consume resources at startup.
+    // Hosted inference is opt-in with exact per-turn data-release approval.
+    // Exact loopback accepts a keyless on-device endpoint. An absent connection
+    // stays unconfigured; it never starts or selects another model.
     let model: Arc<dyn ModelProvider> = match OpenAIResponsesProvider::from_environment()? {
         Some(provider) => {
             tracing::info!(
-                "explicit OpenAI Responses provider configured; per-turn data approval is required"
+                local = provider.descriptor().local,
+                "explicit model endpoint configured"
             );
             Arc::new(provider)
         }
@@ -72,11 +65,19 @@ async fn main() -> anyhow::Result<()> {
 #[derive(Debug, Default)]
 struct LaunchOptions {
     bootstrap_stdin: bool,
+    development_profile: bool,
 }
 
 fn apply_arguments(config: &mut CoreConfig) -> CoreResult<LaunchOptions> {
+    parse_arguments(config, std::env::args_os().skip(1))
+}
+
+fn parse_arguments(
+    config: &mut CoreConfig,
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> CoreResult<LaunchOptions> {
     let mut launch = LaunchOptions::default();
-    let mut arguments = std::env::args_os().skip(1);
+    let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--data-dir") => {
@@ -90,8 +91,8 @@ fn apply_arguments(config: &mut CoreConfig) -> CoreResult<LaunchOptions> {
                     ));
                 }
                 config.data_dir = path.clone();
-                config.database_path = path.join("sage.db");
-                config.recovery_dir = path.join("recovery");
+                config.database_path = path.join("local-state.db");
+                config.recovery_dir = path.join("local-recovery");
                 #[cfg(unix)]
                 {
                     config.ipc_endpoint = IpcEndpoint::UnixSocket(path.join("sage-core.sock"));
@@ -116,6 +117,9 @@ fn apply_arguments(config: &mut CoreConfig) -> CoreResult<LaunchOptions> {
             }
             Some("--bootstrap-stdin") => {
                 launch.bootstrap_stdin = true;
+            }
+            Some("--development-profile") if cfg!(debug_assertions) => {
+                launch.development_profile = true;
             }
             _ => {
                 return Err(CoreError::InvalidAction(format!(
@@ -144,4 +148,48 @@ fn read_bootstrap_secret() -> CoreResult<SecretBytes> {
         return Err(CoreError::AuthenticationFailed);
     }
     Ok(SecretBytes::new(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn development_profile_requires_an_explicit_flag() {
+        let mut config = CoreConfig::platform_default().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let arguments = [
+            std::ffi::OsString::from("--data-dir"),
+            root.path().as_os_str().into(),
+        ];
+        let ordinary = parse_arguments(&mut config, arguments.clone()).unwrap();
+        assert!(!ordinary.development_profile);
+        assert!(!ordinary.bootstrap_stdin);
+        assert_eq!(config.data_dir, root.path());
+        let development = parse_arguments(
+            &mut config,
+            arguments
+                .into_iter()
+                .chain(["--bootstrap-stdin".into(), "--development-profile".into()]),
+        );
+        if cfg!(debug_assertions) {
+            let development = development.unwrap();
+            assert!(development.development_profile);
+            assert!(development.bootstrap_stdin);
+        } else {
+            assert!(development.is_err());
+        }
+    }
+
+    #[test]
+    fn argument_errors_do_not_fall_back_to_default_paths() {
+        let mut config = CoreConfig::platform_default().unwrap();
+        for arguments in [
+            vec!["--data-dir"],
+            vec!["--data-dir", "relative"],
+            vec!["--unknown"],
+        ] {
+            assert!(parse_arguments(&mut config, arguments.into_iter().map(Into::into)).is_err());
+        }
+    }
 }

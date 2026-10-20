@@ -185,8 +185,11 @@ impl Footprint {
             }
             (
                 Action::OpenApplication { application }
+                | Action::InspectApplication { application }
+                | Action::OpenBrowserTab { application, .. }
                 | Action::SetApplicationControl { application, .. }
                 | Action::ActivateApplicationControl { application, .. }
+                | Action::SetApplicationToggle { application, .. }
                 | Action::TypeText { application, .. },
                 PreparedTarget::Application { identity },
             ) if application == &identity.identifier => {
@@ -200,6 +203,8 @@ impl Footprint {
             }
             (
                 Action::NavigateUrl { .. }
+                | Action::InspectBrowserPage {}
+                | Action::SearchBrowserPage { .. }
                 | Action::FollowBrowserLink { .. }
                 | Action::ActivateBrowserControl { .. }
                 | Action::SetBrowserControl { .. }

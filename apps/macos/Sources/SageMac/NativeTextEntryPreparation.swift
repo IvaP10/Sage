@@ -41,9 +41,50 @@ struct NativeTextEntryReadback: Sendable {
 struct NativeTextEntrySelector: Sendable {
     let role: String
     let label: String
+
+    static func decode(_ value: Any?) throws -> Self? {
+        guard let value, !(value is NSNull) else { return nil }
+        guard let raw = value as? [String: Any],
+              Set(raw.keys).isSubset(of: ["role", "label", "automation_id", "browser_selector"]),
+              raw["automation_id"] == nil || raw["automation_id"] is NSNull,
+              raw["browser_selector"] == nil || raw["browser_selector"] is NSNull,
+              let role = raw["role"] as? String, ["text_field", "text_area"].contains(role),
+              let label = raw["label"] as? String,
+              !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              label.utf8.count <= 160,
+              !label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw NativeTextEntryError.invalidSelector
+        }
+        return Self(role: role, label: label)
+    }
+}
+
+/// Keeps an attempt spent even if the value/caret write or final read fails.
+/// The request text is represented by a digest, never retained in the permit.
+struct NativeTextEntryPermit: Sendable {
+    let anchor: NativeTextEntryAnchor
+    let textSHA256: String
+    let expiresAt: Date
+    private(set) var attempted = false
+
+    static func textDigest(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func validate(processID: pid_t, anchor: NativeTextEntryAnchor, text: String, now: Date = Date()) throws {
+        guard processID > 0, UInt32(processID) == self.anchor.processID,
+              self.anchor == anchor, textSHA256 == Self.textDigest(text),
+              !attempted, expiresAt > now else { throw NativeTextEntryError.targetChanged }
+    }
+
+    mutating func consume(processID: pid_t, anchor: NativeTextEntryAnchor, text: String, now: Date = Date()) throws {
+        try validate(processID: processID, anchor: anchor, text: text, now: now)
+        attempted = true
+    }
 }
 
 enum NativeTextEntryError: LocalizedError {
+    case invalidSelector
     case accessibilityRequired
     case noFocusedField
     case unsupportedField
@@ -56,6 +97,8 @@ enum NativeTextEntryError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .invalidSelector:
+            "Focused text-entry selector is malformed."
         case .accessibilityRequired:
             "Enable Accessibility for Sage before using native text entry."
         case .noFocusedField:
@@ -83,9 +126,9 @@ enum NativeTextEntryError: LocalizedError {
 actor NativeTextEntryPreparation {
     private struct PreparedAXBinding {
         let element: AXUIElement
-        let processID: pid_t
-        let expiresAt: Date
-        var inserted: Bool
+        let window: AXUIElement
+        let windowContext: String
+        var permit: NativeTextEntryPermit
     }
 
     private struct FocusedField {
@@ -95,11 +138,14 @@ actor NativeTextEntryPreparation {
         let axRole: String
         let label: String
         let identity: String
+        let window: AXUIElement
+        let windowContext: String
         let value: String
         let selection: CFRange
     }
 
     private var preparedBindings: [String: PreparedAXBinding] = [:]
+    private var expiryTasks: [String: Task<Void, Never>] = [:]
 
     static func canTypeText(role: String, subrole: String?, protected: Bool, label: String) -> Bool {
         guard role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String),
@@ -129,6 +175,14 @@ actor NativeTextEntryPreparation {
               selection.length <= source.length - selection.location else {
             throw NativeTextEntryError.invalidSelection
         }
+        for boundary in [selection.location, selection.location + selection.length]
+            where boundary > 0 && boundary < source.length {
+            let before = source.character(at: boundary - 1)
+            let after = source.character(at: boundary)
+            guard !(0xD800...0xDBFF).contains(before) || !(0xDC00...0xDFFF).contains(after) else {
+                throw NativeTextEntryError.invalidSelection
+            }
+        }
         let updated = source.replacingCharacters(
             in: NSRange(location: selection.location, length: selection.length),
             with: text
@@ -137,6 +191,7 @@ actor NativeTextEntryPreparation {
     }
 
     func prepare(processID: pid_t, selector: NativeTextEntrySelector?, text: String) throws -> NativeTextEntryAnchor {
+        try Task.checkCancellation()
         guard AXIsProcessTrusted() else { throw NativeTextEntryError.accessibilityRequired }
         let field = try focusedField(expectedProcessID: processID)
         try requireEligible(field)
@@ -152,21 +207,15 @@ actor NativeTextEntryPreparation {
             throw NativeTextEntryError.unsupportedField
         }
         let plan = try Self.insertionPlan(original: field.value, selection: field.selection, text: text)
-        preparedBindings = preparedBindings.filter { $0.value.expiresAt > Date() }
+        for id in preparedBindings.compactMap({ $0.value.permit.expiresAt <= Date() ? $0.key : nil }) { expire(id) }
         guard preparedBindings.count < 64 else {
             throw NativeTextEntryError.unsupportedField
         }
         let bindingID = UUID().uuidString.lowercased()
-        preparedBindings[bindingID] = PreparedAXBinding(
-            element: field.element,
-            processID: processID,
-            expiresAt: Date().addingTimeInterval(300),
-            inserted: false
-        )
-        return NativeTextEntryAnchor(
+        let anchor = NativeTextEntryAnchor(
             bindingID: bindingID,
             processID: UInt32(processID),
-            controlID: digest(field.identity),
+            controlID: controlIdentity(field, bindingID: bindingID),
             role: field.role,
             label: field.label,
             originalValueSHA256: digest(field.value),
@@ -175,6 +224,15 @@ actor NativeTextEntryPreparation {
             selectionLength: UInt64(field.selection.length),
             expectedSelectionLocation: plan.caret
         )
+        preparedBindings[bindingID] = PreparedAXBinding(
+            element: field.element, window: field.window, windowContext: field.windowContext,
+            permit: NativeTextEntryPermit(anchor: anchor, textSHA256: NativeTextEntryPermit.textDigest(text), expiresAt: Date().addingTimeInterval(300))
+        )
+        expiryTasks[bindingID] = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(300)) } catch { return }
+            await self?.expire(bindingID)
+        }
+        return anchor
     }
 
     func refresh(
@@ -183,18 +241,17 @@ actor NativeTextEntryPreparation {
         anchor: NativeTextEntryAnchor,
         text: String
     ) throws -> NativeTextEntryAnchor {
+        try Task.checkCancellation()
         guard AXIsProcessTrusted(),
-              let binding = preparedBindings[anchor.bindingID],
-              !binding.inserted,
-              binding.expiresAt > Date(),
-              binding.processID == processID,
-              UInt32(processID) == anchor.processID else {
+              let binding = preparedBindings[anchor.bindingID] else {
             throw NativeTextEntryError.targetChanged
         }
+        try binding.permit.validate(processID: processID, anchor: anchor, text: text)
         let field = try focusedField(expectedProcessID: processID)
         try requireEligible(field)
         guard CFEqual(binding.element, field.element),
-              digest(field.identity) == anchor.controlID,
+              CFEqual(binding.window, field.window), binding.windowContext == field.windowContext,
+              controlIdentity(field, bindingID: anchor.bindingID) == anchor.controlID,
               field.role == anchor.role,
               field.label == anchor.label else {
             throw NativeTextEntryError.targetChanged
@@ -219,19 +276,19 @@ actor NativeTextEntryPreparation {
         return anchor
     }
 
-    func insert(processID: pid_t, anchor: NativeTextEntryAnchor, text: String) throws {
+    func insert(processID: pid_t, anchor: NativeTextEntryAnchor, text: String, deadline: Date) throws {
         guard AXIsProcessTrusted(),
-              UInt32(processID) == anchor.processID,
-              let binding = preparedBindings[anchor.bindingID],
-              !binding.inserted,
-              binding.expiresAt > Date(),
-              binding.processID == processID else {
+              var binding = preparedBindings[anchor.bindingID] else {
             throw NativeTextEntryError.targetChanged
         }
+        try binding.permit.consume(processID: processID, anchor: anchor, text: text)
+        preparedBindings[anchor.bindingID] = binding
+        try Task.checkCancellation()
         let field = try focusedField(expectedProcessID: processID)
         try requireEligible(field)
         guard CFEqual(binding.element, field.element),
-              digest(field.identity) == anchor.controlID,
+              CFEqual(binding.window, field.window), binding.windowContext == field.windowContext,
+              controlIdentity(field, bindingID: anchor.bindingID) == anchor.controlID,
               field.role == anchor.role,
               field.label == anchor.label else {
             throw NativeTextEntryError.targetChanged
@@ -249,6 +306,8 @@ actor NativeTextEntryPreparation {
             throw NativeTextEntryError.targetChanged
         }
 
+        try Task.checkCancellation()
+        guard deadline > Date() else { throw NativeTextEntryError.targetChanged }
         if anchor.expectedValueSHA256 != anchor.originalValueSHA256 {
             _ = AXUIElementSetAttributeValue(
                 field.element,
@@ -259,6 +318,8 @@ actor NativeTextEntryPreparation {
         guard string(kAXValueAttribute as CFString, from: field.element) == plan.updated else {
             throw NativeTextEntryError.insertionFailed
         }
+        try Task.checkCancellation()
+        guard deadline > Date() else { throw NativeTextEntryError.targetChanged }
         var caret = CFRange(location: Int(anchor.expectedSelectionLocation), length: 0)
         guard let caretValue = AXValueCreate(.cfRange, &caret),
               AXUIElementSetAttributeValue(
@@ -270,30 +331,30 @@ actor NativeTextEntryPreparation {
         }
         let readback = try focusedField(expectedProcessID: processID)
         guard CFEqual(readback.element, field.element),
-              digest(readback.identity) == anchor.controlID,
+              CFEqual(binding.window, readback.window), binding.windowContext == readback.windowContext,
+              controlIdentity(readback, bindingID: anchor.bindingID) == anchor.controlID,
               digest(readback.value) == anchor.expectedValueSHA256,
               readback.selection.location == Int(anchor.expectedSelectionLocation),
               readback.selection.length == 0 else {
             throw NativeTextEntryError.insertionFailed
         }
-        if var consumed = preparedBindings[anchor.bindingID] {
-            consumed.inserted = true
-            preparedBindings[anchor.bindingID] = consumed
-        }
     }
 
     func read(processID: pid_t, controlID: String, bindingID: String) throws -> NativeTextEntryReadback {
+        try Task.checkCancellation()
         guard AXIsProcessTrusted(),
               let binding = preparedBindings[bindingID],
-              binding.inserted,
-              binding.expiresAt > Date(),
-              binding.processID == processID else {
+              binding.permit.attempted,
+              binding.permit.expiresAt > Date(),
+              binding.permit.anchor.processID == UInt32(exactly: processID),
+              binding.permit.anchor.controlID == controlID else {
             throw NativeTextEntryError.targetChanged
         }
         let field = try focusedField(expectedProcessID: processID)
         try requireEligible(field)
         guard CFEqual(binding.element, field.element),
-              digest(field.identity) == controlID else {
+              CFEqual(binding.window, field.window), binding.windowContext == field.windowContext,
+              controlIdentity(field, bindingID: bindingID) == controlID else {
             throw NativeTextEntryError.targetChanged
         }
         return NativeTextEntryReadback(
@@ -310,8 +371,23 @@ actor NativeTextEntryPreparation {
     private func focusedField(expectedProcessID: pid_t) throws -> FocusedField {
         let application = AXUIElementCreateApplication(expectedProcessID)
         AXUIElementSetMessagingTimeout(application, 0.5)
+        guard let window = axElement(kAXFocusedWindowAttribute as CFString, from: application),
+              (attribute(kAXMinimizedAttribute as CFString, from: window) as? NSNumber)?.boolValue != true else {
+            throw NativeTextEntryError.targetChanged
+        }
+        AXUIElementSetMessagingTimeout(window, 0.5)
+        let title = string(kAXTitleAttribute as CFString, from: window) ?? ""
+        let document = string(kAXDocumentAttribute as CFString, from: window) ?? ""
+        guard title.utf8.count <= 512, document.utf8.count <= 4_096,
+              !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !document.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw NativeTextEntryError.unsupportedField
+        }
         guard let element = axElement(kAXFocusedUIElementAttribute as CFString, from: application) else {
             throw NativeTextEntryError.noFocusedField
+        }
+        guard let elementWindow = axElement(kAXWindowAttribute as CFString, from: element), CFEqual(elementWindow, window) else {
+            throw NativeTextEntryError.targetChanged
         }
         AXUIElementSetMessagingTimeout(element, 0.5)
         var processID: pid_t = 0
@@ -376,6 +452,8 @@ actor NativeTextEntryPreparation {
             axRole: role,
             label: String(label.prefix(256)),
             identity: identity,
+            window: window,
+            windowContext: digest(title + "\u{1f}" + document),
             value: value,
             selection: selection
         )
@@ -428,5 +506,14 @@ actor NativeTextEntryPreparation {
 
     private func digest(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func controlIdentity(_ field: FocusedField, bindingID: String) -> String {
+        digest([String(field.processID), field.identity, field.windowContext, bindingID].joined(separator: "\u{1f}"))
+    }
+
+    private func expire(_ bindingID: String) {
+        preparedBindings.removeValue(forKey: bindingID)
+        expiryTasks.removeValue(forKey: bindingID)?.cancel()
     }
 }

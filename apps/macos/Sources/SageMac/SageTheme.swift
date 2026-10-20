@@ -1,36 +1,108 @@
 import AppKit
 import SwiftUI
 
-enum SageTheme {
-    static let accent = adaptive("SageAccent", light: (0.0, 0.44, 0.45), dark: (0.35, 0.85, 0.83))
-    static let canvas = adaptive("SageCanvas", light: (0.96, 0.98, 0.98), dark: (0.075, 0.115, 0.13))
-    static let sidebar = adaptive("SageSidebar", light: (0.91, 0.95, 0.95), dark: (0.09, 0.15, 0.165))
-    static let card = adaptive("SageCard", light: (1, 1, 1), dark: (0.12, 0.20, 0.22)).opacity(0.82)
-    static let inputFill = accent.opacity(0.055)
-    static let inputFocusedFill = accent.opacity(0.085)
-    static let hoverFill = accent.opacity(0.065)
-    static let selectionFill = accent.opacity(0.14)
-    static let userBubble = accent.opacity(0.09)
-    static let stroke = accent.opacity(0.13)
-    static let strongStroke = accent.opacity(0.24)
-    static let success = Color(red: 0.28, green: 0.76, blue: 0.46)
-    static let warning = Color(red: 0.93, green: 0.64, blue: 0.24)
-    static let danger = Color(red: 0.92, green: 0.35, blue: 0.36)
+/// Shared layout, typography and shape values for the native chat interface.
+/// Keep geometry here so the sidebar, conversation and Settings stay aligned.
+enum SageLayout {
+    static let sidebarWidth: CGFloat = 252
+    static let collapsedSidebarWidth: CGFloat = 48
+    static let conversationMaxWidth: CGFloat = 856
+    static let composerMaxWidth: CGFloat = 856
+    static let settingsMaxWidth: CGFloat = 760
+    static let chatRowHeight: CGFloat = 36
+    static let smallRadius: CGFloat = 8
+    static let controlRadius: CGFloat = 10
+    static let panelRadius: CGFloat = 14
+    static let composerRadius: CGFloat = 18
+    static let compactSpacing: CGFloat = 8
+    static let regularSpacing: CGFloat = 12
+    static let sectionSpacing: CGFloat = 20
+}
 
-    // Floating surfaces always use a dark appearance, independently of the main window.
-    static let glassAccent = Color(red: 0.35, green: 0.85, blue: 0.83)
-    static let glassInk = Color(red: 0.06, green: 0.20, blue: 0.22)
-    static let glassBase = Color(red: 0.12, green: 0.23, blue: 0.25)
+enum SageTypography {
+    static let conversation = Font.system(size: 14)
+    static let sidebar = Font.system(size: 12.5, weight: .medium)
+    static let secondary = Font.system(size: 12)
+    static let toolbarTitle = Font.system(size: 15, weight: .medium)
+    static let welcome = Font.system(size: 24, weight: .medium)
+}
 
-    private static func adaptive(
-        _ name: String,
-        light: (CGFloat, CGFloat, CGFloat),
-        dark: (CGFloat, CGFloat, CGFloat)
-    ) -> Color {
-        Color(nsColor: NSColor(name: NSColor.Name(name)) { appearance in
-            let values = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-            return NSColor(srgbRed: values.0, green: values.1, blue: values.2, alpha: 1)
-        })
+struct SageStatusMark: View {
+    let title: String
+    let symbol: String
+    let tint: Color
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .font(SageTypography.secondary.weight(.medium))
+            .foregroundStyle(tint)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct SageConversationMessage: View {
+    let content: String
+    let role: String
+
+    private var isUser: Bool { role == "user" }
+
+    var body: some View {
+        let displayContent = isUser ? content : SageErrorPresentation.conversationCopy(for: content)
+        Group {
+            if isUser {
+                HStack(alignment: .bottom) {
+                    Spacer(minLength: 48)
+                    Text(displayContent)
+                        .font(SageTypography.conversation)
+                        .lineSpacing(5)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 11)
+                        .background(SageTheme.userBubble, in: RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous))
+                }
+            } else {
+                HStack(alignment: .top, spacing: SageLayout.regularSpacing) {
+                    SageLogo(size: 20)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(displayContent)
+                            .font(SageTypography.conversation)
+                            .lineSpacing(5)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if SageErrorPresentation.isDiagnostic(content) {
+                            DisclosureGroup("Technical details") {
+                                Text(content)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.top, 5)
+                            }
+                            .font(.system(size: 11.5, weight: .medium))
+                            .tint(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, SageLayout.regularSpacing)
+    }
+}
+
+/// Static tonal depth for the main window; no animated background or blur work.
+struct SageWorkspaceBackground: View {
+    var body: some View {
+        LinearGradient(
+            colors: [SageTheme.canvas, SageTheme.canvas, SageTheme.sidebar.opacity(0.60)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+        .background(SageTheme.canvas)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

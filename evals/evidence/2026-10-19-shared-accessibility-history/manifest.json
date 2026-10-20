@@ -1,0 +1,47 @@
+{
+  "recorded_at_utc": "2026-10-19 15:44:24 UTC",
+  "base_commit": "4237122d3a9255b635dafe8241dbc8c67e862fc3",
+  "branch": "main",
+  "working_tree": "dirty; evidence is for the exact current file digests below, not a committed revision",
+  "change": "Accessibility request-attempt history persists in an exclusive private Application Support marker shared across Sage bundle preference domains. The marker never substitutes for the fresh macOS grant check.",
+  "source_sha256": {
+    "apps/macos/Sources/SageMac/AccessibilityPermissionRequest.swift": "50807e4e1a57445e6b3c0a093ad789ff6158dc9bebe99c6317c57d2ecfc14212",
+    "apps/macos/Sources/SageMac/SettingsView.swift": "a6f6c85ef50bb7ea7c79191d89699acc867619f642bc499aa33472cb2623541a",
+    "scripts/permission-request-smoke.swift": "115b77a1605a35cb1be74677efbbefc31c3897ba47339bcbd71c8355adf235a9",
+    "docs/architecture.md": "39f2d416990cdd6bf342ea84e7bd031312aaa80beed8541e0458387a95b15b24",
+    "docs/v3/implementation-ledger.md": "7f53ce2465696424524169772428f09fe3b07e42d388cdfa1a303efd3c9b220b"
+  },
+  "evidence_sha256": {
+    "verification.md": "52a7af57a9ebd4dac7d1090b988c84b8c760a3fe55b1ffb022617b11969a501d",
+    "native-control.log": "aa8407e4a73369f80ff6630a1543943d7afa77ce10e9314493e054839457fdc2",
+    "macos-build.log": "3bf3dfdd5bbadd58965cb53eaaa1e4e15cada96dd2bdfceb481c0951bd8eef83"
+  },
+  "checks": [
+    {
+      "command": "./scripts/test-native-control.sh",
+      "result": "passed; permission history tested across relaunch and distinct build preference domains; no OS prompt opened"
+    },
+    {
+      "command": "./scripts/with-build-cache.sh swift build --package-path apps/macos --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk --build-system native -c debug --product SageMac",
+      "result": "passed"
+    },
+    {
+      "command": "cargo fmt --all -- --check && git diff --check",
+      "result": "passed"
+    },
+    {
+      "command": "./scripts/check-repository.sh",
+      "result": "passed; macOS-only repository guard"
+    },
+    {
+      "command": "python3 scripts/check-v2-release.py",
+      "result": "valid; 22 qualification gates remain unfinished"
+    }
+  ],
+  "live_acceptance": {
+    "computer_use": "blocked by locked Mac reported by CUA snapshot",
+    "live_tcc_prompt": "not opened",
+    "signed_app_update": "not verified"
+  },
+  "release_gates_open": 22
+}

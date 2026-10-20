@@ -1,0 +1,38 @@
+{
+  "task_id": "dc7b9bbd-8c94-4ca7-8fa1-176dc81bd5a9",
+  "status": "interrupted",
+  "live_permission": "Accessibility allowed for the unchanged optimized Sage build",
+  "task_request": "open a new tab in chrome and open youtube.com",
+  "sage_result": "failed verification after one reported URL dispatch",
+  "tab_created_and_verified": false,
+  "browser_receipts": 0,
+  "browser_verification_evidence": 0,
+  "page_render_verified": false,
+  "durations_seconds": {
+    "task_start_to_approval_request": 0.724,
+    "approval_wait": 6.378,
+    "action_start_to_failure": 6.186,
+    "task_start_to_failure": 13.317
+  },
+  "verification_window_seconds": {
+    "installed_live_build": 6.0,
+    "current_uninstalled_source": 0.85
+  },
+  "current_source_live_tested": false,
+  "recorded_at_utc": "2026-10-19T05:45:41Z",
+  "notes_fallback": {
+    "request": "Open Apple Notes and write exactly: Sage live verification",
+    "result": "could not finish before opening Notes",
+    "reason": "Sage's first-party local inference worker is not yet available; no external model service or runtime is enabled",
+    "note_created_or_modified": false
+  },
+  "focused_native_control_contracts": "passed after the 0.85-second post-dispatch deadline change",
+  "current_workspace_source_digest": "561c43792668367e33aa76170cb436029a9e888d1116eb16383afcdc3f5bd693",
+  "source_verification": {
+    "sdk_26_5_full_native_build": "passed",
+    "focused_native_control_contracts": "passed",
+    "repository_platform_guard": "passed",
+    "installed_into_permission_granted_app": false,
+    "valid_code_signing_identities_available": 0
+  }
+}

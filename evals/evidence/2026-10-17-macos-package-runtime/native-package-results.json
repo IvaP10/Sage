@@ -1,0 +1,22 @@
+{
+  "desktop_ui_exercised": false,
+  "document": {
+    "elapsed_ms": 795,
+    "final_outcome": "extracted 1 located sections from a Word document (535 source bytes)\n\n[paragraph:1]\nSage packaged worker fixture.",
+    "request": "read file \"/private/tmp/sage-mac-files.vj8i7x3e/note.docx\"",
+    "status": "succeeded",
+    "summary": "read file \"/private/tmp/sage-mac-files.vj8i7x3e/note.docx\"",
+    "task_id": "352d46d7-5972-4406-8499-efe6b575755e",
+    "verified_actions": 1
+  },
+  "listing": {
+    "elapsed_ms": 705,
+    "final_outcome": "Listed entries 1\u20133 of 3 in /private/tmp/sage-mac-files.vj8i7x3e\n\nhello.txt\nnote.docx\nnotes",
+    "request": "list files in \"/private/tmp/sage-mac-files.vj8i7x3e\"",
+    "status": "succeeded",
+    "summary": "list files in \"/private/tmp/sage-mac-files.vj8i7x3e\"",
+    "task_id": "6a54af0e-e807-45bf-8c9a-6670ffac4049",
+    "verified_actions": 1
+  },
+  "transport": "authenticated development IPC"
+}

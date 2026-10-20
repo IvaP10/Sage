@@ -129,6 +129,17 @@ final class AppModel {
     var composerText = ""
     var taskFolders: [String] = []
     var storageLocked = true
+    private(set) var modelConfiguration: Sage_Ipc_V2_ModelConfigurationState?
+    private(set) var modelConfigurationBusy = false
+    private(set) var modelConfigurationStatus = ""
+    var modelConnectionEditorPresented = false
+    private(set) var editingModelConnection: Sage_Ipc_V2_ModelConnectionInfo?
+    private var modelConfigurationRequestID: String?
+    private var modelConfigurationSaving = false
+    private var openModelEditorAfterLoad = false
+    var modelSetupAvailable: Bool { connectionState == .connected && client.supportsModelConfiguration }
+    private var historyAccess = ProtectedHistoryAccess()
+    var isOpeningProtectedHistory: Bool { storageLocked && (historyAccess.isPending || isSubmitting) }
     var selectedTaskID: String?
     var selectedConversationID: String?
     var conversations: [ConversationRecord] = []
@@ -202,6 +213,7 @@ final class AppModel {
     private(set) var learningApprovedCandidate: LearningCandidate?
     private(set) var learningExpiresAt: Date?
     var settingsVisible = false
+    var setup = SetupCoordinator()
     var composerFocusToken = UUID()
     var renameFocusToken = UUID()
     var editingTaskID: String?
@@ -221,6 +233,9 @@ final class AppModel {
     var dictationShortcutStatus = "Starting…"
     var dictationStatus = "Ready"
     @ObservationIgnored var onDictationShortcutPreferenceChange: (@MainActor (String) -> Void)?
+    var dictationFieldControlEnabled = UserDefaults.standard.bool(forKey: "dictationFieldControlEnabled")
+    var dictationFieldControlStatus = "Hidden"
+    @ObservationIgnored var onDictationFieldControlPreferenceChange: (@MainActor (Bool) -> Void)?
     var interactionMode = UserDefaults.standard.string(forKey: "interactionMode") ?? SageInteractionMode.assist.rawValue
     private(set) var interactionModeReady = false
     private(set) var interactionModeStatus = "Not synchronized"
@@ -258,6 +273,7 @@ final class AppModel {
     private let speechOutput = SpeechOutputController()
     private var dictationTarget: AccessibilityDictationTarget?
     private var universalDictationActive = false
+    @ObservationIgnored private var universalDictationStartup: Task<Void, Never>?
     private var voiceTurnGeneration = 0
     private var voiceRequestGenerations: [String: Int] = [:]
     private var voiceTaskGenerations: [String: Int] = [:]
@@ -274,6 +290,28 @@ final class AppModel {
     @ObservationIgnored private var pendingResponseText: [String: String] = [:]
 
     init() {
+        setup.onStartCheck = { [weak self] component, id, folder, revision in
+            self?.runSetupCheck(component, id: id, folder: folder, revision: revision)
+        }
+        setup.onCancelTask = { [weak self] id in self?.cancel(taskID: id) }
+        setup.onWithdrawSubmission = { [weak self] id in self?.client.withdrawSetupSubmission(id) }
+        setup.onCancelSubmission = { [weak self] identity, requestID in
+            Task { [weak self] in
+                guard let self else { return }
+                var request = Sage_Ipc_V2_WorldModelCommand()
+                request.operation = "cancel_setup_check"
+                request.id = identity.id
+                request.json = "{\"submission_digest\":\"\(identity.digest)\"}"
+                try? await self.client.worldModel(request, requestID: requestID)
+            }
+        }
+        setup.onVoiceCheckWillStart = { [weak self] in
+            self?.stopCurrentSpokenReply(resumeWakeListening: false)
+            self?.voiceInput.pauseWakeListening()
+        }
+        setup.onVoiceCheckDidStop = { [weak self] in
+            if NSApplication.shared.isActive { self?.voiceInput.resumeWakeListeningAfterSpeech() }
+        }
         if SageInteractionMode(rawValue: interactionMode) == nil {
             interactionMode = SageInteractionMode.assist.rawValue
             UserDefaults.standard.set(interactionMode, forKey: "interactionMode")
@@ -292,6 +330,81 @@ final class AppModel {
     }
 
     private static let taskMetadataKey = "taskMetadata.v1"
+
+    func openSetup() {
+        settingsVisible = false
+        synchronizeSetup()
+        setup.open()
+        if modelSetupAvailable { refreshModelConfiguration() }
+    }
+
+    func refreshSetupStatus() { synchronizeSetup(); setup.refreshPermissions() }
+
+    private func synchronizeSetup() {
+        let state = modelConfiguration
+        let selected = state?.connections.first(where: { $0.connectionID == state?.selectedConnectionID && !$0.removalPending })
+        let modelName: String?
+        if let state, !state.storageLocked, state.selection == .modelSelectionConnection { modelName = selected?.name }
+        else if let state, !state.storageLocked, state.selection == .modelSelectionStartup, state.startupAvailable { modelName = state.startupDisplayName }
+        else { modelName = nil }
+        setup.synchronize(SetupRuntimeState(
+            sessionID: client.sessionID, connected: connectionState == .connected,
+            checksAvailable: client.supportsSetupChecks, storageReady: !storageLocked,
+            modelRevision: state.flatMap { $0.storageLocked ? nil : $0.revision },
+            modelName: modelName,
+            modelSelection: "\(state?.selection.rawValue ?? 0):\(state?.selectedConnectionID ?? "")",
+            busy: isSubmitting || modelConfigurationBusy || worldModelBusy || pendingDecision != nil,
+            voiceBusy: universalDictationActive || (voiceState != .idle && voiceState != .wakeListening)
+        ))
+    }
+
+    private func runSetupCheck(_ component: SetupComponent, id: String, folder: String?, revision: UInt64?) {
+        let session = client.sessionID
+        Task { [weak self] in
+            guard let self else { return }
+            guard setup.ledger.active?.id == id else { setup.discardUnsubmitted(id); return }
+            guard connectionState == .connected, client.sessionID == session else {
+                setup.fail(id, message: "Reconnect Sage and run the check again."); return
+            }
+            do {
+                if component == .model || component == .files {
+                    try await client.submitTask("", folders: component == .files ? folder.map { [$0] } ?? [] : [],
+                        requestID: id, modelConnectionCheck: component == .model,
+                        expectedModelRevision: component == .model ? revision ?? 0 : 0,
+                        setupFolderCheck: component == .files,
+                        onRequestIDStaged: { [weak self] staged in
+                            guard let self else { return }
+                            if self.setup.ledger.active?.id != staged {
+                                self.client.withdrawSetupSubmission(staged)
+                                self.setup.discardUnsubmitted(staged)
+                            }
+                        }, onSetupSubmissionStaged: { [weak self] staged, digest in
+                            self?.setup.stageSubmission(id: staged, digest: digest) == true
+                        })
+                } else {
+                    var request = Sage_Ipc_V2_WorldModelCommand()
+                    request.id = id
+                    request.operation = component == .browser ? "check_setup_browser" : "check_setup_accessibility"
+                    try await client.worldModel(request, requestID: id)
+                }
+            } catch {
+                setup.fail(id, message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func updateSetupTaskEvidence() {
+        guard let id = setup.ledger.active?.taskID, let task = tasks.first(where: { $0.taskID == id }) else { return }
+        let state: SetupTaskState
+        switch task.status {
+        case .answered: state = .answered
+        case .succeeded: state = .succeeded
+        case .failed, .cancelled, .partial, .interrupted: state = .failed
+        default: state = .active
+        }
+        setup.acceptTaskEvidence(SetupTaskEvidence(taskID: task.taskID, state: state,
+            totalActions: task.totalActions, verifiedActions: task.completedActions, finalOutcome: task.finalOutcome))
+    }
 
     var visibleTasks: [Sage_Ipc_V2_TaskUpdate] {
         var seen = Set<String>()
@@ -312,9 +425,12 @@ final class AppModel {
     }
 
     func displayTitle(for task: Sage_Ipc_V2_TaskUpdate) -> String {
-        if let conversation = conversations.first(where: { $0.id == task.conversationID }) { return conversation.title }
         let title = taskMetadata[task.taskID]?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return title?.isEmpty == false ? title! : task.request
+        if let title, !title.isEmpty { return title }
+        if let conversation = conversations.first(where: { $0.id == task.conversationID }) {
+            return ConversationTitle.displayTitle(conversation.title, request: task.request)
+        }
+        return ConversationTitle.suggested(from: task.request)
     }
 
     func isPinned(_ taskID: String) -> Bool {
@@ -323,6 +439,7 @@ final class AppModel {
     }
 
     func selectTask(_ taskID: String) {
+        if setup.visible { setup.close() }
         guard tasks.contains(where: { $0.taskID == taskID }) else { return }
         selectedTaskID = taskID
         let conversationID = tasks.first(where: { $0.taskID == taskID })?.conversationID ?? ""
@@ -425,6 +542,7 @@ final class AppModel {
         client.onDisconnect = { [weak self] message in
             Task { @MainActor in
                 guard let self, self.started else { return }
+                self.setup.synchronize(SetupRuntimeState())
                 if self.composerText.isEmpty {
                     self.composerText = self.unconfirmedRequest
                         ?? (self.voiceStreamPrefixSubmitted
@@ -435,6 +553,14 @@ final class AppModel {
                 }
                 self.unconfirmedRequest = nil
                 self.isSubmitting = false
+                self.historyAccess.disconnected()
+                self.modelConfigurationBusy = false
+                self.modelConfigurationRequestID = nil
+                self.modelConfigurationSaving = false
+                self.openModelEditorAfterLoad = false
+                self.modelConfiguration = nil
+                self.modelConnectionEditorPresented = false
+                self.modelConfigurationStatus = "Reconnect to load model settings."
                 self.draftActive = !self.composerText.isEmpty
                 self.resetStreamedVoiceState()
                 self.connectionState = .failed(message)
@@ -469,12 +595,16 @@ final class AppModel {
             let secret = try IPCSecretStore().loadOrCreateSecret()
             do {
                 try await client.connect()
+            } catch SageClientError.coreBuildMismatch {
+                throw SageClientError.coreBuildMismatch
             } catch {
                 try supervisor.startIfNeeded(secret: secret)
                 try await connectWithRetry()
             }
             try await sendPendingInteractionMode()
             connectionState = .connected
+            unlockHistory()
+            refreshModelConfiguration()
             requestSnapshot(immediate: true)
             voiceInput.configureWakeWord(enabled: wakeWordEnabled, phrase: wakePhrase)
         } catch {
@@ -485,6 +615,12 @@ final class AppModel {
 
     func stop() {
         started = false
+        modelConfigurationRequestID = nil
+        modelConfigurationBusy = false
+        modelConfigurationSaving = false
+        modelConnectionEditorPresented = false
+        openModelEditorAfterLoad = false
+        historyAccess.disconnected()
         interactionModeReady = false
         interactionModeSyncTask?.cancel()
         snapshotRefresh?.reset()
@@ -497,6 +633,8 @@ final class AppModel {
         resetStreamedVoiceState()
         dictationTarget = nil
         universalDictationActive = false
+        universalDictationStartup?.cancel()
+        universalDictationStartup = nil
         voiceInput.stop()
         voiceOverlay.hide()
         client.disconnect()
@@ -520,8 +658,9 @@ final class AppModel {
     ) {
         let request = (requestOverride ?? composerText).trimmingCharacters(in: .whitespacesAndNewlines)
         let earlyPrefix = streamedPrefix
-        guard connectionState == .connected, interactionModeReady, !request.isEmpty,
+        guard connectionState == .connected, interactionModeReady, !historyAccess.isPending, !request.isEmpty,
               earlyPrefix || finalizeStream || !isSubmitting else { return }
+        setup.close()
         if earlyPrefix {
             guard voiceStreamActive, !voiceStreamPrefixSubmitted,
                   !selectedTaskIsActive,
@@ -629,7 +768,7 @@ final class AppModel {
                 : "Sage is not connected. Your request is still in the companion field."
             return false
         }
-        guard !isSubmitting else {
+        guard !isSubmitting, !historyAccess.isPending else {
             voiceNotice = "Sage is still starting the current task. Try again in a moment."
             return false
         }
@@ -763,7 +902,93 @@ final class AppModel {
     }
 
     func unlockHistory() {
-        Task { do { try await client.unlockStorage() } catch { errorMessage = error.localizedDescription } }
+        guard connectionState == .connected, storageLocked, !isSubmitting,
+              let requestID = historyAccess.begin() else { return }
+        Task {
+            do { try await client.unlockStorage(requestID: requestID) }
+            catch {
+                historyAccess.failed(requestID: requestID)
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func refreshModelConfiguration(unlock: Bool = false) {
+        var request = Sage_Ipc_V2_GetModelConfiguration()
+        request.unlockStorage = unlock
+        sendModelConfiguration(.get(request), status: unlock ? "Opening saved model settings…" : "Loading model settings…")
+    }
+
+    func openModelConnectionEditor(_ connection: Sage_Ipc_V2_ModelConnectionInfo? = nil) {
+        guard modelSetupAvailable, !modelConfigurationBusy else { return }
+        editingModelConnection = connection
+        modelConfigurationStatus = ""
+        if modelConfiguration == nil || modelConfiguration?.storageLocked == true {
+            openModelEditorAfterLoad = true
+            refreshModelConfiguration(unlock: true)
+        } else {
+            modelConnectionEditorPresented = true
+        }
+    }
+
+    func saveModelConnection(
+        id: String, expectedRevision: UInt64, name: String, model: String,
+        baseURL: String, apiKey: String, select: Bool
+    ) {
+        guard modelSetupAvailable, !modelConfigurationBusy else { return }
+        var save = Sage_Ipc_V2_SaveModelConnection()
+        save.connectionID = id
+        save.expectedRevision = expectedRevision
+        save.name = name
+        save.model = model
+        save.baseURL = baseURL
+        save.apiKey = apiKey
+        save.select = select
+        modelConfigurationSaving = true
+        sendModelConfiguration(.save(save), status: "Saving this connection on this Mac…")
+    }
+
+    func selectModelConnection(_ selection: Sage_Ipc_V2_ModelSelectionKind, id: String = "", expectedRevision: UInt64) {
+        var choice = Sage_Ipc_V2_SelectModelConnection()
+        choice.selection = selection
+        choice.connectionID = id
+        choice.expectedRevision = expectedRevision
+        sendModelConfiguration(.select(choice), status: "Updating the selected model…")
+    }
+
+    func removeModelConnection(id: String, expectedRevision: UInt64) {
+        var remove = Sage_Ipc_V2_RemoveModelConnection()
+        remove.connectionID = id
+        remove.expectedRevision = expectedRevision
+        sendModelConfiguration(.remove(remove), status: "Removing this connection and its saved key…")
+    }
+
+    func retryModelKeyRemoval(expectedRevision: UInt64) {
+        var retry = Sage_Ipc_V2_RetryModelCredentialCleanup()
+        retry.expectedRevision = expectedRevision
+        sendModelConfiguration(.retryCleanup(retry), status: "Retrying removal of unused model keys…")
+    }
+
+    private func sendModelConfiguration(
+        _ operation: Sage_Ipc_V2_ModelConfigurationCommand.OneOf_Operation, status: String
+    ) {
+        guard modelSetupAvailable, !modelConfigurationBusy else { return }
+        switch operation { case .get, .retryCleanup: break; default: setup.modelWillChange() }
+        let requestID = UUID().uuidString.lowercased()
+        modelConfigurationRequestID = requestID
+        modelConfigurationBusy = true
+        modelConfigurationStatus = status
+        Task {
+            do { try await client.modelConfiguration(operation, requestID: requestID) }
+            catch {
+                guard modelConfigurationRequestID == requestID else { return }
+                modelConfigurationRequestID = nil
+                modelConfigurationBusy = false
+                modelConfigurationSaving = false
+                openModelEditorAfterLoad = false
+                modelConfigurationStatus = error.localizedDescription
+            }
+        }
     }
 
     func chooseTaskFolder() {
@@ -935,6 +1160,7 @@ final class AppModel {
     }
 
     func newTask() {
+        if setup.visible { setup.close() }
         if draftActive && selectedTaskID == nil {
             focusComposer()
             return
@@ -947,6 +1173,15 @@ final class AppModel {
         editingTaskID = nil
         draftActive = true
         focusComposer()
+    }
+
+    func retryTask(taskID: String) {
+        guard connectionState == .connected, interactionModeReady, !isSubmitting,
+              let task = tasks.first(where: { $0.taskID == taskID }),
+              !task.request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let request = task.request
+        newTask()
+        submit(requestOverride: request)
     }
 
     func refreshState() {
@@ -1882,7 +2117,12 @@ final class AppModel {
     }
 
     func toggleVoiceInput() {
+        if setup.ledger.active?.component == .voice { setup.cancelActiveCheck() }
         voiceNotice = nil
+        if universalDictationActive {
+            finishUniversalDictation()
+            return
+        }
         switch voiceState {
         case .listening:
             voiceInput.finishCurrentCommand()
@@ -1900,32 +2140,61 @@ final class AppModel {
         voiceInput.cancelCurrentCommand()
     }
 
-    func startUniversalDictation() {
+    var isUniversalDictationActive: Bool { universalDictationActive }
+
+    func setDictationFieldControlEnabled(_ enabled: Bool) {
+        dictationFieldControlEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "dictationFieldControlEnabled")
+        onDictationFieldControlPreferenceChange?(enabled)
+    }
+
+    func canShowDictationControl(for field: DictationFieldAnchor) -> Bool {
+        !universalDictationActive || dictationTarget?.matches(field) == true
+    }
+
+    func finishUniversalDictation() {
+        guard universalDictationActive else { return }
+        if case .listening = voiceState {
+            voiceInput.finishCurrentCommand()
+        } else {
+            cancelUniversalDictation()
+        }
+    }
+
+    func startUniversalDictation(expectedField: DictationFieldAnchor? = nil) {
+        if setup.ledger.active?.component == .voice { setup.cancelActiveCheck() }
         if universalDictationActive {
             cancelUniversalDictation()
             return
         }
 
         do {
-            dictationTarget = try AccessibilityDictationTarget.captureFocusedTextField()
+            dictationTarget = try AccessibilityDictationTarget.captureFocusedTextField(
+                expectedField: expectedField
+            )
         } catch {
+            dictationTarget = nil
             dictationStatus = error.localizedDescription
             voiceOverlay.show(phase: .error, text: error.localizedDescription)
             return
         }
 
-        if case .listening = voiceState {
-            voiceInput.cancelCurrentCommand()
-        }
+        voiceInput.cancelCurrentCommand()
         cancelStreamedVoicePrefixIfNeeded()
         voiceStreamActive = false
         universalDictationActive = true
         dictationStatus = "Listening for speech to insert into the focused field."
         invalidateVoiceRepliesForNewInput()
-        Task { await voiceInput.startFromMicrophoneButton() }
+        universalDictationStartup?.cancel()
+        universalDictationStartup = Task { [weak self] in
+            guard let self, !Task.isCancelled, universalDictationActive else { return }
+            await voiceInput.startFromMicrophoneButton(dictation: true)
+        }
     }
 
     private func cancelUniversalDictation() {
+        universalDictationStartup?.cancel()
+        universalDictationStartup = nil
         universalDictationActive = false
         dictationTarget = nil
         voiceInput.cancelCurrentCommand()
@@ -1994,6 +2263,8 @@ final class AppModel {
             do {
                 try await client.connect()
                 return
+            } catch SageClientError.coreBuildMismatch {
+                throw SageClientError.coreBuildMismatch
             } catch {
                 finalError = error
                 try await Task.sleep(for: .milliseconds(150))
@@ -2012,6 +2283,7 @@ final class AppModel {
             defer { reconnecting = false }
             do {
                 do { try await client.connect() }
+                catch SageClientError.coreBuildMismatch { throw SageClientError.coreBuildMismatch }
                 catch {
                     let secret = try IPCSecretStore().loadOrCreateSecret()
                     try supervisor.startIfNeeded(secret: secret)
@@ -2020,18 +2292,29 @@ final class AppModel {
                 guard started else { client.disconnect(); return }
         try await sendPendingInteractionMode()
                 connectionState = .connected
+                unlockHistory()
+                refreshModelConfiguration()
                 requestSnapshot(immediate: true)
                 refreshConversationMessages()
             } catch {
                 connectionState = .failed(error.localizedDescription)
-                errorMessage = "Connection lost. Reconnect to check whether your request was accepted."
+                errorMessage = error.localizedDescription
                 isSubmitting = false
                 if composerText.isEmpty, let unconfirmedRequest { composerText = unconfirmedRequest }
             }
         }
     }
 
+    private func showTaskNotification(_ content: SageNotificationContent) {
+        let phase: VoiceOverlayPhase = switch content.tone {
+        case .success: .success
+        case .attention: .error
+        }
+        voiceOverlay.show(phase: phase, text: content.message)
+    }
+
     private func consume(_ event: Sage_Ipc_V2_CoreEvent) {
+        defer { synchronizeSetup(); updateSetupTaskEvidence() }
         switch event.event {
         case .intentPreview(let preview):
             guard preview.streamID == intentStreamID, preview.revision == intentRevision else { return }
@@ -2050,6 +2333,11 @@ final class AppModel {
         case .decisionResolved(let resolution):
             removeDecision(resolution.decisionID)
         case .taskAccepted(let receipt):
+            if setup.acceptTask(requestID: receipt.requestID, taskID: receipt.taskID) {
+                updateSetupTaskEvidence()
+                requestSnapshot()
+                return
+            }
             if streamedPrefixRequestIDs.remove(receipt.requestID) != nil {
                 activeStreamedVoiceTaskID = receipt.taskID
                 if let task = tasks.first(where: { $0.taskID == receipt.taskID }),
@@ -2082,17 +2370,30 @@ final class AppModel {
             snapshotRefresh?.received()
             refreshNotice = nil
             storageLocked = snapshot.storageLocked
+            historyAccess.receivedSnapshot(storageLocked: snapshot.storageLocked)
+            if !snapshot.storageLocked, modelConfiguration?.storageLocked != false {
+                refreshModelConfiguration()
+            }
             let decisions = snapshot.pendingApprovals.map { UserDecision.approval($0) }
                 + snapshot.pendingQuestions.map { UserDecision.question($0) }
             decisionInbox = Dictionary(decisions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             showNextDecision()
+            let previousStatuses = Dictionary(tasks.map { ($0.taskID, $0.status) }, uniquingKeysWith: { first, _ in first })
             tasks = snapshot.tasks
+            for task in tasks {
+                settleTaskPresentation(task, previousStatus: previousStatuses[task.taskID])
+            }
             stoppingTaskIDs = stoppingTaskIDs.filter { id in
                 tasks.contains { $0.taskID == id && !isFinished($0.status) }
             }
             let retainedTaskIDs = Set(tasks.map(\.taskID))
             streamedResponses = streamedResponses.filter { retainedTaskIDs.contains($0.key) }
             if snapshot.hasKnowledge { applyKnowledge(snapshot.knowledge.json) }
+            synchronizeSetup()
+            setup.considerFirstRun(hasHistory: !tasks.isEmpty || !conversations.isEmpty,
+                canPresent: !isSubmitting && pendingDecision == nil && composerText.isEmpty
+                    && !goalBuilderPresented && !fileStreamCopyPresented && !modelConnectionEditorPresented)
+            updateSetupTaskEvidence()
             if let conversation = selectedConversationID,
                let latest = tasks.first(where: { $0.conversationID == conversation }),
                selectedTaskID != latest.taskID {
@@ -2125,19 +2426,7 @@ final class AppModel {
             if selectedTaskID == task.taskID, !task.conversationID.isEmpty {
                 selectedConversationID = task.conversationID
             }
-            if isFinished(task.status) {
-                stoppingTaskIDs.remove(task.taskID)
-                if task.taskID == activeStreamedVoiceTaskID {
-                    activeStreamedVoiceTaskID = nil
-                    voiceStreamPrefixSubmitted = false
-                    streamedVoicePrefixText = nil
-                    voiceStreamActive = false
-                }
-                if previousStatus != task.status { refreshConversationMessages() }
-            }
-            if [.failed, .cancelled, .interrupted].contains(task.status) {
-                stopSpokenReplyIfNeeded(for: task.taskID)
-            }
+            settleTaskPresentation(task, previousStatus: previousStatus)
         case .agentEvent(let agentEvent):
             guard agentEvent.kind != "notification" else { return }
             if !agentEvent.taskID.isEmpty {
@@ -2152,9 +2441,12 @@ final class AppModel {
                 timeline.insert(agentEvent, at: 0)
                 timeline = Array(timeline.prefix(200))
             }
-            // Agent events are timeline deltas, not snapshot invalidations.
-            // Only recover when an event references a task we have not received.
-            if !agentEvent.taskID.isEmpty, !tasks.contains(where: { $0.taskID == agentEvent.taskID }) {
+            // Lifecycle deltas do not carry authoritative task/action facts.
+            // Coalesce their invalidations; text/reference deltas remain local.
+            if !agentEvent.taskID.isEmpty, TaskPresentationInvalidation.requiresSnapshot(
+                kind: agentEvent.kind,
+                hasKnownTask: tasks.contains(where: { $0.taskID == agentEvent.taskID })
+            ) {
                 requestSnapshot()
             }
         case .approvalRequest(let approval):
@@ -2166,6 +2458,20 @@ final class AppModel {
             decisionInbox[decision.id] = decision
             showNextDecision()
         case .error(let error):
+            if setup.recognizesCancellation(error.requestID) { return }
+            if setup.recognizes(error.requestID) {
+                setup.fail(error.requestID, message: error.message)
+                return
+            }
+            if error.requestID == modelConfigurationRequestID {
+                modelConfigurationBusy = false
+                modelConfigurationRequestID = nil
+                modelConfigurationSaving = false
+                openModelEditorAfterLoad = false
+                modelConfigurationStatus = error.message
+                return
+            }
+            historyAccess.failed(requestID: error.requestID)
             if peerPairingRequestIDs.remove(error.requestID) != nil {
                 peerPairingBusy = false
                 peerPairingInvitation = nil
@@ -2204,6 +2510,12 @@ final class AppModel {
             if composerText.isEmpty, let unconfirmedRequest { composerText = unconfirmedRequest }
             unconfirmedRequest = nil
             if !error.taskID.isEmpty { stopSpokenReplyIfNeeded(for: error.taskID) }
+            if let presentation = SageNotificationPresentation.taskFailure(
+                code: error.code,
+                taskID: error.taskID
+            ) {
+                showTaskNotification(presentation)
+            }
             resolvingDecision = false
             isSubmitting = false
             errorMessage = error.message
@@ -2220,7 +2532,33 @@ final class AppModel {
             }
         case .providerConnectionResult:
             break // Retained as a protocol-v2 compatibility event; Sage sends no provider probes.
+        case .modelConfigurationState(let state):
+            guard state.requestID == modelConfigurationRequestID else { return }
+            modelConfigurationRequestID = nil
+            modelConfigurationBusy = false
+            modelConfiguration = state
+            if modelConfigurationSaving {
+                modelConnectionEditorPresented = false
+                editingModelConnection = nil
+                modelConfigurationStatus = "Connection saved. Hosted requests require approval before data is sent."
+            } else {
+                modelConfigurationStatus = ""
+            }
+            modelConfigurationSaving = false
+            if !state.storageLocked && openModelEditorAfterLoad {
+                openModelEditorAfterLoad = false
+                modelConnectionEditorPresented = true
+            } else if state.storageLocked && !storageLocked {
+                refreshModelConfiguration()
+            }
         case .worldModelState(let state):
+            if setup.acceptCancellation(state.json) { return }
+            if let data = state.json.data(using: .utf8),
+               let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               value["setup_check"] != nil {
+                _ = setup.acceptProbe(state.json)
+                return
+            }
             worldModelSnapshotJSON = state.json
             if let data = state.json.data(using: .utf8),
                let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -2464,8 +2802,14 @@ final class AppModel {
             default:
                 peerPairingStatus = state.detail
             }
-        case .notification:
+        case .notification(let notification):
             isSubmitting = false
+            if let presentation = SageNotificationPresentation.taskCompletion(
+                title: notification.title,
+                taskID: notification.taskID
+            ) {
+                showTaskNotification(presentation)
+            }
             requestSnapshot()
             refreshConversationMessages()
         case .modelResponseDelta(let delta):
@@ -2493,6 +2837,26 @@ final class AppModel {
             if delta.finished { requestSnapshot(); refreshConversationMessages() }
         case .permissionRequest, nil:
             break
+        }
+    }
+
+    private func settleTaskPresentation(
+        _ task: Sage_Ipc_V2_TaskUpdate, previousStatus: Sage_Ipc_V2_TaskStatus?
+    ) {
+        if isFinished(task.status) {
+            stoppingTaskIDs.remove(task.taskID)
+            if task.taskID == activeStreamedVoiceTaskID {
+                activeStreamedVoiceTaskID = nil
+                voiceStreamPrefixSubmitted = false
+                streamedVoicePrefixText = nil
+                voiceStreamActive = false
+            }
+            if previousStatus != task.status, task.taskID == selectedTaskID {
+                refreshConversationMessages()
+            }
+        }
+        if [.failed, .cancelled, .interrupted].contains(task.status) {
+            stopSpokenReplyIfNeeded(for: task.taskID)
         }
     }
 

@@ -2,6 +2,7 @@
 //! directory. It indexes UTF-8 text and supported documents from the sandboxed parser.
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -34,7 +35,7 @@ pub enum MatchKind {
     Content,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchHit {
     pub path: String,
@@ -42,12 +43,14 @@ pub struct SearchHit {
     pub line: Option<u32>,
     #[serde(default)]
     pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<crate::document_worker_process::DocumentRegion>,
     pub excerpt: String,
     pub file_identity: FileIdentity,
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchReport {
     pub version: u32,
@@ -70,8 +73,13 @@ struct PendingDocument {
     file_identity: FileIdentity,
     sha256: String,
     format: crate::document_worker_process::DocumentFormat,
-    bytes: Vec<u8>,
+    source: PendingSource,
     file: PinnedPath,
+}
+
+enum PendingSource {
+    Bytes(Vec<u8>),
+    Scoped(crate::document_cache::DocumentSource),
 }
 
 impl SearchReport {
@@ -100,6 +108,16 @@ pub(crate) async fn inspect(
     query: String,
     max_results: u32,
 ) -> CoreResult<SearchReport> {
+    inspect_with_cache(pinned, root, query, max_results, None).await
+}
+
+pub(crate) async fn inspect_with_cache(
+    pinned: Option<PinnedPath>,
+    root: PathBuf,
+    query: String,
+    max_results: u32,
+    cache: Option<Arc<crate::document_cache::DocumentCache>>,
+) -> CoreResult<SearchReport> {
     if query.trim().is_empty() || query.len() > 512 || !(1..=MAX_RESULTS).contains(&max_results) {
         return Err(CoreError::InvalidAction(
             "Search query or result bound is invalid".into(),
@@ -107,6 +125,7 @@ pub(crate) async fn inspect(
     }
     let query_for_content = query.to_lowercase();
     let started = Instant::now();
+    let cache_enabled = cache.is_some();
     let (mut report, documents, root_pin) = bounded_read(move |cancelled| {
         if query.trim().is_empty() || query.len() > 512 || !(1..=MAX_RESULTS).contains(&max_results)
         {
@@ -157,6 +176,8 @@ pub(crate) async fn inspect(
             &root_pin,
             &root_handle,
             &root,
+            &root,
+            cache_enabled,
             0,
             &query,
             max_results,
@@ -188,7 +209,7 @@ pub(crate) async fn inspect(
             file_identity,
             sha256,
             format,
-            bytes,
+            source,
             file,
         } = pending;
         let remaining = INSPECTION_TIME.saturating_sub(started.elapsed());
@@ -199,10 +220,24 @@ pub(crate) async fn inspect(
             break;
         }
 
-        let extracted = tokio::time::timeout(
-            remaining,
-            crate::document_worker_process::extract(format, bytes),
-        )
+        let extracted = tokio::time::timeout(remaining, async {
+            match source {
+                PendingSource::Bytes(bytes) => {
+                    crate::document_worker_process::extract(format, bytes)
+                        .await
+                        .map(crate::document_cache::CachedDocument::unretained)
+                }
+                PendingSource::Scoped(source) => {
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| {
+                            CoreError::ExecutionFailed("Document cache ownership is missing".into())
+                        })?
+                        .extract(source)
+                        .await
+                }
+            }
+        })
         .await;
 
         let remaining = INSPECTION_TIME.saturating_sub(started.elapsed());
@@ -252,7 +287,7 @@ pub(crate) async fn inspect(
             }
         };
         report.complete &= extraction.complete;
-        for section in extraction.sections {
+        for section in &extraction.sections {
             if section.text.to_lowercase().contains(&query_for_content)
                 && !push_hit(
                     &mut report,
@@ -262,6 +297,7 @@ pub(crate) async fn inspect(
                         kind: MatchKind::Content,
                         line: None,
                         location: Some(safe_location(&section.location)),
+                        region: section.region,
                         excerpt: excerpt(&section.text),
                         file_identity: file_identity.clone(),
                         sha256: Some(sha256.clone()),
@@ -325,6 +361,8 @@ fn scan_directory(
     pinned: &PinnedPath,
     directory: &Dir,
     absolute_path: &Path,
+    authorized_root: &Path,
+    cache_enabled: bool,
     depth: usize,
     query: &str,
     max_results: u32,
@@ -423,6 +461,7 @@ fn scan_directory(
                         kind: MatchKind::FileName,
                         line: None,
                         location: None,
+                        region: None,
                         excerpt: excerpt(&format!("Folder name: {name_text}")),
                         file_identity: child_identity,
                         sha256: None,
@@ -435,6 +474,8 @@ fn scan_directory(
                 &child_pin,
                 &child_handle,
                 &child_path,
+                authorized_root,
+                cache_enabled,
                 depth + 1,
                 query,
                 max_results,
@@ -497,6 +538,7 @@ fn scan_directory(
                         kind: MatchKind::FileName,
                         line: None,
                         location: None,
+                        region: None,
                         excerpt: excerpt(&format!(
                             "File name: {name_text}; content was outside the scan bound"
                         )),
@@ -531,6 +573,7 @@ fn scan_directory(
                     kind: MatchKind::FileName,
                     line: None,
                     location: None,
+                    region: None,
                     excerpt: excerpt(&format!("File name: {name_text}")),
                     file_identity: file_identity.clone(),
                     sha256: Some(sha256.clone()),
@@ -541,13 +584,24 @@ fn scan_directory(
         }
 
         if let Some(format) = document_format {
+            let source = if cache_enabled {
+                PendingSource::Scoped(crate::document_cache::DocumentSource::from_authorized_read(
+                    authorized_root,
+                    &child_path,
+                    &file_identity,
+                    format,
+                    bytes,
+                )?)
+            } else {
+                PendingSource::Bytes(bytes)
+            };
             documents.push(PendingDocument {
                 visible_path,
                 parent_identity: directory_identity.key.clone(),
                 file_identity,
                 sha256,
                 format,
-                bytes,
+                source,
                 file,
             });
             continue;
@@ -570,6 +624,7 @@ fn scan_directory(
                         kind: MatchKind::Content,
                         line: Some((line_index + 1).min(u32::MAX as usize) as u32),
                         location: None,
+                        region: None,
                         excerpt: excerpt.chars().take(MAX_EXCERPT_CHARS).collect(),
                         file_identity: file_identity.clone(),
                         sha256: Some(sha256.clone()),
@@ -643,6 +698,61 @@ fn check(started: Instant, cancelled: &AtomicBool) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
+
+    struct OCRRegionParser;
+
+    #[async_trait::async_trait]
+    impl crate::document_cache::DocumentParser for OCRRegionParser {
+        async fn parse(
+            &self,
+            format: crate::document_worker_process::DocumentFormat,
+            source: Vec<u8>,
+        ) -> CoreResult<crate::document_worker_process::DocumentExtraction> {
+            Ok(crate::document_worker_process::DocumentExtraction {
+                version: 1,
+                format,
+                source_sha256: format!("{:x}", sha2::Sha256::digest(&source)),
+                complete: true,
+                ocr_pages: Vec::new(),
+                sections: vec![crate::document_worker_process::DocumentSection {
+                    location: "page:1".into(),
+                    text: "42817".into(),
+                    region: Some(crate::document_worker_process::DocumentRegion {
+                        x: 0.125,
+                        y: 0.25,
+                        width: 0.5,
+                        height: 0.125,
+                    }),
+                }],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn document_search_preserves_the_matching_ocr_page_region() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("scan.pdf"), b"bounded PDF fixture bytes").unwrap();
+        let cache = crate::document_cache::DocumentCache::for_test(Arc::new(OCRRegionParser));
+
+        let report = inspect_with_cache(None, root, "42817".into(), 4, Some(cache))
+            .await
+            .unwrap();
+
+        assert!(report.complete);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].location.as_deref(), Some("page:1"));
+        assert_eq!(
+            report.results[0].region,
+            Some(crate::document_worker_process::DocumentRegion {
+                x: 0.125,
+                y: 0.25,
+                width: 0.5,
+                height: 0.125,
+            })
+        );
+    }
 
     #[tokio::test]
     async fn search_finds_recursive_utf8_matches_and_reports_result_truncation() {

@@ -18,6 +18,7 @@ fi
 : "${SAGE_SWIFT_SCRATCH_PATH:=$SAGE_BUILD_CACHE_ROOT/swift}"
 export SAGE_BUILD_CACHE_ROOT CARGO_TARGET_DIR SAGE_SWIFT_SCRATCH_PATH
 export SAGE_BUILD_CACHE_WRAPPER="$repository_root/scripts/with-build-cache.sh"
+mkdir -p "$CARGO_TARGET_DIR" "$SAGE_SWIFT_SCRATCH_PATH" "$SAGE_BUILD_CACHE_ROOT/packages"
 
 if [ "$#" -eq 0 ]; then
   echo "usage: $0 cargo|swift|command [arguments...]" >&2

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @MainActor
 final class CoreSupervisor {
@@ -9,16 +10,47 @@ final class CoreSupervisor {
         let executable = try locateCore()
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["--bootstrap-stdin"]
+        let paths = try SageRuntimePaths.current()
+        try paths.prepareForUse()
+        process.arguments = paths.coreArguments
         let bootstrap = Pipe()
         process.standardInput = bootstrap
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        let log = try openLog(in: paths.dataDirectory)
+        process.standardOutput = log
+        process.standardError = log
         try process.run()
         let encoded = Data((secret.base64EncodedString() + "\n").utf8)
         try bootstrap.fileHandleForWriting.write(contentsOf: encoded)
         try bootstrap.fileHandleForWriting.close()
         self.process = process
+    }
+
+    /// Keep startup/provider/adapter failures inspectable after a reconnect.
+    /// Logs are local, owner-only, bounded across launches and never model input.
+    private func openLog(in directory: URL) throws -> FileHandle {
+        let logs = directory.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let current = logs.appendingPathComponent("core.log")
+        if let size = try? current.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           size > 2 * 1024 * 1024 {
+            let previous = logs.appendingPathComponent("core.previous.log")
+            if FileManager.default.fileExists(atPath: previous.path) {
+                try FileManager.default.removeItem(at: previous)
+            }
+            try FileManager.default.moveItem(at: current, to: previous)
+        }
+        let descriptor = Darwin.open(current.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+              metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              metadata.st_uid == geteuid(), metadata.st_nlink == 1,
+              fchmod(descriptor, 0o600) == 0 else {
+            Darwin.close(descriptor)
+            throw SageClientError.connectionFailed("Sage could not open its private diagnostic log")
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
     func detach() {

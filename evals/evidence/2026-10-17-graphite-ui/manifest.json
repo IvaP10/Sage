@@ -1,0 +1,56 @@
+{
+  "artifact_directory": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa",
+  "binary_sha256": {
+    "app": "262894df8f6fa6fe80ac8c01d767340e696e2abf19201ccfee3b8827eb49ec14",
+    "core": "3e52c44996720dacad42e7733d6a5f9232a94fc66c526eb5746ae0d924567e86",
+    "document_worker": "185bd045f32b649a7d56a4f0d204bc8e56def9b889326180bc44fd95303526af"
+  },
+  "checks": {
+    "macos_package": "ad-hoc signature verified",
+    "native_contracts_and_theme_contrast": "passed",
+    "probe_feature_clippy": "passed with -D warnings",
+    "release_gates_pending": 22,
+    "versions": {
+      "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05) (Homebrew)",
+      "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18) (Homebrew)",
+      "swift": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)\nTarget: arm64-apple-macosx27.0.0"
+    },
+    "workspace_all_target_clippy": "passed with -D warnings",
+    "workspace_tests": {
+      "failed": 0,
+      "ignored": 53,
+      "passed": 663
+    }
+  },
+  "native_observations": {
+    "final_history_link_adjustment_inspected": false,
+    "final_window_check": "Mac locked after the final package rebuild; awaiting unlock",
+    "graphite_home_inspected": true,
+    "verified_document_view_inspected": true
+  },
+  "package": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/packages/macos/arm64/development/Sage Development.app",
+  "signing": "ad hoc; not notarized",
+  "source_sha256": {
+    "apps/macos/Sources/SageMac/AppModel.swift": "116c77a94b3b9d7e08c279dd3ed9515545d80dd822bb124ca2b9f225431fd348",
+    "apps/macos/Sources/SageMac/MainView.swift": "dc222dde87f0fd8773d2b40b2e5e07f45258f590ad88afae5ee67e1a840b50dc",
+    "apps/macos/Sources/SageMac/PresentationRefreshCoordinator.swift": "13a819c6949c32483de2608cbf72417cd4e8a0020422a57f48320668a6f3c1e5",
+    "apps/macos/Sources/SageMac/ProtectedHistoryAccess.swift": "47648c506595bd7eb03f356ade290ba33d126489a84408b90c447112f308106e",
+    "apps/macos/Sources/SageMac/SageApp.swift": "0ebfc5ff503bfafb69dd22682efb9824d6a8887747d66535c3e3e1190e6844d1",
+    "apps/macos/Sources/SageMac/SageRuntimePaths.swift": "ec359958cca569d0679d8914517d12cd4b6910c03812a6a329c51dd7696ed001",
+    "apps/macos/Sources/SageMac/SageTheme.swift": "ec477f1a22a9d61930e4c4b2672c7bd5ae23dd6d7dbbb3382038114e4658a5a4",
+    "apps/macos/Sources/SageMac/SettingsView.swift": "16a9a87c7d8f4e27f1233d5a5b6f3ffda55d3c708ab141fc71f695c7802e8cc4",
+    "crates/sage-core/examples/native_package_check.rs": "5fea0f57b291bd2cae59d17f7acd20017598e8237eebef0a1aa5a52a1bfc9331",
+    "crates/sage-core/src/development_profile.rs": "26626fa507562abf8acea4a6602650c4b24c83bab0c43069caf47213ad9d3a2b",
+    "crates/sage-core/src/document_worker_process.rs": "d60d3345bd2b3f8d07163c32939bd8ffe028227e4b8bf24825b3937b7f2de396",
+    "crates/sage-core/src/main.rs": "6eb3a04bd6b7c74be552f5c2a4718edfa1ceb973b42b6e47d77cae541b7be6cd",
+    "crates/sage-core/src/secrets.rs": "896e997e6e4b14d6584b45be3d901048f80bf3e5d2aeebd79fcb396ba649ef0e",
+    "crates/sage-document-worker/src/heap_budget.rs": "8fa325459904e1dc76062d5afc43ba105c02b383ab77ffedc2bc7d77c4700e6a",
+    "crates/sage-document-worker/src/main.rs": "58615e8442c643add3cd2315cb21e77d881c0cbd7536820942397bc3ece3cca4",
+    "crates/sage-document-worker/src/sandbox_probe.rs": "e0ebbeaf4a3f057c36f26c21fd03fa52b2296974f13b33402ef7930177441091",
+    "crates/sage-host-memory/src/lib.rs": "15c8a1b0749188a31fc56cfe4eecabdb5908b76c217111fa82fb852fdfda3f82",
+    "scripts/package-macos.sh": "6f64c59954517f603276fade1260afbd38180e5a6d6b8b10fdd4d036954abd94",
+    "scripts/test-document-worker-sandbox.py": "217a3e17b71169e5a31a8a57fc799854b7cff41bbeba51aa381bebddf7eb4695",
+    "scripts/test-native-control.sh": "a2ff54b70d834c753cd10be023e949609ba952547445a278c67cd09819d2467d",
+    "scripts/theme-contrast-smoke.swift": "89644b6b90f9a66886346c3cc5f9bf3940e4802619175100d204323ec94f8e1b"
+  }
+}

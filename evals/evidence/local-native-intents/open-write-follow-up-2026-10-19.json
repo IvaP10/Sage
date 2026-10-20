@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "scope": "local-native-intents-open-write-follow-up",
+  "recorded_at_utc": "2026-10-19T14:46:49.368848+00:00",
+  "source_digest": "61e21cd24444acc92c30a8bfed7a6bb830709cda43ba7b39e9f3e306c114d3c3",
+  "commands": [
+    {
+      "command": "scripts/with-build-cache.sh cargo test -p sage-core --lib intent::tests -- --nocapture",
+      "outcome": "passed",
+      "passed": 17,
+      "failed": 0
+    },
+    {
+      "command": "scripts/with-build-cache.sh cargo test -p sage-core --lib literal_native_text_uses_no_model_and_keeps_exact_approval_and_session -- --nocapture",
+      "outcome": "passed",
+      "passed": 1,
+      "failed": 0,
+      "cases": 9
+    },
+    {
+      "command": "cargo fmt --all -- --check; git diff --check; ./scripts/check-repository.sh; python3 scripts/check-v2-release.py",
+      "outcome": "passed",
+      "release_qualification_gates_remaining": 22
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-free-open-write-followup/intent-tests.log",
+      "sha256": "b0281e6e63534a93d44d1fb35d700fbe82539a901926f461b5cb446b371b2efc"
+    },
+    {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/model-free-open-write-followup/native-text-core-test.log",
+      "sha256": "836a5b2594ae58fdaf99d13ad739e50baec95818f9f3c6b80c321f4eb5eb89fa"
+    }
+  ],
+  "native_live_acceptance": "not performed: current Sage app bundle absent, no persistent signing identity configured, no current-source Accessibility grant verified"
+}

@@ -23,12 +23,34 @@ const WORLD_MODEL_FEATURE: &str = "world_model_v1";
 const APPLICATION_CONTROL_FEATURE: &str = "application_control_v1";
 const APPLICATION_TEXT_ENTRY_FEATURE: &str = "application_text_entry_v1";
 const APPLICATION_ACTIVATION_FEATURE: &str = "application_activation_v1";
+const APPLICATION_TOGGLE_FEATURE: &str = "application_toggle_v1";
 const PROCEDURE_EXECUTION_FEATURE: &str = "procedure_execution_v1";
 const NATIVE_FILE_STREAM_FEATURE: &str = "native_file_stream_v1";
 const LAN_DEVICE_DISCOVERY_FEATURE: &str = "lan_device_discovery_v1";
 const LAN_RENDERER_OBSERVATION_FEATURE: &str = "lan_renderer_observation_v1";
 const SAGE_PEER_DISCOVERY_FEATURE: &str = "sage_peer_discovery_v1";
 const SAGE_PEER_PAIRING_FEATURE: &str = "sage_peer_pairing_v1";
+const MODEL_CONFIGURATION_FEATURE: &str = "model_configuration_v1";
+const SETUP_CHECKS_FEATURE: &str = "setup_checks_v1";
+const SETUP_CANCELLATION_FEATURE: &str = "setup_checks_v2";
+const BROWSER_TAB_OPENING_FEATURE: &str = "browser_tab_opening_v1";
+const NATIVE_READINESS_FEATURE: &str = "native_readiness_v1";
+const APPLICATION_INSPECTION_FEATURE: &str = "application_inspection_v1";
+
+fn requires_setup_checks(command: &wire::UiCommand) -> bool {
+    match command.command.as_ref() {
+        Some(wire::ui_command::Command::SubmitTask(submit)) => {
+            submit.model_connection_check
+                || submit.setup_folder_check
+                || submit.expected_model_revision != 0
+        }
+        Some(wire::ui_command::Command::WorldModelCommand(command)) => matches!(
+            command.operation.as_str(),
+            "check_setup_accessibility" | "check_setup_browser"
+        ),
+        _ => false,
+    }
+}
 
 fn requires_lan_device_discovery_feature(operation: &str) -> bool {
     operation == "discover_upnp_media_renderers"
@@ -84,6 +106,81 @@ fn requires_native_file_stream_feature(operation: &str) -> bool {
 
 fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<String> {
     let mut negotiated = Vec::new();
+    // The exact package identity participates in the authenticated feature
+    // transcript, so a new UI cannot silently attach to an older daemon.
+    let build_feature = runtime_build_feature();
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.contains(&build_feature)
+    {
+        negotiated.push(build_feature);
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && [
+            SETUP_CANCELLATION_FEATURE,
+            MODEL_CONFIGURATION_FEATURE,
+            WORLD_MODEL_FEATURE,
+        ]
+        .iter()
+        .all(|required| client_features.iter().any(|feature| feature == required))
+    {
+        negotiated.push(SETUP_CANCELLATION_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == BROWSER_TAB_OPENING_FEATURE)
+    {
+        negotiated.push(BROWSER_TAB_OPENING_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == NATIVE_READINESS_FEATURE)
+    {
+        negotiated.push(NATIVE_READINESS_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == APPLICATION_INSPECTION_FEATURE)
+    {
+        negotiated.push(APPLICATION_INSPECTION_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && [
+            SETUP_CHECKS_FEATURE,
+            MODEL_CONFIGURATION_FEATURE,
+            WORLD_MODEL_FEATURE,
+        ]
+        .iter()
+        .all(|required| client_features.iter().any(|feature| feature == required))
+    {
+        negotiated.push(SETUP_CHECKS_FEATURE.to_owned());
+    }
+
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == APPLICATION_TOGGLE_FEATURE)
+    {
+        negotiated.push(APPLICATION_TOGGLE_FEATURE.to_owned());
+    }
+
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == MODEL_CONFIGURATION_FEATURE)
+    {
+        negotiated.push(MODEL_CONFIGURATION_FEATURE.to_owned());
+    }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
         && client_features
@@ -179,6 +276,30 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
     negotiated
 }
 
+fn runtime_build_feature() -> String {
+    format!(
+        "runtime_build_v1.{}",
+        option_env!("SAGE_BUILD_ID").unwrap_or("source_development")
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_build_negotiation_accepts_only_this_exact_native_package() {
+    let expected = runtime_build_feature();
+    let native = wire::ClientKind::Macos as i32;
+    assert_eq!(
+        negotiate_features(native, &[expected.clone()]),
+        if cfg!(target_os = "macos") {
+            vec![expected.clone()]
+        } else {
+            vec![]
+        }
+    );
+    assert!(negotiate_features(native, &["runtime_build_v1.old_package".into()]).is_empty());
+    assert!(negotiate_features(wire::ClientKind::Browser as i32, &[expected]).is_empty());
+}
+
 pub async fn serve(
     core: Arc<SageCore>,
     endpoint: IpcEndpoint,
@@ -269,6 +390,7 @@ where
                         APPLICATION_CONTROL_FEATURE.into(),
                         APPLICATION_TEXT_ENTRY_FEATURE.into(),
                         APPLICATION_ACTIVATION_FEATURE.into(),
+                        APPLICATION_TOGGLE_FEATURE.into(),
                         NATIVE_FILE_STREAM_FEATURE.into(),
                         PROCEDURE_EXECUTION_FEATURE.into(),
                         WORLD_MODEL_FEATURE.into(),
@@ -276,6 +398,13 @@ where
                         LAN_RENDERER_OBSERVATION_FEATURE.into(),
                         SAGE_PEER_DISCOVERY_FEATURE.into(),
                         SAGE_PEER_PAIRING_FEATURE.into(),
+                        MODEL_CONFIGURATION_FEATURE.into(),
+                        SETUP_CHECKS_FEATURE.into(),
+                        SETUP_CANCELLATION_FEATURE.into(),
+                        BROWSER_TAB_OPENING_FEATURE.into(),
+                        NATIVE_READINESS_FEATURE.into(),
+                        APPLICATION_INSPECTION_FEATURE.into(),
+                        runtime_build_feature(),
                     ],
                 }),
             ),
@@ -380,7 +509,7 @@ where
                         return Err(CoreError::Protocol("Replayed or excessive UI requests".into()));
                     }
                 }
-                match incoming.payload.clone() {
+                match incoming.payload.as_ref() {
                     Some(wire::frame::Payload::AdapterHello(hello))=>{
                         if hello.cancellation_protocol > 1 { return Err(CoreError::Protocol("Unsupported adapter cancellation protocol".into())); }
                         core.adapters.register(&hello.domain,&session_id,client.client_kind,crate::execution::bridge::AdapterEndpoint {
@@ -389,11 +518,11 @@ where
                         continue;
                     },
                     Some(wire::frame::Payload::AdapterResult(response))=>{
-                        if let Some(late) = core.adapters.complete(&session_id,response).await? { core.record_late_adapter_result(late).await?; }
+                        if let Some(late) = core.adapters.complete(&session_id,response.clone()).await? { core.record_late_adapter_result(late).await?; }
                         continue;
                     },
                     Some(wire::frame::Payload::AdapterCancelAcknowledged(ack))=>{
-                        if let Some(binding) = core.adapters.acknowledge_cancel(&session_id,&ack.request_id)? { core.worker_received_cancellation(ack.request_id,binding).await?; }
+                        if let Some(binding) = core.adapters.acknowledge_cancel(&session_id,&ack.request_id)? { core.worker_received_cancellation(ack.request_id.clone(),binding).await?; }
                         continue;
                     },
                     Some(wire::frame::Payload::Ping(_))=>{},
@@ -402,6 +531,23 @@ where
                 }
                 if let Some(wire::frame::Payload::UiCommand(command)) = incoming.payload {
                     let request_id = command.request_id.clone();
+                    if matches!(command.command.as_ref(), Some(wire::ui_command::Command::WorldModelCommand(command)) if command.operation == "cancel_setup_check")
+                        && !negotiated_features.iter().any(|feature| feature == SETUP_CANCELLATION_FEATURE) {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol("Client did not negotiate setup_checks_v2".into()))), Lane::Control)?;
+                        continue;
+                    }
+                    if requires_setup_checks(&command) && !negotiated_features.iter().any(|feature|feature==SETUP_CHECKS_FEATURE || feature==SETUP_CANCELLATION_FEATURE) {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol("Client did not negotiate setup_checks_v1".into()))), Lane::Control)?;
+                        continue;
+                    }
+                    if matches!(command.command, Some(wire::ui_command::Command::ModelConfigurationCommand(_)))
+                        && !negotiated_features.iter().any(|feature| feature == MODEL_CONFIGURATION_FEATURE) {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol("Client did not negotiate model_configuration_v1".into()))), Lane::Control)?;
+                        continue;
+                    }
                     if requires_sage_peer_discovery_feature(&command)
                         && !negotiated_features
                         .iter()
@@ -1112,7 +1258,8 @@ pub(super) async fn handle_command(
             | Command::UpdateIntent(_)
             | Command::SaveProviderSettings(_)
             | Command::TestProviderConnection(_)
-            | Command::PeerCommand(_),
+            | Command::PeerCommand(_)
+            | Command::ModelConfigurationCommand(_),
         ) => false,
         Some(Command::ControlTask(control))
             if control.operation == wire::control_task::Operation::Cancel as i32 =>
@@ -1131,6 +1278,11 @@ pub(super) async fn handle_command(
         .ok_or_else(|| CoreError::Protocol("UI command has no payload".into()))?
     {
         Command::UnlockStorage(_) => Ok(Some(snapshot_event(core.snapshot(true).await))),
+        Command::ModelConfigurationCommand(configuration) => {
+            handle_model_configuration(core, request_id, configuration)
+                .await
+                .map(Some)
+        }
         Command::UpdateIntent(input) => {
             if input.text.len() > crate::intent::MAX_INTENT_BYTES || input.folder_roots.len() > 32 {
                 return Err(CoreError::Protocol(
@@ -1227,6 +1379,7 @@ pub(super) async fn handle_command(
             }))
         }
         Command::SubmitTask(submit) => {
+            crate::setup::validate_submission(&submit)?;
             let key = crate::commands::SubmissionKey::for_request(&request_id, &submit)?;
             let is_streamed_submit = submit.streamed_prefix || submit.finalize_stream;
             if (is_streamed_submit
@@ -1273,7 +1426,12 @@ pub(super) async fn handle_command(
                     })
                 })
                 .collect::<CoreResult<Vec<_>>>()?;
-            let task_id = if submit.streamed_prefix {
+            let task_id = if submit.model_connection_check {
+                core.submit_model_check_receipted(submit.expected_model_revision, key)
+                    .await?
+            } else if submit.setup_folder_check {
+                core.submit_folder_check_receipted(resources, key).await?
+            } else if submit.streamed_prefix {
                 core.submit_streamed_prefix_receipted(
                     submit.text,
                     conversation,
@@ -1489,6 +1647,125 @@ pub(super) async fn handle_command(
             )))
         }
     }
+}
+
+async fn handle_model_configuration(
+    core: &Arc<SageCore>,
+    request_id: String,
+    configuration: wire::ModelConfigurationCommand,
+) -> CoreResult<wire::CoreEvent> {
+    use crate::model_configuration::{ConfigurationView, SaveConnection, Selection};
+    use wire::model_configuration_command::Operation;
+    let operation = configuration
+        .operation
+        .ok_or_else(|| CoreError::Protocol("Model configuration operation is missing".into()))?;
+    let view: ConfigurationView = match operation {
+        Operation::Get(get) => {
+            if get.unlock_storage {
+                core.unlock_storage().await?;
+            }
+            core.model_configuration().view()?
+        }
+        Operation::Save(mut save) => {
+            if save.api_key.len() > 4096
+                || save.name.len() > 64
+                || save.model.len() > 128
+                || save.base_url.len() > 2048
+            {
+                return Err(CoreError::Protocol(
+                    "Model connection exceeds its bounds".into(),
+                ));
+            }
+            let input = SaveConnection {
+                id: parse_uuid(&save.connection_id, "model connection identity")?,
+                expected_revision: save.expected_revision,
+                name: std::mem::take(&mut save.name),
+                model: std::mem::take(&mut save.model),
+                base_url: std::mem::take(&mut save.base_url),
+                api_key: zeroize::Zeroizing::new(std::mem::take(&mut save.api_key)),
+                select: save.select,
+            };
+            core.unlock_storage().await?;
+            core.model_configuration().save(input).await?
+        }
+        Operation::Select(select) => {
+            let selection = match wire::ModelSelectionKind::try_from(select.selection) {
+                Ok(wire::ModelSelectionKind::ModelSelectionDisabled)
+                    if select.connection_id.is_empty() =>
+                {
+                    Selection::Disabled
+                }
+                Ok(wire::ModelSelectionKind::ModelSelectionStartup)
+                    if select.connection_id.is_empty() =>
+                {
+                    Selection::Startup
+                }
+                Ok(wire::ModelSelectionKind::ModelSelectionConnection) => Selection::Connection {
+                    id: parse_uuid(&select.connection_id, "model connection identity")?,
+                },
+                _ => return Err(CoreError::Protocol("Model selection is invalid".into())),
+            };
+            core.unlock_storage().await?;
+            core.model_configuration()
+                .select(selection, select.expected_revision)
+                .await?
+        }
+        Operation::Remove(remove) => {
+            let id = parse_uuid(&remove.connection_id, "model connection identity")?;
+            core.unlock_storage().await?;
+            core.model_configuration()
+                .remove(id, remove.expected_revision)
+                .await?
+        }
+        Operation::RetryCleanup(retry) => {
+            core.unlock_storage().await?;
+            core.model_configuration()
+                .retry_cleanup(retry.expected_revision)
+                .await?
+        }
+    };
+    let (selection, selected_connection_id) = match view.selection {
+        Selection::Startup => (
+            wire::ModelSelectionKind::ModelSelectionStartup,
+            String::new(),
+        ),
+        Selection::Disabled => (
+            wire::ModelSelectionKind::ModelSelectionDisabled,
+            String::new(),
+        ),
+        Selection::Connection { id } => (
+            wire::ModelSelectionKind::ModelSelectionConnection,
+            id.to_string(),
+        ),
+    };
+    Ok(wire::CoreEvent {
+        event_id: Uuid::new_v4().to_string(),
+        occurred_at_unix_ms: Utc::now().timestamp_millis(),
+        event: Some(wire::core_event::Event::ModelConfigurationState(
+            wire::ModelConfigurationState {
+                request_id,
+                storage_locked: view.locked,
+                revision: view.revision,
+                selection: selection as i32,
+                selected_connection_id,
+                startup_available: view.startup.id != "unconfigured",
+                startup_display_name: view.startup.display_name,
+                pending_credential_cleanup: view.pending_cleanup,
+                connections: view
+                    .connections
+                    .into_iter()
+                    .map(|profile| wire::ModelConnectionInfo {
+                        connection_id: profile.id.to_string(),
+                        name: profile.name,
+                        model: profile.model,
+                        base_url: profile.base_url,
+                        endpoint: profile.endpoint,
+                        removal_pending: profile.removing,
+                    })
+                    .collect(),
+            },
+        )),
+    })
 }
 
 fn frame(sequence: u64, payload: wire::frame::Payload) -> wire::Frame {
@@ -1988,6 +2265,40 @@ mod protocol_v2_tests {
     use super::*;
     use crate::{model::UnconfiguredModelProvider, secrets::SecretBytes};
 
+    #[tokio::test]
+    async fn package_build_identity_survives_the_full_authenticated_handshake() {
+        let data = tempfile::tempdir().unwrap();
+        let core = SageCore::new(
+            crate::config::CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let session = tokio::spawn(handle_connection(
+            server,
+            core,
+            Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32]))),
+        ));
+        let build = runtime_build_feature();
+        let result = timeout(
+            Duration::from_secs(2),
+            handshake_with_features(
+                &mut client,
+                wire::ClientKind::Macos,
+                &[7; 32],
+                &[build.clone()],
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.negotiated_features.contains(&build),
+            cfg!(target_os = "macos")
+        );
+        drop(client);
+        session.abort();
+    }
+
     #[test]
     fn learned_control_feature_requires_explicit_mac_client_support() {
         let features = vec![
@@ -2199,19 +2510,178 @@ mod protocol_v2_tests {
     }
 
     #[test]
-    fn native_activation_feature_requires_a_mac_adapter() {
-        let features = vec![APPLICATION_ACTIVATION_FEATURE.to_owned()];
-        for client in [wire::ClientKind::Diagnostic, wire::ClientKind::Browser] {
-            assert!(negotiate_features(client as i32, &features).is_empty());
-        }
-        assert_eq!(
-            negotiate_features(wire::ClientKind::Macos as i32, &features),
-            if cfg!(target_os = "macos") {
-                features
-            } else {
-                vec![]
+    fn setup_checks_require_native_role_and_both_configuration_features() {
+        let required = [
+            SETUP_CHECKS_FEATURE,
+            MODEL_CONFIGURATION_FEATURE,
+            WORLD_MODEL_FEATURE,
+        ];
+        for mask in 0..8 {
+            let features = required
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, feature)| (*feature).to_owned())
+                .collect::<Vec<_>>();
+            for kind in [
+                wire::ClientKind::Macos,
+                wire::ClientKind::Browser,
+                wire::ClientKind::Diagnostic,
+            ] {
+                assert_eq!(
+                    negotiate_features(kind as i32, &features)
+                        .iter()
+                        .any(|feature| feature == SETUP_CHECKS_FEATURE),
+                    mask == 7 && kind == wire::ClientKind::Macos && cfg!(target_os = "macos")
+                );
             }
+        }
+    }
+
+    #[test]
+    fn setup_cancellation_requires_v2_native_role_and_configuration_dependencies() {
+        let required = [
+            SETUP_CANCELLATION_FEATURE,
+            MODEL_CONFIGURATION_FEATURE,
+            WORLD_MODEL_FEATURE,
+        ];
+        for mask in 0..8 {
+            let features = required
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, feature)| (*feature).to_owned())
+                .collect::<Vec<_>>();
+            for kind in [
+                wire::ClientKind::Macos,
+                wire::ClientKind::Browser,
+                wire::ClientKind::Diagnostic,
+            ] {
+                assert_eq!(
+                    negotiate_features(kind as i32, &features)
+                        .iter()
+                        .any(|feature| feature == SETUP_CANCELLATION_FEATURE),
+                    mask == 7 && kind == wire::ClientKind::Macos && cfg!(target_os = "macos")
+                );
+            }
+        }
+        assert!(
+            !negotiate_features(
+                wire::ClientKind::Macos as i32,
+                &[
+                    SETUP_CHECKS_FEATURE.into(),
+                    MODEL_CONFIGURATION_FEATURE.into(),
+                    WORLD_MODEL_FEATURE.into()
+                ]
+            )
+            .iter()
+            .any(|feature| feature == SETUP_CANCELLATION_FEATURE)
         );
+    }
+
+    #[tokio::test]
+    async fn setup_checks_are_rejected_before_storage_when_not_negotiated() {
+        use std::sync::atomic::Ordering;
+        let data = tempfile::tempdir().unwrap();
+        let vault = Arc::new(ModelConfigurationVault::default());
+        let core = SageCore::new_with_secret_store(
+            crate::config::CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            vault.clone(),
+        )
+        .unwrap();
+        let baseline = vault.calls.load(Ordering::SeqCst);
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let session = tokio::spawn(handle_connection(
+            server,
+            core.clone(),
+            Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32]))),
+        ));
+        handshake_with_features(&mut client, wire::ClientKind::Macos, &[7; 32], &[]).await;
+        let mut commands = vec![
+            wire::ui_command::Command::SubmitTask(wire::SubmitTask {
+                model_connection_check: true,
+                source: wire::InputSource::Typed as i32,
+                ..Default::default()
+            }),
+            wire::ui_command::Command::SubmitTask(wire::SubmitTask {
+                setup_folder_check: true,
+                source: wire::InputSource::Typed as i32,
+                ..Default::default()
+            }),
+            wire::ui_command::Command::SubmitTask(wire::SubmitTask {
+                expected_model_revision: 1,
+                ..Default::default()
+            }),
+        ];
+        for operation in [
+            "check_setup_accessibility",
+            "check_setup_browser",
+            "cancel_setup_check",
+        ] {
+            commands.push(wire::ui_command::Command::WorldModelCommand(
+                wire::WorldModelCommand {
+                    id: Uuid::new_v4().to_string(),
+                    operation: operation.into(),
+                    ..Default::default()
+                },
+            ));
+        }
+        for (index, command) in commands.into_iter().enumerate() {
+            let request_id = Uuid::new_v4().to_string();
+            write_frame(
+                &mut client,
+                &frame(
+                    index as u64 + 2,
+                    wire::frame::Payload::UiCommand(wire::UiCommand {
+                        request_id: request_id.clone(),
+                        command: Some(command),
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            let response = model_configuration_reply(&mut client, &request_id).await;
+            let Some(wire::core_event::Event::Error(error)) = response.event else {
+                panic!("setup feature rejection expected")
+            };
+            assert!(error.message.contains(if index == 5 {
+                SETUP_CANCELLATION_FEATURE
+            } else {
+                SETUP_CHECKS_FEATURE
+            }));
+            assert_eq!(
+                vault.calls.load(Ordering::SeqCst),
+                baseline,
+                "unnegotiated checks cannot open local secrets or storage"
+            );
+        }
+        drop(client);
+        assert!(
+            timeout(Duration::from_secs(2), session)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_activation_feature_requires_a_mac_adapter() {
+        for feature in [APPLICATION_ACTIVATION_FEATURE, APPLICATION_TOGGLE_FEATURE] {
+            let features = vec![feature.to_owned()];
+            for client in [wire::ClientKind::Diagnostic, wire::ClientKind::Browser] {
+                assert!(negotiate_features(client as i32, &features).is_empty());
+            }
+            assert_eq!(
+                negotiate_features(wire::ClientKind::Macos as i32, &features),
+                if cfg!(target_os = "macos") {
+                    features
+                } else {
+                    vec![]
+                }
+            );
+        }
     }
 
     #[tokio::test]
@@ -2267,6 +2737,234 @@ mod protocol_v2_tests {
         assert!(result.model.is_empty());
         assert!(!result.message.contains("sk-test-secret"));
         assert!(!result.message.contains("provider.invalid"));
+    }
+
+    #[test]
+    fn model_configuration_is_negotiated_only_with_a_supported_mac_client() {
+        let features = vec![MODEL_CONFIGURATION_FEATURE.to_owned()];
+        for client in [wire::ClientKind::Diagnostic, wire::ClientKind::Browser] {
+            assert!(negotiate_features(client as i32, &features).is_empty());
+        }
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Macos as i32, &features),
+            if cfg!(target_os = "macos") {
+                features
+            } else {
+                vec![]
+            }
+        );
+    }
+
+    #[derive(Default)]
+    struct ModelConfigurationVault {
+        memory: crate::secrets::testing::MemorySecretStore,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::secrets::SecretStore for ModelConfigurationVault {
+        fn get(&self, account: &str) -> CoreResult<Option<SecretBytes>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::secrets::SecretStore::get(&self.memory, account)
+        }
+        fn set(&self, account: &str, key: &SecretBytes) -> CoreResult<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::secrets::SecretStore::set(&self.memory, account, key)
+        }
+        fn delete(&self, account: &str) -> CoreResult<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::secrets::SecretStore::delete(&self.memory, account)
+        }
+    }
+
+    async fn model_configuration_reply(
+        client: &mut tokio::io::DuplexStream,
+        request_id: &str,
+    ) -> wire::CoreEvent {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(wire::frame::Payload::CoreEvent(event)) =
+                    read_frame(client).await.unwrap().payload
+                {
+                    let matches = match event.event.as_ref() {
+                        Some(wire::core_event::Event::ModelConfigurationState(state)) => {
+                            state.request_id == request_id
+                        }
+                        Some(wire::core_event::Event::Error(error)) => {
+                            error.request_id == request_id
+                        }
+                        _ => false,
+                    };
+                    if matches {
+                        return event;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("model configuration command did not settle")
+    }
+
+    #[tokio::test]
+    async fn model_configuration_ipc_requires_negotiation_and_returns_metadata_only() {
+        use std::sync::atomic::Ordering;
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        for negotiate in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            let vault = Arc::new(ModelConfigurationVault::default());
+            let core = SageCore::new_with_secret_store(
+                crate::config::CoreConfig::for_test(data.path()),
+                Arc::new(UnconfiguredModelProvider),
+                vault.clone(),
+            )
+            .unwrap();
+            let baseline = vault.calls.load(Ordering::SeqCst);
+            let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let session = tokio::spawn(handle_connection(server, core.clone(), auth));
+            let features = if negotiate {
+                vec![MODEL_CONFIGURATION_FEATURE.to_owned()]
+            } else {
+                vec![]
+            };
+            let result =
+                handshake_with_features(&mut client, wire::ClientKind::Macos, &[7; 32], &features)
+                    .await;
+            assert_eq!(result.negotiated_features, features);
+            let id = Uuid::new_v4().to_string();
+            let save_request = Uuid::new_v4().to_string();
+            let remove_request = Uuid::new_v4().to_string();
+            let save = wire::SaveModelConnection {
+                connection_id: id.clone(),
+                expected_revision: 0,
+                name: "IPC fixture".into(),
+                model: "fixture-model".into(),
+                base_url: "https://example.com/v1".into(),
+                api_key: "fixture-ipc-key-canary".into(),
+                select: true,
+            };
+            write_frame(
+                &mut client,
+                &frame(
+                    2,
+                    wire::frame::Payload::UiCommand(wire::UiCommand {
+                        request_id: save_request.clone(),
+                        command: Some(wire::ui_command::Command::ModelConfigurationCommand(
+                            wire::ModelConfigurationCommand {
+                                operation: Some(
+                                    wire::model_configuration_command::Operation::Save(save),
+                                ),
+                            },
+                        )),
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            let response = model_configuration_reply(&mut client, &save_request).await;
+            assert!(!format!("{response:?}").contains("fixture-ipc-key-canary"));
+            if negotiate {
+                let Some(wire::core_event::Event::ModelConfigurationState(state)) = response.event
+                else {
+                    panic!("metadata expected");
+                };
+                assert_eq!(state.revision, 1);
+                assert_eq!(state.selected_connection_id, id);
+                assert_eq!(state.connections.len(), 1);
+                assert!(vault.calls.load(Ordering::SeqCst) > baseline);
+                write_frame(
+                    &mut client,
+                    &frame(
+                        3,
+                        wire::frame::Payload::UiCommand(wire::UiCommand {
+                            request_id: remove_request.clone(),
+                            command: Some(wire::ui_command::Command::ModelConfigurationCommand(
+                                wire::ModelConfigurationCommand {
+                                    operation: Some(
+                                        wire::model_configuration_command::Operation::Remove(
+                                            wire::RemoveModelConnection {
+                                                connection_id: id,
+                                                expected_revision: state.revision,
+                                            },
+                                        ),
+                                    ),
+                                },
+                            )),
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                let removed = model_configuration_reply(&mut client, &remove_request).await;
+                let Some(wire::core_event::Event::ModelConfigurationState(state)) = removed.event
+                else {
+                    panic!("removal metadata expected");
+                };
+                assert!(state.connections.is_empty());
+                assert_eq!(
+                    state.selection,
+                    wire::ModelSelectionKind::ModelSelectionDisabled as i32
+                );
+                assert_eq!(state.pending_credential_cleanup, 0);
+            } else {
+                let Some(wire::core_event::Event::Error(error)) = response.event else {
+                    panic!("feature rejection expected");
+                };
+                assert!(error.message.contains(MODEL_CONFIGURATION_FEATURE));
+                assert_eq!(
+                    vault.calls.load(Ordering::SeqCst),
+                    baseline,
+                    "unnegotiated input cannot reach the key vault"
+                );
+                assert_eq!(core.model_configuration().view().unwrap().revision, 0);
+            }
+            drop(client);
+            assert!(
+                timeout(Duration::from_secs(2), session)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_configuration_rejects_oversized_credentials_without_vault_access_or_echo() {
+        let data = tempfile::tempdir().unwrap();
+        let vault = Arc::new(ModelConfigurationVault::default());
+        let core = SageCore::new_with_secret_store(
+            crate::config::CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            vault.clone(),
+        )
+        .unwrap();
+        let baseline = vault.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let error = handle_model_configuration(
+            &core,
+            "oversized-key".into(),
+            wire::ModelConfigurationCommand {
+                operation: Some(wire::model_configuration_command::Operation::Save(
+                    wire::SaveModelConnection {
+                        connection_id: String::new(),
+                        expected_revision: 0,
+                        name: String::new(),
+                        model: String::new(),
+                        base_url: String::new(),
+                        api_key: "sensitive-fixture-canary".repeat(200),
+                        select: false,
+                    },
+                )),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().contains("sensitive-fixture-canary"));
+        assert_eq!(
+            vault.calls.load(std::sync::atomic::Ordering::SeqCst),
+            baseline
+        );
     }
 
     #[tokio::test]

@@ -3,6 +3,54 @@ use crate::{CoreError, CoreResult};
 use sage_protocol::sage::ipc::v2 as wire;
 use serde::{Deserialize, Serialize};
 
+/// Check the form-derived URL again at every broker boundary. The model
+/// supplies the query and semantic field; it never supplies this resolved URL.
+pub(crate) fn search_destination(proposal: &crate::domain::ActionProposal) -> CoreResult<String> {
+    let crate::domain::Action::SearchBrowserPage { query, .. } = &proposal.action else {
+        return Err(CoreError::InvalidAction(
+            "This action is not a paired-page search".into(),
+        ));
+    };
+    let target: BrowserTarget =
+        serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+            CoreError::InvalidAction("The paired search target is missing".into())
+        })?)?;
+    target.validate()?;
+    let destination = proposal
+        .metadata
+        .get("browser_search_url")
+        .ok_or_else(|| CoreError::InvalidAction("The search form destination is missing".into()))?;
+    let key = proposal
+        .metadata
+        .get("browser_search_key")
+        .filter(|key| {
+            !key.trim().is_empty() && key.len() <= 128 && !key.chars().any(char::is_control)
+        })
+        .ok_or_else(|| CoreError::InvalidAction("The search form field name is missing".into()))?;
+    let parsed = url::Url::parse(destination)
+        .map_err(|_| CoreError::InvalidAction("The search destination is invalid".into()))?;
+    let values = parsed
+        .query_pairs()
+        .filter(|(name, _)| name == key.as_str())
+        .map(|(_, value)| value.into_owned())
+        .collect::<Vec<_>>();
+    if destination.len() > 4096
+        || parsed.as_str() != destination
+        || proposal.target_resource != target.origin
+        || parsed.origin().ascii_serialization() != target.origin
+        || !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || values != [query.clone()]
+    {
+        return Err(CoreError::InvalidAction(
+            "The search URL differs from the approved origin or query".into(),
+        ));
+    }
+    Ok(destination.clone())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserTarget {
@@ -117,6 +165,64 @@ impl BrowserTarget {
 #[cfg(test)]
 mod activation_tests {
     use super::*;
+
+    #[test]
+    fn prepared_search_destination_binds_the_exact_origin_key_and_query() {
+        use crate::domain::{Action, ActionProposal, ElementSelector, ExpectedOutcome, Provenance};
+        let target = BrowserTarget {
+            tab_id: 7,
+            window_id: 4,
+            frame_id: 0,
+            document_id: "fixture".into(),
+            navigation_generation: 1,
+            origin: "https://example.com".into(),
+            url: "https://example.com/".into(),
+        };
+        let destination = "https://example.com/results?q=caf%C3%A9+%26+C%2B%2B";
+        let mut proposal = ActionProposal {
+            id: uuid::Uuid::new_v4(),
+            task_id: uuid::Uuid::new_v4(),
+            action: Action::SearchBrowserPage {
+                selector: ElementSelector {
+                    role: Some("searchbox".into()),
+                    label: Some("Search".into()),
+                    automation_id: None,
+                    browser_selector: None,
+                },
+                query: "café & C++".into(),
+            },
+            expected_outcome: ExpectedOutcome::UserAnswered,
+            target_resource: target.origin.clone(),
+            provenance: Provenance::model(Vec::new()),
+            metadata: std::collections::BTreeMap::from([
+                (
+                    "browser_target".into(),
+                    serde_json::to_string(&target).unwrap(),
+                ),
+                ("browser_search_url".into(), destination.into()),
+                ("browser_search_key".into(), "q".into()),
+            ]),
+        };
+        assert_eq!(search_destination(&proposal).unwrap(), destination);
+        for invalid in [
+            "https://other.example/results?q=caf%C3%A9+%26+C%2B%2B",
+            "https://example.com/results?q=another+query",
+            "https://example.com/results?q=caf%C3%A9+%26+C%2B%2B&q=extra",
+            "https://example.com/results?other=caf%C3%A9+%26+C%2B%2B",
+            "https://example.com/results?q=caf%C3%A9+%26+C%2B%2B#fragment",
+            "https://user:secret@example.com/results?q=caf%C3%A9+%26+C%2B%2B",
+        ] {
+            proposal
+                .metadata
+                .insert("browser_search_url".into(), invalid.into());
+            assert!(search_destination(&proposal).is_err(), "{invalid}");
+        }
+        proposal
+            .metadata
+            .insert("browser_search_url".into(), destination.into());
+        proposal.target_resource = "https://other.example".into();
+        assert!(search_destination(&proposal).is_err());
+    }
 
     #[test]
     fn activation_anchor_requires_a_live_bounded_nonvacuous_transition() {

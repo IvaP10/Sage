@@ -9,6 +9,14 @@ pub struct Verifier;
 pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
     use sha2::{Digest, Sha256};
     proposal.expected_outcome = match &proposal.action {
+        Action::InspectBrowserPage {} => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            ExpectedOutcome::BrowserInspected { target }
+        }
         Action::ListDirectory {
             path,
             page_size,
@@ -283,8 +291,14 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
         Action::DeleteFile { path } => ExpectedOutcome::Condition {
             condition: Condition::FileAbsent { path: path.clone() },
         },
-        Action::OpenApplication { .. } => ExpectedOutcome::SignedApplication {
+        Action::OpenApplication { .. } | Action::InspectApplication { .. } => {
+            ExpectedOutcome::SignedApplication {
+                target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+            }
+        }
+        Action::OpenBrowserTab { url, .. } => ExpectedOutcome::OpenedBrowserTab {
             target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+            url: url.clone(),
         },
         Action::SetApplicationControl {
             control_id, value, ..
@@ -293,6 +307,20 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
             control_id: control_id.clone(),
             value: value.clone(),
         },
+        Action::SetApplicationToggle {
+            selector, value, ..
+        } => {
+            let anchor =
+                crate::application_target::ApplicationToggleAnchor::from_proposal(proposal)?;
+            ExpectedOutcome::ApplicationToggleValue {
+                target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+                process_id: anchor.process_id,
+                binding_id: anchor.binding_id,
+                control_id: anchor.control_id,
+                selector: selector.clone(),
+                value: *value,
+            }
+        }
         Action::ActivateApplicationControl {
             expected_selector,
             expected_visible,
@@ -414,6 +442,11 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
                 },
             }
         }
+        Action::SearchBrowserPage { .. } => ExpectedOutcome::Condition {
+            condition: Condition::UrlEquals {
+                url: crate::browser_target::search_destination(proposal)?,
+            },
+        },
         Action::FollowBrowserLink { .. } => {
             let target: crate::browser_target::BrowserTarget =
                 serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
@@ -510,8 +543,15 @@ impl Verifier {
                     && (1..=crate::execution::directory::MAX_PAGE_ENTRIES).contains(page_size)
                     && *total_entries as usize <= crate::execution::directory::MAX_DIRECTORY_ENTRIES
                     && [page_sha256,snapshot_sha256].iter().all(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())))),
+            ExpectedOutcome::BrowserInspected { target } => target.validate().is_ok() && observation.evidence.iter().any(|evidence|
+                matches!(evidence, Evidence::BrowserInspection { target: observed, snapshot_sha256 } if observed == target && crate::features::valid_lower_hex_digest(snapshot_sha256))),
             ExpectedOutcome::SignedApplication { target } => target.validate().is_ok() && observation.evidence.iter().any(
                 |evidence| matches!(evidence, Evidence::SignedApplication { target: observed, process_id } if observed == target && *process_id > 0)),
+            ExpectedOutcome::OpenedBrowserTab { target, url } => target.validate().is_ok() && observation.evidence.iter().any(
+                |evidence| matches!(evidence, Evidence::OpenedBrowserTab { target: observed, process_id, requested_url, observed_url, binding_id, new_tab, .. }
+                    if observed == target && *process_id > 0 && requested_url == url && *new_tab
+                    && uuid::Uuid::parse_str(binding_id).is_ok_and(|id| id.get_version_num() == 4)
+                    && crate::browser_launch::matches_destination(url, observed_url))),
             ExpectedOutcome::ApplicationControlValue { target, control_id, value } => {
                 target.validate().is_ok()
                     && observation.evidence.iter().any(|evidence| matches!(
@@ -525,6 +565,22 @@ impl Verifier {
                             && *process_id > 0
                             && observed_control == control_id
                             && observed_value == value
+                    ))
+            }
+            ExpectedOutcome::ApplicationToggleValue { target, process_id, binding_id, control_id, selector, value } => {
+                target.validate().is_ok()
+                    && *process_id > 0
+                    && uuid::Uuid::parse_str(binding_id).is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == *binding_id)
+                    && crate::features::valid_lower_hex_digest(control_id)
+                    && observation.evidence.iter().any(|evidence| matches!(
+                        evidence,
+                        Evidence::ApplicationToggleValue {
+                            target: observed_target, process_id: observed_process,
+                            binding_id: observed_binding, control_id: observed_control,
+                            selector: observed_selector, value: observed_value,
+                        } if observed_target == target && observed_process == process_id
+                            && observed_binding == binding_id && observed_control == control_id
+                            && observed_selector == selector && observed_value == value
                     ))
             }
             ExpectedOutcome::ApplicationElementVisibility { target, process_id, binding_id, selector, visible } => {

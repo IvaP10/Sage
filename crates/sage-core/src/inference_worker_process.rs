@@ -1406,7 +1406,7 @@ mod tests {
 
         let challenge = "ab".repeat(32);
         let generation_id = "cd".repeat(32);
-        let output = r#"{"goal":"","answer":"ready","actions":[]}"#;
+        let output = r#"{"goal":"Answer the request","answer":"ready","actions":[]}"#;
         let mut collector = Qwen35GenerationOutputCollector::new(
             challenge.clone(),
             42,
@@ -1555,7 +1555,7 @@ mod tests {
                 &mut ignore_preview,
             )
             .unwrap();
-        let output = r#"{"goal":"","answer":"no","actions":[]}"#;
+        let output = r#"{"goal":"Answer the request","answer":"no","actions":[]}"#;
         collector
             .accept(
                 WorkerResponse::Qwen35GenerationOutputChunk {

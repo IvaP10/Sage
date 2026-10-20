@@ -20,6 +20,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::events::{CoreEvent, CoreEventKind, EventHub, StateSnapshot};
 use crate::execution::bridge::{AdapterBridge, BrowserExecutor, PlatformObserver};
 use crate::execution::{ExecutionBroker, ExecutionReceipt, NativeExecutor};
+#[cfg(not(test))]
+use crate::file_secret_store::FileSecretStore;
 use crate::knowledge::{KnowledgeSnapshot, Message};
 use crate::model::{ModelProvider, ModelTurn, ToolDescriptor, TurnContext};
 use crate::observation::Observer;
@@ -28,12 +30,13 @@ use crate::redaction::redact_for_persistence;
 use crate::resources::ResourceResolver;
 #[cfg(test)]
 use crate::secrets::SecretBytes;
-use crate::secrets::{OsSecretStore, SecretStore};
+use crate::secrets::SecretStore;
 use crate::storage::LocalStore;
 use crate::verification::Verifier;
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const QUESTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const STORAGE_UNLOCK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_PAIRING_INVITATION_LIFETIME: Duration = Duration::from_secs(120);
 const MAX_PENDING_PEER_PAIRINGS: usize = 4;
 
@@ -2867,6 +2870,7 @@ impl Drop for ProcedureDispatchWaveLease {
 enum ApprovalWait {
     Resolution(Result<ApprovalResolution, oneshot::error::RecvError>),
     ProcedureWaveFailed,
+    ModelConfigurationChanged,
 }
 
 async fn wait_for_procedure_dispatch_wave(
@@ -2903,11 +2907,45 @@ struct RunSubmission {
     authority: RunAuthority,
     skill_lineages: Vec<(String, String, Vec<String>)>,
     streamed_prefix: Option<(Uuid, Action)>,
+    model_check_revision: Option<u64>,
+    folder_check: bool,
+}
+
+/// A complete one-step browser-opening sentence is itself the user's exact
+/// authorization for that URL. Keep this exception tied to the Core-compiled
+/// intent and its live action binding; model proposals and saved routines must
+/// still pass through the normal approval flow.
+fn direct_user_browser_request(task: &Task, action_id: Uuid, proposal: &ActionProposal) -> bool {
+    if !matches!(&proposal.action, Action::OpenBrowserTab { .. })
+        || proposal.provenance.source != crate::domain::ProvenanceSource::User
+        || !proposal.provenance.carries_user_authority()
+        || proposal.metadata.get("intent_compiler").map(String::as_str) != Some("1")
+    {
+        return false;
+    }
+
+    let Some(binding) = task
+        .intent
+        .as_ref()
+        .and_then(|intent| intent.steps.iter().find(|step| step.action_id == action_id))
+    else {
+        return false;
+    };
+    if binding.action != proposal.action {
+        return false;
+    }
+
+    let scopes = task
+        .contract
+        .as_ref()
+        .map_or(&[][..], |contract| contract.resources.as_slice());
+    crate::intent::compile(&task.request, scopes)
+        .is_some_and(|intent| intent.steps.len() == 1 && intent.steps[0].action == proposal.action)
 }
 
 pub struct SageCore {
     config: CoreConfig,
-    model: Arc<dyn ModelProvider>,
+    model: Arc<crate::model_configuration::ModelConfiguration>,
     secret_store: Arc<dyn SecretStore>,
     store: LocalStore,
     events: EventHub,
@@ -2923,6 +2961,7 @@ pub struct SageCore {
     broker: ExecutionBroker,
     resolver: ResourceResolver,
     files: Arc<crate::execution::files::FileBroker>,
+    documents: Arc<crate::document_cache::DocumentCache>,
     observer: Arc<dyn Observer>,
     verifier: Verifier,
     pub adapters: Arc<AdapterBridge>,
@@ -3080,7 +3119,11 @@ impl std::fmt::Debug for SageCore {
 
 impl SageCore {
     pub fn new(config: CoreConfig, model: Arc<dyn ModelProvider>) -> CoreResult<Arc<Self>> {
-        Self::new_with_secret_store(config, model, Arc::new(OsSecretStore))
+        #[cfg(test)]
+        let secrets = Arc::new(crate::secrets::testing::MemorySecretStore::default());
+        #[cfg(not(test))]
+        let secrets = Arc::new(FileSecretStore::open(&config.data_dir)?);
+        Self::new_with_secret_store(config, model, secrets)
     }
 
     /// Returns a cancellation handle bound to the current execution generation
@@ -3118,12 +3161,16 @@ impl SageCore {
         let mut broker = ExecutionBroker::new(capabilities.clone());
         let adapters = Arc::new(AdapterBridge::new(store.clone()));
         let files = Arc::new(crate::execution::files::FileBroker::default());
-        broker.register(Arc::new(NativeExecutor::new(
-            config.recovery_dir.clone(),
-            adapters.clone(),
-            files.clone(),
-            store.clone(),
-        )));
+        let documents = Arc::new(crate::document_cache::DocumentCache::default());
+        broker.register(Arc::new(
+            NativeExecutor::new(
+                config.recovery_dir.clone(),
+                adapters.clone(),
+                files.clone(),
+                store.clone(),
+            )
+            .with_document_cache(documents.clone()),
+        ));
         broker.register(Arc::new(BrowserExecutor(adapters.clone())));
         // Installing a binary cannot enable a domain. VM execution and signed
         // privileged handlers need independently qualified feature manifests.
@@ -3140,6 +3187,11 @@ impl SageCore {
         execution_timings.restore(store.load_execution_timings()?);
         let timing_persistence = crate::scheduling::TimingPersistence::new(store.clone());
         let peer_identity = crate::peer_identity::PeerIdentityVault::new(secret_store.clone());
+        let model = crate::model_configuration::ModelConfiguration::new(
+            store.clone(),
+            secret_store.clone(),
+            model,
+        )?;
         Ok(Arc::new(Self {
             config,
             model,
@@ -3158,6 +3210,7 @@ impl SageCore {
             broker,
             resolver,
             files,
+            documents,
             observer: Arc::new(PlatformObserver(adapters.clone())),
             verifier: Verifier,
             adapters,
@@ -3542,6 +3595,17 @@ impl SageCore {
     }
 
     pub async fn unlock_storage(self: &Arc<Self>) -> CoreResult<()> {
+        self.unlock_storage_with_timeout(STORAGE_UNLOCK_RESPONSE_TIMEOUT)
+            .await
+    }
+
+    async fn unlock_storage_with_timeout(self: &Arc<Self>, deadline: Duration) -> CoreResult<()> {
+        timeout(deadline, self.unlock_storage_owned()).await.map_err(|_| {
+            CoreError::Timeout("Local storage is taking longer than expected. Refresh to check the accepted request; it can finish in the background.".into())
+        })?
+    }
+
+    async fn unlock_storage_owned(self: &Arc<Self>) -> CoreResult<()> {
         let guard = self.storage_unlock.clone().lock_owned().await;
         if self
             .storage_hydrated
@@ -3552,13 +3616,17 @@ impl SageCore {
         let core = self.clone();
         // The accepted unlock owns the lane through cache hydration even if
         // its UI disconnects. At most one credential job exists; no blocking
-        // keychain call occupies an async executor or the intent/control lane.
+        // credential call occupies an async executor or the intent/control lane.
         tokio::spawn(async move {
             let _guard = guard;
             let store = core.store.clone();
             let secrets = core.secret_store.clone();
+            let models = core.model.clone();
             let (tasks, timings) = tokio::task::spawn_blocking(move || {
                 store.unlock(secrets.as_ref())?;
+                // Malformed model settings disable model use, while scoped
+                // deterministic tasks and protected history remain usable.
+                let _ = models.restore();
                 Ok::<_, CoreError>((store.load_tasks(true)?, store.load_execution_timings()?))
             })
             .await
@@ -3578,6 +3646,23 @@ impl SageCore {
 
     pub fn events(&self) -> &EventHub {
         &self.events
+    }
+
+    async fn checkpoint_audit(&self) -> CoreResult<()> {
+        let store = self.store.clone();
+        let secrets = self.secret_store.clone();
+        tokio::task::spawn_blocking(move || store.checkpoint_audit(secrets.as_ref()))
+            .await
+            .map_err(|_| CoreError::SecretStore("Audit checkpoint worker exited".into()))?
+    }
+
+    pub fn model_configuration(&self) -> &Arc<crate::model_configuration::ModelConfiguration> {
+        &self.model
+    }
+
+    /// Content-free counters for local diagnostics and latency measurements.
+    pub fn document_cache_stats(&self) -> crate::document_cache::DocumentCacheStats {
+        self.documents.stats()
     }
 
     /// Build an advisory skill-branch proposal only for a typed, explicit
@@ -3857,6 +3942,8 @@ impl SageCore {
             authority: RunAuthority::Interactive { command: None },
             skill_lineages: Vec::new(),
             streamed_prefix: None,
+            model_check_revision: None,
+            folder_check: false,
         })
         .await
     }
@@ -3880,6 +3967,66 @@ impl SageCore {
             },
             skill_lineages: Vec::new(),
             streamed_prefix: None,
+            model_check_revision: None,
+            folder_check: false,
+        })
+        .await
+    }
+
+    pub(crate) async fn submit_model_check_receipted(
+        self: &Arc<Self>,
+        expected_revision: u64,
+        command: crate::commands::SubmissionKey,
+    ) -> CoreResult<Uuid> {
+        self.submit_run(RunSubmission {
+            request: crate::setup::MODEL_CHECK_TITLE.into(),
+            conversation_id: None,
+            task_id: None,
+            graph: None,
+            procedure: None,
+            resources: Vec::new(),
+            authority: RunAuthority::Interactive {
+                command: Some(command),
+            },
+            skill_lineages: Vec::new(),
+            streamed_prefix: None,
+            model_check_revision: Some(expected_revision),
+            folder_check: false,
+        })
+        .await
+    }
+
+    fn require_model_check_revision(&self, expected: u64) -> CoreResult<()> {
+        let view = self.model.view()?;
+        if view.locked || view.revision != expected || self.model.descriptor().id == "unconfigured"
+        {
+            return Err(CoreError::Model(
+                "Choose a model connection and refresh its settings before running the check."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn submit_folder_check_receipted(
+        self: &Arc<Self>,
+        resources: Vec<crate::contracts::ResourceScope>,
+        command: crate::commands::SubmissionKey,
+    ) -> CoreResult<Uuid> {
+        self.submit_run(RunSubmission {
+            request: crate::setup::FOLDER_CHECK_TITLE.into(),
+            conversation_id: None,
+            task_id: None,
+            graph: None,
+            procedure: None,
+            resources,
+            authority: RunAuthority::Interactive {
+                command: Some(command),
+            },
+            skill_lineages: Vec::new(),
+            streamed_prefix: None,
+            model_check_revision: None,
+            folder_check: true,
         })
         .await
     }
@@ -3929,6 +4076,8 @@ impl SageCore {
             },
             skill_lineages: Vec::new(),
             streamed_prefix: Some((stream_id, action)),
+            model_check_revision: None,
+            folder_check: false,
         })
         .await
     }
@@ -4454,6 +4603,8 @@ impl SageCore {
             authority,
             skill_lineages,
             streamed_prefix,
+            model_check_revision,
+            folder_check,
         } = submission;
         let (background_expiry, continuation, command) = match authority {
             RunAuthority::Interactive { command } => (None, None, command),
@@ -4462,6 +4613,12 @@ impl SageCore {
         };
         self.unlock_storage().await?;
         let _submission = self.submission_lock.lock().await;
+        if (model_check_revision.is_some() || folder_check)
+            && let Some(command) = &command
+            && self.store.setup_submission_cancelled(command)?
+        {
+            return Err(CoreError::Cancelled);
+        }
         // A receipt lookup precedes scope and conversation checks: the accepted
         // run remains the same even after its resources or status have changed.
         if let Some(ref command) = command
@@ -4469,6 +4626,32 @@ impl SageCore {
         {
             return Ok(task_id);
         }
+        let model_check = if let Some(revision) = model_check_revision {
+            if folder_check
+                || graph.is_some()
+                || procedure.is_some()
+                || !resources.is_empty()
+                || background_expiry.is_some()
+                || continuation.is_some()
+                || streamed_prefix.is_some()
+                || conversation_id.is_some()
+                || !skill_lineages.is_empty()
+            {
+                return Err(CoreError::InvalidAction(
+                    "A model check must be an isolated interactive request".into(),
+                ));
+            }
+            self.require_model_check_revision(revision)?;
+            let provider = self.model.pin().await?;
+            provider.ensure_current()?;
+            self.require_model_check_revision(revision)?;
+            Some(crate::setup::ModelConnectionCheck {
+                revision,
+                provider_sha256: crate::setup::provider_fingerprint(provider.provider.as_ref())?,
+            })
+        } else {
+            None
+        };
         if let Some((stream_id, _)) = &streamed_prefix {
             let runs = self.streamed_runs.lock().expect("streamed runs poisoned");
             if runs.contains_key(stream_id) {
@@ -4511,6 +4694,21 @@ impl SageCore {
                 ));
             }
         }
+        if folder_check
+            && (resources.len() != 1
+                || resources[0].effects != BTreeSet::from([crate::contracts::Effect::Read])
+                || graph.is_some()
+                || procedure.is_some()
+                || continuation.is_some()
+                || background_expiry.is_some()
+                || conversation_id.is_some()
+                || streamed_prefix.is_some()
+                || !skill_lineages.is_empty())
+        {
+            return Err(CoreError::InvalidAction(
+                "A folder check needs one isolated read-only folder".into(),
+            ));
+        }
         let request = redact_for_persistence(request.trim());
         if request.is_empty() {
             return Err(CoreError::InvalidAction(
@@ -4536,6 +4734,8 @@ impl SageCore {
         }
         let conversation = self.store.ensure_conversation(conversation_id, &request)?;
         let mut task = Task::new(request.clone());
+        task.model_connection_check = model_check;
+        task.setup_folder_check = folder_check;
         if let Some(task_id) = requested_task_id {
             if task_id.is_nil() {
                 return Err(CoreError::InvalidAction(
@@ -4552,12 +4752,19 @@ impl SageCore {
             .collect();
         task.synthesized_skill_lineages = skill_lineages.clone();
         let mut contract = crate::contracts::RunContract::local(task.id);
+        contract.max_repairs = self.config.maximum_replans.min(2);
         contract.resources = resources;
         if let Some(expiry) = background_expiry {
             contract.expires_at = contract.expires_at.min(expiry);
             contract.validate(task.id)?;
         }
         task.contract = Some(contract);
+        if task.is_setup_check() {
+            let contract = task.contract.as_mut().expect("new check contract");
+            contract.max_steps = 1;
+            contract.max_repairs = 0;
+            contract.expires_at = Utc::now() + chrono::Duration::minutes(5);
+        }
         task.conversation_id = Some(conversation.id);
         task.message_id = Some(Uuid::new_v4());
         task.background = background_expiry.is_some();
@@ -4584,7 +4791,33 @@ impl SageCore {
                 result.label.scope_id = task.id;
             }
         }
-        if let Some(graph) = graph {
+        if folder_check {
+            let path = task.contract.as_ref().expect("new contract").resources[0]
+                .root
+                .clone();
+            task.install_plan(ActionGraph {
+                goal: crate::setup::FOLDER_CHECK_TITLE.into(),
+                nodes: vec![crate::domain::ActionNode {
+                    proposal: crate::domain::ActionProposal {
+                        id: Uuid::new_v4(),
+                        task_id: task.id,
+                        action: Action::ListDirectory {
+                            path,
+                            page_size: 16,
+                            cursor: None,
+                        },
+                        expected_outcome: crate::domain::ExpectedOutcome::ExternalSuccess {
+                            marker: "awaiting-broker-binding".into(),
+                        },
+                        target_resource: "broker-resolved".into(),
+                        provenance: crate::domain::Provenance::user(),
+                        metadata: BTreeMap::new(),
+                    },
+                    depends_on: BTreeSet::new(),
+                }],
+            })
+            .map_err(CoreError::InvalidAction)?;
+        } else if let Some(graph) = graph {
             let graph = if procedure.is_some() {
                 // Procedure action IDs and node bindings are compiled against
                 // this exact fresh task. Generic skill instantiation clears
@@ -4595,7 +4828,8 @@ impl SageCore {
                 crate::workflows::instantiate(&graph, task.id)?
             };
             task.install_plan(graph).map_err(CoreError::InvalidAction)?;
-        } else if continuation.is_none()
+        } else if task.model_connection_check.is_none()
+            && continuation.is_none()
             && background_expiry.is_none()
             && let Some(intent) = crate::intent::compile(
                 &request,
@@ -4603,18 +4837,21 @@ impl SageCore {
             )
         {
             // A local grammar removes the model round trip, not the broker's
-            // policy, exact approval, resource identity or verification gates.
+            // policy, scoped file checks, prepared-target checks or verification.
+            // The exact direct browser-open request is its own one-shot approval.
             let (graph, binding) = intent.bind(task.id, request.clone());
             task.install_plan(graph).map_err(CoreError::InvalidAction)?;
             task.intent = Some(binding);
-        } else if continuation.is_none()
+        } else if task.model_connection_check.is_none()
+            && continuation.is_none()
             && background_expiry.is_none()
             && let Some(graph) = self
                 .learned_application_control_graph(&request, task.id)
                 .await?
         {
             task.install_plan(graph).map_err(CoreError::InvalidAction)?;
-        } else if continuation.is_none()
+        } else if task.model_connection_check.is_none()
+            && continuation.is_none()
             && background_expiry.is_none()
             && let Some((routine, procedure)) = self.store.compiled_routine(&request)?
         {
@@ -5116,7 +5353,7 @@ impl SageCore {
             self.events.publish(event);
         }
         drop(tasks);
-        if let Err(error) = self.store.checkpoint_audit(self.secret_store.as_ref()) {
+        if let Err(error) = self.checkpoint_audit().await {
             self.events.publish(CoreEvent::new(
                 Some(task_id),
                 CoreEventKind::Error {
@@ -5226,17 +5463,19 @@ impl SageCore {
         self.wait_until_runnable(task_id).await?;
         let initial = self.get_task(task_id).await?;
         let workflow = initial.workflow_run;
-        let reference_requested = crate::context::should_capture_live_reference(
-            &initial.request,
-            workflow,
-            initial.background,
-        ) && self.model.descriptor().id != "unconfigured";
+        let reference_requested = !initial.is_setup_check()
+            && crate::context::should_capture_live_reference(
+                &initial.request,
+                workflow,
+                initial.background,
+            )
+            && self.model.descriptor().id != "unconfigured";
         let reference_kind = crate::context::live_reference_kind(&initial.request);
         let include_page_text =
             reference_requested && crate::context::requests_page_text(&initial.request);
         let mut reference_loaded = initial.reference_captured;
         let mut reference_observation: Option<crate::context::ContextObservation> = None;
-        if !workflow {
+        if !workflow && initial.model_connection_check.is_none() {
             if initial
                 .request
                 .trim()
@@ -5271,7 +5510,8 @@ impl SageCore {
                         Err(failure)
                             if !workflow
                                 && failure.recoverable
-                                && repairs < contract.max_repairs =>
+                                && repairs
+                                    < contract.max_repairs.min(self.config.maximum_replans) =>
                         {
                             repairs += 1;
                             needs_repair = true;
@@ -5279,6 +5519,7 @@ impl SageCore {
                                 if let Some(state) = task.actions.get_mut(&action_id) {
                                     state.status = ActionStatus::Skipped;
                                 }
+                                task.skip_pending_dependents(action_id);
                                 if !task
                                     .tool_results
                                     .iter()
@@ -5468,17 +5709,44 @@ impl SageCore {
             } else {
                 Vec::new()
             };
-            let planning = crate::context::build_context(
-                &self.store,
-                &task,
-                if task.actions.len() >= contract.max_steps as usize {
-                    Vec::new()
-                } else {
-                    self.available_tools().await
-                },
-                observations,
-            )?;
-            let destination = self.model.data_destination()?;
+            let planning = if task.model_connection_check.is_some() {
+                crate::setup::model_context(&task)?
+            } else {
+                crate::context::build_context(
+                    &self.store,
+                    &task,
+                    if task.actions.len() >= contract.max_steps as usize {
+                        Vec::new()
+                    } else {
+                        self.available_tools().await
+                    },
+                    observations,
+                )?
+            };
+            let pending_model = self.model.pin();
+            tokio::pin!(pending_model);
+            let model = loop {
+                let changed = self.control_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.get_task(task_id).await?.status == TaskStatus::Cancelled {
+                    return Err(CoreError::Cancelled);
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut changed => {},
+                    result = &mut pending_model => break result?,
+                }
+            };
+            let destination = model.provider.data_destination()?;
+            if let Some(check) = &task.model_connection_check {
+                self.require_model_check_revision(check.revision)?;
+                if crate::setup::provider_fingerprint(model.provider.as_ref())?
+                    != check.provider_sha256
+                {
+                    return Err(crate::model_configuration::model_changed());
+                }
+            }
             let context = TurnContext {
                 planning,
                 results: task
@@ -5493,16 +5761,19 @@ impl SageCore {
                     .collect(),
                 destination: destination.clone(),
             };
-            let release_payload = self.model.data_release_payload(&context)?;
+            let release_payload = model.provider.data_release_payload(&context)?;
             if let Some(destination) = &destination {
-                self.approve_data_release(&task, destination, &context, &release_payload)
+                self.approve_data_release(&task, destination, &context, &release_payload, &model)
                     .await?;
             }
             self.wait_until_runnable(task_id).await?;
+            model.ensure_current()?;
             let (updates, mut prefixes) = tokio::sync::mpsc::channel(8);
-            let response =
-                self.model
-                    .next_turn_stream_with_release_payload(context, updates, release_payload);
+            let response = model.provider.next_turn_stream_with_release_payload(
+                context,
+                updates,
+                release_payload,
+            );
             tokio::pin!(response);
             let turn = loop {
                 let changed = self.control_changed.notified();
@@ -5512,12 +5783,31 @@ impl SageCore {
                     return Err(CoreError::Cancelled);
                 }
                 tokio::select! {
+                    biased;
+                    _ = model.revoked() => return Err(crate::model_configuration::model_changed()),
                     result=&mut response => break result?, _=&mut changed => {},
-                    Some(prefix)=prefixes.recv()=>self.events.publish(CoreEvent::new(Some(task_id),CoreEventKind::ModelResponse{text:redact_for_persistence(&prefix),finished:false})),
+                    Some(prefix)=prefixes.recv()=>if task.model_connection_check.is_none() { self.events.publish(CoreEvent::new(Some(task_id),CoreEventKind::ModelResponse{text:redact_for_persistence(&prefix),finished:false})); },
                 }
             };
             self.wait_until_runnable(task_id).await?;
+            model.ensure_current()?;
+            if let Some(check) = &task.model_connection_check {
+                self.require_model_check_revision(check.revision)?;
+                if crate::setup::provider_fingerprint(model.provider.as_ref())?
+                    != check.provider_sha256
+                {
+                    return Err(crate::model_configuration::model_changed());
+                }
+            }
             match turn {
+                ModelTurn::Answer(answer) if task.model_connection_check.is_some() => {
+                    return self
+                        .finish_answer(task_id, crate::setup::checked_answer(task_id, &answer)?)
+                        .await;
+                }
+                ModelTurn::Actions(_) if task.model_connection_check.is_some() => {
+                    return Err(CoreError::Model("The connection check returned tool actions instead of the requested answer. No tool was executed.".into()));
+                }
                 ModelTurn::Answer(answer) => return self.finish_answer(task_id, answer).await,
                 ModelTurn::Actions(graph) => {
                     let count = graph.nodes.len();
@@ -5569,8 +5859,10 @@ impl SageCore {
         destination: &str,
         context: &TurnContext,
         payload: &[u8],
+        model: &crate::model_configuration::ModelLease,
     ) -> CoreResult<()> {
         use sha2::{Digest, Sha256};
+        model.ensure_current()?;
         let sources = context
             .planning
             .untrusted_context
@@ -5599,11 +5891,12 @@ impl SageCore {
                 format!("{:x}", Sha256::digest(payload)),
             )]),
         };
-        self.await_approval(
+        self.await_approval_bound_to_model(
             &proposal,
             RiskLevel::Consequential,
             explanation,
             crate::policy::approval_digest(&proposal)?,
+            Some(model),
         )
         .await
     }
@@ -5731,6 +6024,7 @@ impl SageCore {
         task_id: Uuid,
     ) -> CoreResult<Vec<(Uuid, Result<(), StepFailure>)>> {
         let mut active = crate::scheduling::InFlight::new();
+        let mut parallel_read_limit = None;
         let mut outcomes = Vec::new();
         let mut failed = false;
         let mut serial = false;
@@ -5763,6 +6057,26 @@ impl SageCore {
                     .lock()
                     .expect("timings poisoned")
                     .ready(&task);
+                let ready_reads = ready
+                    .iter()
+                    .filter(|id| crate::scheduling::parallel_read(&task, **id))
+                    .count();
+                let active_reads = active
+                    .ids()
+                    .filter(|id| crate::scheduling::parallel_read(&task, *id))
+                    .count();
+                if parallel_read_limit.is_none() && ready_reads + active_reads > 1 {
+                    // The native probe reads host/process memory counters. Keep
+                    // that work off the async executor, and sample only for a
+                    // wave that can actually use more than one scoped read.
+                    let available = tokio::task::spawn_blocking(sage_host_memory::available_bytes)
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                    parallel_read_limit = Some(crate::scheduling::parallel_read_limit(available));
+                }
+                let read_limit =
+                    parallel_read_limit.unwrap_or(crate::scheduling::MAX_PARALLEL_READS);
                 let (stream_action_ids, stream_cohorts) =
                     self.ready_procedure_stream_cohorts(&task, &ready)?;
                 let mut stream_cohort_started = false;
@@ -5781,12 +6095,15 @@ impl SageCore {
                         if stream_action_ids.contains(&id) || active.contains(id) {
                             continue;
                         }
-                        if active.len() == crate::scheduling::MAX_PARALLEL_READS {
-                            break;
-                        }
                         let parallel = crate::scheduling::parallel_read(&task, id);
                         if !parallel && active.len() != 0 {
                             continue;
+                        }
+                        if parallel && active.len() >= read_limit {
+                            break;
+                        }
+                        if active.len() == crate::scheduling::MAX_PARALLEL_READS {
+                            break;
                         }
                         active.push(id, self.execute_action(task_id, id));
                         if !parallel {
@@ -5892,6 +6209,16 @@ impl SageCore {
     }
 
     async fn execute_action_inner(&self, task_id: Uuid, action_id: Uuid) -> CoreResult<()> {
+        if self
+            .get_task(task_id)
+            .await?
+            .model_connection_check
+            .is_some()
+        {
+            return Err(CoreError::PolicyDenied(
+                "Model connection checks cannot execute tools".into(),
+            ));
+        }
         self.update_action(task_id, action_id, |state| {
             state.status = ActionStatus::Compiling;
             state.attempts += 1;
@@ -5906,6 +6233,16 @@ impl SageCore {
             .proposal
             .clone();
         self.validate_routine_binding(&task)?;
+        let raw = if crate::plan_bindings::has_input(&raw) {
+            let store = self.store.clone();
+            let binding_task = task.clone();
+            crate::execution::io::bounded_read(move |_| {
+                crate::plan_bindings::materialize(&binding_task, &raw, &store)
+            })
+            .await?
+        } else {
+            raw
+        };
         let resolver = self.resolver.clone();
         let mut proposal =
             crate::execution::io::bounded_read(move |_| resolver.prepare_proposal(&raw)).await?;
@@ -5922,6 +6259,8 @@ impl SageCore {
             if matches!(
                 &proposal.action,
                 Action::SetBrowserControl { .. }
+                    | Action::InspectBrowserPage {}
+                    | Action::SearchBrowserPage { .. }
                     | Action::FillBrowserField { .. }
                     | Action::SelectBrowserOption { .. }
                     | Action::FollowBrowserLink { .. }
@@ -5933,6 +6272,35 @@ impl SageCore {
             proposal
                 .metadata
                 .insert("browser_target".into(), serde_json::to_string(&target)?);
+            if let Action::SearchBrowserPage { selector, query } = &proposal.action {
+                let resolved = self
+                    .adapters
+                    .request(
+                        "browser",
+                        "prepare_search",
+                        json!({"browser_target":target,"selector":selector,"query":query}),
+                    )
+                    .await?;
+                let resolved_target: crate::browser_target::BrowserTarget =
+                    serde_json::from_value(resolved["browser_target"].clone())?;
+                if resolved_target != target {
+                    return Err(CoreError::InvalidAction(
+                        "The paired document changed during search preparation".into(),
+                    ));
+                }
+                for (field, key) in [
+                    ("url", "browser_search_url"),
+                    ("query_key", "browser_search_key"),
+                ] {
+                    let value = resolved[field].as_str().ok_or_else(|| {
+                        CoreError::InvalidAction(
+                            "The page did not expose a supported GET search form".into(),
+                        )
+                    })?;
+                    proposal.metadata.insert(key.into(), value.into());
+                }
+                crate::browser_target::search_destination(&proposal)?;
+            }
             if let Action::ActivateBrowserControl {
                 expected_visible, ..
             } = &proposal.action
@@ -6023,10 +6391,40 @@ impl SageCore {
                     .insert("browser_scroll_start_y".into(), start_y.to_string());
             }
         }
-        if let Action::OpenApplication { application } = &proposal.action {
+        if let Action::OpenBrowserTab { application, url } = &proposal.action {
+            let session = self.adapters.session_id("native").await.ok_or_else(|| {
+                CoreError::ExecutorUnavailable("The native browser adapter disconnected".into())
+            })?;
             let target = self.prepared_application(application).await?;
-            proposal.action = Action::OpenApplication {
+            if self.adapters.session_id("native").await.as_ref() != Some(&session) {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The native browser session changed during preparation".into(),
+                ));
+            }
+            proposal.action = Action::OpenBrowserTab {
                 application: target.identifier.clone(),
+                url: url.clone(),
+            };
+            proposal.target_resource = target.identifier.clone();
+            proposal
+                .metadata
+                .insert("application_target".into(), serde_json::to_string(&target)?);
+            proposal
+                .metadata
+                .insert("application_browser_session".into(), session);
+        } else if let Action::OpenApplication { application }
+        | Action::InspectApplication { application } = &proposal.action
+        {
+            let inspection = matches!(proposal.action, Action::InspectApplication { .. });
+            let target = self.prepared_application(application).await?;
+            proposal.action = if inspection {
+                Action::InspectApplication {
+                    application: target.identifier.clone(),
+                }
+            } else {
+                Action::OpenApplication {
+                    application: target.identifier.clone(),
+                }
             };
             proposal.target_resource = target.identifier.clone();
             // Always replace model-supplied metadata with the native observation.
@@ -6039,8 +6437,11 @@ impl SageCore {
         } else if matches!(proposal.action, Action::TypeText { .. }) {
             self.prepare_application_text_entry(&mut proposal, None)
                 .await?;
-        } else if matches!(proposal.action, Action::ActivateApplicationControl { .. }) {
-            self.prepare_application_activation(&mut proposal, None)
+        } else if matches!(
+            proposal.action,
+            Action::ActivateApplicationControl { .. } | Action::SetApplicationToggle { .. }
+        ) {
+            self.prepare_application_interaction(&mut proposal, None)
                 .await?;
         }
         if !matches!(proposal.action, Action::SearchFiles { .. }) {
@@ -6067,6 +6468,7 @@ impl SageCore {
                 is_recovery_attempt: task.recovery_attempt,
             },
         )?;
+        let direct_browser_request = direct_user_browser_request(&task, action_id, &proposal);
         let scoped = task
             .contract
             .as_ref()
@@ -6088,7 +6490,18 @@ impl SageCore {
                 explanation,
                 digest,
             } => {
-                if crate::policy::requires_explicit_user_approval(&proposal.action, scoped, risk) {
+                if direct_browser_request {
+                    // This one-step local intent is the user's exact request
+                    // for this URL in this signed browser. Reuse that explicit
+                    // authority instead of showing a redundant second Sage
+                    // approval; the OS grant, prepared identity and fresh tab
+                    // verification remain mandatory below.
+                    approved = true;
+                } else if crate::policy::requires_explicit_user_approval(
+                    &proposal.action,
+                    scoped,
+                    risk,
+                ) {
                     let explanation = format!("{explanation}\n\n{}", prepared.preview);
                     self.await_approval(&proposal, risk, explanation, digest)
                         .await?;
@@ -6127,6 +6540,20 @@ impl SageCore {
         self.wait_until_runnable(task_id).await?;
         contract.validate(task_id)?;
         self.validate_routine_binding(&task)?;
+        if crate::plan_bindings::has_input(&proposal) {
+            let binding_task = self.get_task(task_id).await?;
+            let bound = proposal.clone();
+            let store = self.store.clone();
+            let rebound = crate::execution::io::bounded_read(move |_| {
+                crate::plan_bindings::materialize(&binding_task, &bound, &store)
+            })
+            .await?;
+            if rebound != proposal {
+                return Err(CoreError::ApprovalRejected(
+                    "The verified plan inputs changed while awaiting approval.".into(),
+                ));
+            }
+        }
         let resolver = self.resolver.clone();
         let proposed = proposal.clone();
         let mut refreshed =
@@ -6155,14 +6582,25 @@ impl SageCore {
             if !matches!(refreshed.action, Action::NavigateUrl { .. }) {
                 refreshed.target_resource = current.origin;
             }
+        } else if matches!(refreshed.action, Action::OpenBrowserTab { .. }) {
+            if proposal.metadata.get("application_browser_session")
+                != self.adapters.session_id("native").await.as_ref()
+            {
+                return Err(CoreError::ApprovalRejected(
+                    "The native browser session changed while awaiting approval".into(),
+                ));
+            }
         } else if matches!(refreshed.action, Action::SetApplicationControl { .. }) {
             self.prepare_application_control(&mut refreshed, Some(&proposal))
                 .await?;
         } else if matches!(refreshed.action, Action::TypeText { .. }) {
             self.prepare_application_text_entry(&mut refreshed, Some(&proposal))
                 .await?;
-        } else if matches!(refreshed.action, Action::ActivateApplicationControl { .. }) {
-            self.prepare_application_activation(&mut refreshed, Some(&proposal))
+        } else if matches!(
+            refreshed.action,
+            Action::ActivateApplicationControl { .. } | Action::SetApplicationToggle { .. }
+        ) {
+            self.prepare_application_interaction(&mut refreshed, Some(&proposal))
                 .await?;
         }
         if refreshed != proposal {
@@ -6211,7 +6649,7 @@ impl SageCore {
             .await?;
         self.store
             .update_working_memory(&self.get_task(task_id).await?)?;
-        self.store.checkpoint_audit(self.secret_store.as_ref())?;
+        self.checkpoint_audit().await?;
         let execution =
             self.broker
                 .execute_with_streams(&compiled, &implementation, &grant, stream_endpoints);
@@ -6821,7 +7259,7 @@ impl SageCore {
         // Publish only after both the broker receipt and procedure projection
         // commit, so observers never see a partial success transition.
         self.events.publish(event);
-        self.store.checkpoint_audit(self.secret_store.as_ref())
+        self.checkpoint_audit().await
     }
 
     async fn open_decision(&self, record: &crate::decisions::DecisionRecord) -> CoreResult<()> {
@@ -6871,6 +7309,18 @@ impl SageCore {
         explanation: String,
         digest: String,
     ) -> CoreResult<()> {
+        self.await_approval_bound_to_model(proposal, risk, explanation, digest, None)
+            .await
+    }
+
+    async fn await_approval_bound_to_model(
+        &self,
+        proposal: &crate::domain::ActionProposal,
+        risk: RiskLevel,
+        explanation: String,
+        digest: String,
+        model: Option<&crate::model_configuration::ModelLease>,
+    ) -> CoreResult<()> {
         use crate::decisions::{DecisionRecord, DecisionResolution};
         let approval_id = Uuid::new_v4();
         let expires_at = Utc::now() + ChronoDuration::seconds(APPROVAL_TIMEOUT.as_secs() as i64);
@@ -6909,15 +7359,27 @@ impl SageCore {
             .procedure_dispatch_wave_for_action(proposal.id)
             .map(|wave| wave.completion_receiver());
         let waited = timeout(APPROVAL_TIMEOUT, async {
+            let model_changed = async {
+                match model {
+                    Some(model) => model.revoked().await,
+                    None => std::future::pending().await,
+                }
+            };
             if let Some(wave_completion) = wave_completion.as_mut() {
                 tokio::select! {
+                    biased;
+                    _ = model_changed => ApprovalWait::ModelConfigurationChanged,
                     resolution = receiver => ApprovalWait::Resolution(resolution),
                     _ = wait_for_procedure_dispatch_wave(wave_completion) => {
                         ApprovalWait::ProcedureWaveFailed
                     }
                 }
             } else {
-                ApprovalWait::Resolution(receiver.await)
+                tokio::select! {
+                    biased;
+                    _ = model_changed => ApprovalWait::ModelConfigurationChanged,
+                    resolution = receiver => ApprovalWait::Resolution(resolution),
+                }
             }
         })
         .await;
@@ -6926,6 +7388,11 @@ impl SageCore {
             return Err(CoreError::Cancelled);
         }
         let resolution = match waited {
+            Ok(ApprovalWait::ModelConfigurationChanged) => {
+                self.close_decision(&decision, DecisionResolution::Cancelled)?;
+                self.capabilities.revoke_task(proposal.task_id).await;
+                return Err(crate::model_configuration::model_changed());
+            }
             Ok(ApprovalWait::Resolution(Ok(value))) => value,
             Ok(ApprovalWait::ProcedureWaveFailed) => {
                 self.close_decision(&decision, DecisionResolution::Cancelled)?;
@@ -7227,6 +7694,9 @@ impl SageCore {
     }
 
     async fn cancel_context_readers(self: &Arc<Self>, except: Option<Uuid>) -> CoreResult<()> {
+        // Fence accepted parses before stopping readers so a late result
+        // cannot restore derived data after a forget/disable operation.
+        self.documents.clear();
         let active = self
             .tasks
             .read()
@@ -7314,6 +7784,9 @@ impl SageCore {
                     return Err(CoreError::InvalidAction(
                         "Stop active work before deleting this conversation.".into(),
                     ));
+                }
+                if command.archived {
+                    self.documents.clear();
                 }
                 self.store.update_conversation(
                     id()?,
@@ -7754,92 +8227,131 @@ impl SageCore {
         Ok(())
     }
 
-    async fn prepare_application_activation(
+    async fn prepare_application_interaction(
         &self,
         proposal: &mut crate::domain::ActionProposal,
         previous: Option<&crate::domain::ActionProposal>,
     ) -> CoreResult<()> {
-        let Action::ActivateApplicationControl {
-            application,
-            selector,
-            expected_selector,
-            expected_visible,
-        } = proposal.action.clone()
-        else {
-            return Ok(());
+        let (application, selector, expected, desired, toggle) = match proposal.action.clone() {
+            Action::ActivateApplicationControl {
+                application,
+                selector,
+                expected_selector,
+                expected_visible,
+            } => (
+                application,
+                selector,
+                Some(expected_selector),
+                expected_visible,
+                false,
+            ),
+            Action::SetApplicationToggle {
+                application,
+                selector,
+                value,
+            } => (application, selector, None, value, true),
+            _ => return Ok(()),
         };
         crate::features::validate(&proposal.action)?;
+        let kind = if toggle { "toggle" } else { "activation" };
+        let feature = format!("application_{kind}_v1");
+        let session_key = format!("application_{kind}_session");
+        let anchor_key = format!("application_{kind}_anchor");
         let session = self.adapters.session_id("native").await.ok_or_else(|| {
             CoreError::ExecutorUnavailable(
-                "Connect the native adapter before activating controls".into(),
+                "Connect the native adapter before controlling applications".into(),
             )
         })?;
-        if !self
-            .adapters
-            .supports_feature("native", "application_activation_v1")
-            .await
-        {
+        if previous.is_some_and(|previous| previous.metadata.get(&session_key) != Some(&session)) {
+            return Err(CoreError::ApprovalRejected(
+                "The native control session changed while approval was pending".into(),
+            ));
+        }
+        if !self.adapters.supports_feature("native", &feature).await {
             return Err(CoreError::ExecutorUnavailable(
-                "The native adapter does not support prepared activation".into(),
+                "The native adapter does not support this prepared control operation".into(),
             ));
         }
         let target = self.prepared_application(&application).await?;
         let prior = previous
-            .map(crate::application_target::ApplicationActivationAnchor::from_proposal)
+            .map(|previous| {
+                if toggle {
+                    serde_json::to_value(
+                        crate::application_target::ApplicationToggleAnchor::from_proposal(
+                            previous,
+                        )?,
+                    )
+                    .map_err(CoreError::from)
+                } else {
+                    serde_json::to_value(
+                        crate::application_target::ApplicationActivationAnchor::from_proposal(
+                            previous,
+                        )?,
+                    )
+                    .map_err(CoreError::from)
+                }
+            })
             .transpose()?;
+        let mut payload =
+            json!({ "application_target":target, "selector":selector, "prior_anchor":prior });
+        if toggle {
+            payload["value"] = json!(desired);
+        } else {
+            payload["expected_selector"] = json!(expected);
+            payload["expected_visible"] = json!(desired);
+        }
+        let operation = format!(
+            "{}_application_{kind}",
+            if prior.is_some() {
+                "refresh"
+            } else {
+                "prepare"
+            }
+        );
         let response = self
             .adapters
-            .request_in_session(
-                "native",
-                &session,
-                if prior.is_some() {
-                    "refresh_application_activation"
-                } else {
-                    "prepare_application_activation"
-                },
-                json!({
-                    "application_target":target,
-                    "selector":selector,
-                    "expected_selector":expected_selector,
-                    "expected_visible":expected_visible,
-                    "prior_anchor":prior,
-                }),
-            )
+            .request_in_session("native", &session, &operation, payload)
             .await?;
         if self.adapters.session_id("native").await.as_deref() != Some(session.as_str()) {
             return Err(CoreError::ExecutorUnavailable(
-                "The native adapter changed during activation preparation".into(),
+                "The native adapter changed during control preparation".into(),
             ));
         }
         let observed: crate::application_target::ApplicationTarget =
             serde_json::from_value(response["application_target"].clone())?;
-        let anchor: crate::application_target::ApplicationActivationAnchor =
-            serde_json::from_value(response["activation_anchor"].clone())?;
         observed.validate()?;
-        anchor.validate(expected_visible)?;
+        let anchor = response[format!("{kind}_anchor")].clone();
+        let process_id = if toggle {
+            let parsed: crate::application_target::ApplicationToggleAnchor =
+                serde_json::from_value(anchor.clone())?;
+            parsed.validate(desired)?;
+            parsed.process_id
+        } else {
+            let parsed: crate::application_target::ApplicationActivationAnchor =
+                serde_json::from_value(anchor.clone())?;
+            parsed.validate(desired)?;
+            parsed.process_id
+        };
         if observed != target
-            || response["observed_process_id"].as_u64() != Some(u64::from(anchor.process_id))
+            || response["observed_process_id"].as_u64() != Some(u64::from(process_id))
             || prior.as_ref().is_some_and(|prior| prior != &anchor)
         {
             return Err(CoreError::ApprovalRejected(
-                "The signed application, window or control changed during activation preparation"
-                    .into(),
+                "The signed application, window or control changed during preparation".into(),
             ));
         }
-        proposal.action = Action::ActivateApplicationControl {
-            application: target.identifier.clone(),
-            selector,
-            expected_selector,
-            expected_visible,
-        };
+        match &mut proposal.action {
+            Action::ActivateApplicationControl { application, .. }
+            | Action::SetApplicationToggle { application, .. } => {
+                *application = target.identifier.clone()
+            }
+            _ => unreachable!(),
+        }
         proposal.target_resource = target.identifier.clone();
         let metadata = BTreeMap::from([
             ("application_target".into(), serde_json::to_string(&target)?),
-            (
-                "application_activation_anchor".into(),
-                serde_json::to_string(&anchor)?,
-            ),
-            ("application_activation_session".into(), session),
+            (anchor_key, serde_json::to_string(&anchor)?),
+            (session_key, session),
         ]);
         if previous.is_some_and(|previous| {
             metadata
@@ -7880,6 +8392,13 @@ impl SageCore {
         let session = self.adapters.session_id("native").await.ok_or_else(|| {
             CoreError::ExecutorUnavailable("Connect Sage's Mac adapter before typing text".into())
         })?;
+        if expected_preparation.is_some_and(|previous| {
+            previous.metadata.get("application_text_entry_session") != Some(&session)
+        }) {
+            return Err(CoreError::ApprovalRejected(
+                "The native text-entry session changed while approval was pending".into(),
+            ));
+        }
         if !self
             .adapters
             .supports_feature("native", "application_text_entry_v1")
@@ -7954,7 +8473,6 @@ impl SageCore {
         observed_target.validate()?;
         anchor.validate()?;
         if observed_target != target
-            || observed_target.identifier != application
             || observed_target.code_digest != target.code_digest
             || anchor.process_id != observed_process_id
             || anchor.expected_selection_location
@@ -7977,6 +8495,7 @@ impl SageCore {
         proposal.target_resource = target.identifier.clone();
         let expected_metadata = BTreeMap::from([
             ("application_target".into(), serde_json::to_string(&target)?),
+            ("application_text_entry_session".into(), session),
             (
                 "application_text_entry_anchor".into(),
                 serde_json::to_string(&anchor)?,
@@ -8121,6 +8640,8 @@ impl SageCore {
                 },
                 skill_lineages: Vec::new(),
                 streamed_prefix: None,
+                model_check_revision: None,
+                folder_check: false,
             })
             .await?;
         Ok((task_id, procedure))
@@ -8137,6 +8658,36 @@ impl SageCore {
                 .map_err(|_| CoreError::InvalidAction("Invalid world-model record ID".into()))
         };
         match command.operation.as_str() {
+            "cancel_setup_check" => {
+                let key = crate::commands::SubmissionKey::for_setup_cancellation(&command)?;
+                self.unlock_storage().await?;
+                let task_id = {
+                    let _admission = self.submission_lock.lock().await;
+                    self.store.cancel_setup_submission(&key)?
+                };
+                if let Some(task_id) = task_id {
+                    self.stop_task(task_id).await?;
+                }
+                Ok(json!({"setup_check_cancelled": {
+                    "id": key.id, "submission_digest": key.digest,
+                    "task_id": task_id, "stop_recorded": true
+                }}))
+            }
+            "check_setup_accessibility" | "check_setup_browser" => {
+                if !command.json.is_empty() || command.upnp_renderer_observation_target.is_some() {
+                    return Err(CoreError::InvalidAction(
+                        "A setup observation cannot carry context or execution instructions".into(),
+                    ));
+                }
+                let check_id = parse_id()?;
+                if check_id.is_nil() {
+                    return Err(CoreError::InvalidAction(
+                        "Invalid setup check identity".into(),
+                    ));
+                }
+                self.check_setup_adapter(check_id, command.operation == "check_setup_browser")
+                    .await
+            }
             "discover_current_application" => {
                 let session = self.adapters.session_id("native").await.ok_or_else(|| {
                     CoreError::ExecutorUnavailable(
@@ -8757,6 +9308,8 @@ impl SageCore {
                         },
                         skill_lineages: Vec::new(),
                         streamed_prefix: None,
+                        model_check_revision: None,
+                        folder_check: false,
                     })
                     .await?;
                 Ok(json!({
@@ -9001,6 +9554,8 @@ impl SageCore {
                         },
                         skill_lineages: Vec::new(),
                         streamed_prefix: None,
+                        model_check_revision: None,
+                        folder_check: false,
                     })
                     .await?;
                 Ok(json!({
@@ -9367,6 +9922,82 @@ impl SageCore {
         }
     }
 
+    async fn check_setup_adapter(
+        &self,
+        check_id: Uuid,
+        browser: bool,
+    ) -> CoreResult<serde_json::Value> {
+        use sha2::{Digest, Sha256};
+        let domain = if browser { "browser" } else { "native" };
+        let session = self.adapters.session_id(domain).await.ok_or_else(|| {
+            CoreError::ExecutorUnavailable(
+                if browser {
+                    "Pair a browser tab with Sage before checking its connection."
+                } else {
+                    "Reconnect Sage before checking app access."
+                }
+                .into(),
+            )
+        })?;
+        let observed = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.adapters.request_in_session(
+                domain,
+                &session,
+                if browser {
+                    "binding"
+                } else {
+                    "discover_interface"
+                },
+                json!({}),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::Timeout("The component did not answer its setup check in time.".into())
+        })??;
+        if self.adapters.session_id(domain).await.as_deref() != Some(&session) {
+            return Err(CoreError::ExecutorUnavailable(
+                "The component reconnected during its check. Try again.".into(),
+            ));
+        }
+        let (binding, count) = if browser {
+            let target: crate::browser_target::BrowserTarget = serde_json::from_value(observed)?;
+            target.validate()?;
+            (serde_json::to_vec(&(session, target))?, None)
+        } else {
+            let response: ApplicationDiscoveryResponse = serde_json::from_value(observed)?;
+            response.application_target.validate()?;
+            if response.observed_process_id == 0
+                || response.bundle_identifier != response.application_target.identifier
+                || response.application_name.len() > 256
+                || response.active_window.len() > 256
+                || !response.accessibility_available
+                || response.truncated
+            {
+                return Err(CoreError::ExecutorUnavailable("App access did not return a complete accessible window. Allow Accessibility and check a supported app window.".into()));
+            }
+            let controls = prepare_application_controls(response.controls)?;
+            if controls.truncated || controls.semantic_controls.is_empty() {
+                return Err(CoreError::ExecutorUnavailable("No supported accessible controls were found in that window. Check another app window.".into()));
+            }
+            (
+                serde_json::to_vec(&(
+                    session,
+                    response.application_target,
+                    response.observed_process_id,
+                ))?,
+                Some(controls.semantic_controls.len()),
+            )
+        };
+        let now = Utc::now().timestamp_millis();
+        Ok(
+            json!({"setup_check":{"id":check_id,"kind":if browser {"browser"} else {"app_controls"},
+            "checked_at_unix_ms":now,"expires_at_unix_ms":now+60_000,
+            "binding_sha256":format!("{:x}",Sha256::digest(binding)),"control_count":count}}),
+        )
+    }
+
     pub(crate) fn native_adapter_disconnected(&self, worker_session: &str) -> CoreResult<()> {
         self.store.stop_learning_sessions_for_worker(worker_session)
     }
@@ -9537,6 +10168,8 @@ impl SageCore {
                     authority: RunAuthority::Interactive { command: None },
                     skill_lineages: lineages,
                     streamed_prefix: None,
+                    model_check_revision: None,
+                    folder_check: false,
                 })
                 .await?;
             }
@@ -9564,12 +10197,16 @@ impl SageCore {
                         "Skill changed since its review preview".into(),
                     ));
                 }
+                skill
+                    .graph
+                    .validate(skill.source_task_id)
+                    .map_err(CoreError::InvalidAction)?;
                 for node in &skill.graph.nodes {
                     let mut proposal = self.resolver.prepare_proposal(&node.proposal)?;
                     crate::verification::bind_required_outcome(&mut proposal)?;
                     self.enforce_interaction_mode(&proposal.action)?;
                     self.compiler
-                        .compile(proposal, &self.current_availability().await)?;
+                        .validate_template(proposal, &self.current_availability().await)?;
                 }
                 skill.schema_version = 2;
                 skill.reviewed_digest = Some(digest);
@@ -9593,6 +10230,8 @@ impl SageCore {
                     authority: RunAuthority::Interactive { command: None },
                     skill_lineages,
                     streamed_prefix: None,
+                    model_check_revision: None,
+                    folder_check: false,
                 })
                 .await?;
             }
@@ -9650,7 +10289,25 @@ impl SageCore {
                 if let crate::workflows::Trigger::Once { at } = schedule.trigger {
                     schedule.next_run_at = at;
                 }
-                self.store.save_schedule(&schedule)?;
+                let baseline = if self.store.folder_snapshot_needs_baseline(&schedule)? {
+                    let path = match &schedule.trigger {
+                        crate::workflows::Trigger::FolderChanged { path } => path.clone(),
+                        _ => unreachable!("only folder triggers need a baseline"),
+                    };
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            crate::workflows::folder_tree_fingerprint(&path)
+                        })
+                        .await
+                        .map_err(|_| {
+                            CoreError::Storage("Folder baseline worker failed.".into())
+                        })??,
+                    )
+                } else {
+                    None
+                };
+                self.store
+                    .save_schedule_with_baseline(&schedule, baseline.as_deref())?;
             }
             "delete_skill" => self.store.delete_definition("skill", id()?)?,
             "delete_workflow" => self.store.delete_definition("workflow", id()?)?,
@@ -9673,18 +10330,50 @@ impl SageCore {
     async fn current_availability(&self) -> ExecutorAvailability {
         let mut availability = self.availability.clone();
         availability.accessibility = self.adapters.available("native").await;
+        // A connected IPC socket never proves Accessibility permission.
+        // Clients without the readiness protocol cannot advertise AX tools.
+        let permission = if self
+            .adapters
+            .supports_feature("native", "native_readiness_v1")
+            .await
+        {
+            self.adapters
+                .request("native", "readiness", json!({}))
+                .await
+                .is_ok_and(|value| value["accessibility_allowed"] == true)
+        } else {
+            false
+        };
         availability.learned_application_control = self
             .adapters
             .supports_feature("native", "application_control_v1")
-            .await;
+            .await
+            && permission;
         availability.native_text_entry = self
             .adapters
             .supports_feature("native", "application_text_entry_v1")
-            .await;
+            .await
+            && permission;
         availability.native_activation = self
             .adapters
             .supports_feature("native", "application_activation_v1")
-            .await;
+            .await
+            && permission;
+        availability.native_toggle = self
+            .adapters
+            .supports_feature("native", "application_toggle_v1")
+            .await
+            && permission;
+        availability.native_browser_tab = self
+            .adapters
+            .supports_feature("native", "browser_tab_opening_v1")
+            .await
+            && permission;
+        availability.native_inspection = permission
+            && self
+                .adapters
+                .supports_feature("native", "application_inspection_v1")
+                .await;
         availability.browser_dom = self.adapters.available("browser").await;
         availability
     }
@@ -9698,11 +10387,18 @@ impl SageCore {
             .filter(|tool| match tool.executor.as_str() {
                 "browser" => availability.browser_dom,
                 "native" if tool.name == "open_application" => availability.accessibility,
+                "native" if tool.name == "inspect_application" => availability.native_inspection,
+                "native" if tool.name == "open_browser_tab" => {
+                    availability.accessibility && availability.native_browser_tab
+                }
                 "native" if tool.name == "set_application_control" => {
                     availability.accessibility && availability.learned_application_control
                 }
                 "native" if tool.name == "type_text" => {
                     availability.accessibility && availability.native_text_entry
+                }
+                "native" if tool.name == "set_application_toggle" => {
+                    availability.accessibility && availability.native_toggle
                 }
                 "native" if tool.name == "activate_application_control" => {
                     availability.accessibility && availability.native_activation
@@ -9810,6 +10506,8 @@ impl SageCore {
                     },
                     skill_lineages,
                     streamed_prefix: None,
+                    model_check_revision: None,
+                    folder_check: false,
                 })
                 .await;
             if lease.signal.is_stopped() {
@@ -9954,7 +10652,7 @@ impl SageCore {
                     return Err(CoreError::PolicyDenied(reason));
                 }
                 self.enforce_interaction_mode(&proposal.action)?;
-                self.compiler.compile(proposal, &availability)?;
+                self.compiler.validate_template(proposal, &availability)?;
             }
         }
         self.store.append_audit(Some(task_id),None,"recovery_revalidated",&json!({"completed":task.completed_count(),"remaining":task.actions.len()-task.completed_count()}))?;
@@ -10073,7 +10771,49 @@ impl SageCore {
                             valid.push(schedule);
                         }
                     }
-                    monitor.sync(&valid);
+                    let newly_watched = monitor.sync(&valid);
+                    let mut startup_fingerprints =
+                        std::collections::BTreeMap::<std::path::PathBuf, String>::new();
+                    for schedule in &valid {
+                        let crate::workflows::Trigger::FolderChanged { path } = &schedule.trigger
+                        else {
+                            continue;
+                        };
+                        if !newly_watched.contains(path) {
+                            continue;
+                        }
+                        let fingerprint = if let Some(existing) = startup_fingerprints.get(path) {
+                            existing.clone()
+                        } else {
+                            match crate::workflows::folder_tree_fingerprint_async(path.clone())
+                                .await
+                            {
+                                Ok(fingerprint) => {
+                                    startup_fingerprints.insert(path.clone(), fingerprint.clone());
+                                    fingerprint
+                                }
+                                Err(error) => {
+                                    let _ = core
+                                        .store
+                                        .disable_schedule_if_current(schedule, &error.to_string());
+                                    continue;
+                                }
+                            }
+                        };
+                        match core.store.folder_snapshot_changed_or_seed(
+                            schedule.id,
+                            path,
+                            &fingerprint,
+                        ) {
+                            Ok(true) => {
+                                changed_paths.insert(path.clone());
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(schedule_id=%schedule.id,error=%error,"folder snapshot reconciliation failed")
+                            }
+                        }
+                    }
                     if let Ok((changed, errors)) = monitor.drain() {
                         changed_paths.extend(changed);
                         for schedule in &valid {
@@ -10101,15 +10841,27 @@ impl SageCore {
         use crate::workflows::Trigger;
         // Persist a coalesced trigger before checking cooldown or overlap. A
         // busy run must not silently discard a folder event.
-        for mut schedule in self.store.folder_schedules()? {
+        let mut fingerprints = std::collections::BTreeMap::<std::path::PathBuf, String>::new();
+        for schedule in self.store.folder_schedules()? {
             if let Trigger::FolderChanged { path } = &schedule.trigger
                 && changed_paths
                     .iter()
                     .any(|changed| changed.starts_with(path))
             {
-                schedule.trigger_pending = true;
                 match self.validate_trigger(&schedule) {
-                    Ok(()) => self.store.save_schedule(&schedule)?,
+                    Ok(()) => {
+                        let fingerprint = if let Some(existing) = fingerprints.get(path) {
+                            existing.clone()
+                        } else {
+                            let current =
+                                crate::workflows::folder_tree_fingerprint_async(path.clone())
+                                    .await?;
+                            fingerprints.insert(path.clone(), current.clone());
+                            current
+                        };
+                        self.store
+                            .record_folder_trigger(schedule.id, path, &fingerprint)?;
+                    }
                     Err(error) => {
                         self.store
                             .disable_schedule_if_current(&schedule, &error.to_string())?;
@@ -10228,6 +10980,8 @@ impl SageCore {
                         },
                         skill_lineages,
                         streamed_prefix: None,
+                        model_check_revision: None,
+                        folder_check: false,
                     })
                     .await
                 }
@@ -10324,7 +11078,104 @@ fn default_tools() -> Vec<ToolDescriptor> {
 }
 
 #[cfg(test)]
+#[path = "setup_tests.rs"]
+mod setup_tests;
+
+#[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_tool_discovery_tracks_live_permission_and_revocation() {
+        use sage_protocol::sage::ipc::v2 as wire;
+        let root = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(root.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let (legacy_requests, mut legacy_rx) = tokio::sync::mpsc::channel(2);
+        core.adapters
+            .register(
+                "native",
+                "legacy",
+                wire::ClientKind::Macos as i32,
+                crate::execution::bridge::AdapterEndpoint {
+                    requests: legacy_requests,
+                    cancellations: None,
+                    terminate: tokio::sync::watch::channel(false).0,
+                },
+                &[
+                    "application_inspection_v1".into(),
+                    "browser_tab_opening_v1".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        let legacy_tools = core.available_tools().await;
+        assert!(
+            legacy_tools
+                .iter()
+                .any(|tool| tool.name == "open_application")
+        );
+        assert!(!legacy_tools.iter().any(|tool| matches!(
+            tool.name.as_str(),
+            "inspect_application" | "open_browser_tab"
+        )));
+        assert!(legacy_rx.try_recv().is_err());
+        core.adapters.disconnect("legacy").await;
+        let session = Uuid::new_v4().to_string();
+        let (requests, mut rx) = tokio::sync::mpsc::channel::<wire::AdapterRequest>(8);
+        core.adapters
+            .register(
+                "native",
+                &session,
+                wire::ClientKind::Macos as i32,
+                crate::execution::bridge::AdapterEndpoint {
+                    requests,
+                    cancellations: None,
+                    terminate: tokio::sync::watch::channel(false).0,
+                },
+                &[
+                    "native_readiness_v1".into(),
+                    "application_inspection_v1".into(),
+                    "browser_tab_opening_v1".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        let peer = core.clone();
+        let worker = tokio::spawn(async move {
+            for allowed in [true, false] {
+                let request = rx.recv().await.unwrap();
+                assert_eq!(request.operation, "readiness");
+                peer.adapters
+                    .complete(
+                        &session,
+                        wire::AdapterResult {
+                            request_id: request.request_id,
+                            success: true,
+                            json: json!({"accessibility_allowed":allowed}).to_string(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        for allowed in [true, false] {
+            let tools = core.available_tools().await;
+            assert!(tools.iter().any(|tool| tool.name == "open_application"));
+            assert_eq!(
+                tools.iter().any(|tool| tool.name == "inspect_application"),
+                allowed
+            );
+            assert_eq!(
+                tools.iter().any(|tool| tool.name == "open_browser_tab"),
+                allowed
+            );
+        }
+        worker.await.unwrap();
+    }
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
@@ -10342,6 +11193,42 @@ mod tests {
     use crate::secrets::testing::MemorySecretStore;
 
     use super::*;
+
+    #[test]
+    fn only_the_exact_literal_browser_request_supplies_its_own_approval() {
+        let request = "open a new tab in Chrome and open youtube.com".to_string();
+        let mut task = Task::new(request.clone());
+        let compiled = crate::intent::compile(&request, &[]).unwrap();
+        let (graph, binding) = compiled.bind(task.id, request);
+        let action_id = graph.nodes[0].proposal.id;
+        let proposal = graph.nodes[0].proposal.clone();
+        task.install_plan(graph).unwrap();
+        task.intent = Some(binding);
+
+        assert!(direct_user_browser_request(&task, action_id, &proposal));
+
+        let mut model_proposal = proposal.clone();
+        model_proposal.provenance = Provenance::model(Vec::new());
+        assert!(!direct_user_browser_request(
+            &task,
+            action_id,
+            &model_proposal
+        ));
+
+        let mut changed_url = proposal.clone();
+        if let Action::OpenBrowserTab { url, .. } = &mut changed_url.action {
+            *url = "https://example.com/".into();
+        }
+        assert!(!direct_user_browser_request(&task, action_id, &changed_url));
+
+        let mut missing_marker = proposal;
+        missing_marker.metadata.remove("intent_compiler");
+        assert!(!direct_user_browser_request(
+            &task,
+            action_id,
+            &missing_marker
+        ));
+    }
 
     #[tokio::test]
     async fn interaction_mode_restricts_guide_tools_and_checks_actions_again_at_execution() {
@@ -13131,6 +14018,15 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_unlock_finishes_hydration_after_its_waiter_disconnects() {
+        exercise_delayed_unlock(true).await;
+    }
+
+    #[tokio::test]
+    async fn accepted_unlock_finishes_hydration_after_a_bounded_response_timeout() {
+        exercise_delayed_unlock(false).await;
+    }
+
+    async fn exercise_delayed_unlock(cancel_waiter: bool) {
         struct DelayedSecretStore {
             memory: MemorySecretStore,
             entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -13180,9 +14076,21 @@ mod tests {
             .storage_hydrated
             .store(false, std::sync::atomic::Ordering::Release);
         let waiting = core.clone();
-        let request = tokio::spawn(async move { waiting.unlock_storage().await });
+        let request = tokio::spawn(async move {
+            waiting
+                .unlock_storage_with_timeout(if cancel_waiter {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(30)
+                })
+                .await
+        });
         wait.await.unwrap();
-        request.abort();
+        if cancel_waiter {
+            request.abort();
+        } else {
+            assert!(matches!(request.await.unwrap(), Err(CoreError::Timeout(_))));
+        }
         // The single-threaded runtime still answers local preparation while
         // credential access is blocked on its dedicated worker.
         use sage_protocol::sage::ipc::v2 as wire;
@@ -13552,6 +14460,921 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    struct CacheFileParser(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl crate::document_cache::DocumentParser for CacheFileParser {
+        async fn parse(
+            &self,
+            format: crate::document_worker_process::DocumentFormat,
+            bytes: Vec<u8>,
+        ) -> CoreResult<crate::document_worker_process::DocumentExtraction> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::document_worker_process::DocumentExtraction {
+                version: 1,
+                format,
+                source_sha256: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+                complete: true,
+                ocr_pages: Vec::new(),
+                sections: vec![crate::document_worker_process::DocumentSection {
+                    location: "paragraph:1".into(),
+                    text: String::from_utf8(bytes).unwrap(),
+                    region: None,
+                }],
+            })
+        }
+    }
+
+    struct CacheFileModel(std::path::PathBuf);
+
+    #[async_trait]
+    impl ModelProvider for CacheFileModel {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: "cache-file-fixture".into(),
+                display_name: "Cache fixture".into(),
+                local: true,
+                roles: vec![crate::model::ModelRole::Reasoning],
+            }
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            if context.results.is_empty() {
+                Ok(proposal_turn(
+                    context.planning.task_id,
+                    Action::ReadFile {
+                        path: self.0.clone(),
+                        max_bytes: 1024,
+                    },
+                ))
+            } else {
+                Ok(ModelTurn::Answer("Fixture read finished".into()))
+            }
+        }
+    }
+
+    fn cached_file_core(
+        data: &std::path::Path,
+        file: &std::path::Path,
+    ) -> (Arc<SageCore>, Arc<CacheFileParser>) {
+        let parser = Arc::new(CacheFileParser(std::sync::atomic::AtomicUsize::new(0)));
+        let documents = crate::document_cache::DocumentCache::for_test(parser.clone());
+        let mut core = SageCore::new(
+            CoreConfig::for_test(data),
+            Arc::new(CacheFileModel(file.to_path_buf())),
+        )
+        .unwrap();
+        let mutable = Arc::get_mut(&mut core).unwrap();
+        let native = NativeExecutor::new(
+            mutable.config.recovery_dir.clone(),
+            mutable.adapters.clone(),
+            mutable.files.clone(),
+            mutable.store.clone(),
+        )
+        .with_document_cache(documents.clone());
+        mutable.broker.register(Arc::new(native));
+        mutable.documents = documents;
+        (core, parser)
+    }
+
+    async fn cached_scoped_read(core: &Arc<SageCore>, root: &std::path::Path) -> Task {
+        let id = core
+            .submit_scoped(
+                "Inspect the fixture report".into(),
+                None,
+                false,
+                None,
+                vec![crate::contracts::ResourceScope {
+                    root: root.to_path_buf(),
+                    effects: BTreeSet::from([crate::contracts::Effect::Read]),
+                }],
+            )
+            .await
+            .unwrap();
+        let task = completed(core, id).await;
+        assert_eq!(
+            task.status,
+            TaskStatus::Succeeded,
+            "{:?}",
+            task.final_outcome
+        );
+        assert_eq!(task.completed_count(), 1);
+        task
+    }
+
+    #[tokio::test]
+    async fn document_cache_core_rechecks_current_file_bytes_and_cannot_bypass_read_approval() {
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("fixture.docx");
+        std::fs::write(&file, "first cache body").unwrap();
+        let (core, parser) = cached_file_core(state.path(), &file);
+        let first = cached_scoped_read(&core, &root).await;
+        cached_scoped_read(&core, &root).await;
+        assert_eq!(parser.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(core.document_cache_stats().hits, 1);
+        assert!(
+            serde_json::to_string(&first.tool_results)
+                .unwrap()
+                .contains("first cache body")
+        );
+        let id = core
+            .submit_task("Inspect the fixture report")
+            .await
+            .unwrap();
+        let approval = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(approval) = core
+                    .snapshot(true)
+                    .await
+                    .pending_approvals
+                    .into_iter()
+                    .find(|item| item.task_id == id)
+                {
+                    break approval;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        core.resolve_approval(
+            approval.approval_id,
+            id,
+            approval.action_id,
+            &approval.digest,
+            ApprovalResolution::Denied,
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed(&core, id).await.completed_count(), 0);
+        assert_eq!(
+            core.document_cache_stats().hits,
+            1,
+            "permission must precede cache access"
+        );
+        std::fs::write(&file, "newer cache body").unwrap();
+        let changed = cached_scoped_read(&core, &root).await;
+        assert_eq!(parser.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            serde_json::to_string(&changed.tool_results)
+                .unwrap()
+                .contains("newer cache body")
+        );
+        assert!(
+            !serde_json::to_string(&changed.tool_results)
+                .unwrap()
+                .contains("first cache body")
+        );
+    }
+
+    #[tokio::test]
+    async fn document_cache_core_clears_on_memory_disable_and_explicit_forgetting() {
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("fixture.docx");
+        std::fs::write(&file, "ephemeral document fixture").unwrap();
+        let (core, _) = cached_file_core(state.path(), &file);
+        cached_scoped_read(&core, &root).await;
+        assert_eq!(core.document_cache_stats().retained_entries, 1);
+        core.knowledge_command(sage_protocol::sage::ipc::v2::KnowledgeCommand {
+            operation: "configure".into(),
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(core.document_cache_stats().retained_entries, 0);
+        cached_scoped_read(&core, &root).await;
+        assert_eq!(core.document_cache_stats().retained_entries, 1);
+        let id = core
+            .submit_task("Forget the exact fixture memory")
+            .await
+            .unwrap();
+        completed(&core, id).await;
+        assert_eq!(core.document_cache_stats().retained_entries, 0);
+    }
+
+    struct DependencyPlanFixture {
+        drafts: std::sync::Mutex<std::collections::VecDeque<String>>,
+        contexts: std::sync::Mutex<Vec<TurnContext>>,
+    }
+
+    impl DependencyPlanFixture {
+        fn new(drafts: Vec<serde_json::Value>) -> Arc<Self> {
+            Arc::new(Self {
+                drafts: std::sync::Mutex::new(
+                    drafts.into_iter().map(|draft| draft.to_string()).collect(),
+                ),
+                contexts: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.contexts.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for DependencyPlanFixture {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: "local-dependency-fixture".into(),
+                display_name: "Dependency fixture".into(),
+                local: true,
+                roles: vec![crate::model::ModelRole::Reasoning],
+            }
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            let id = context.planning.task_id;
+            self.contexts.lock().unwrap().push(context);
+            match self.drafts.lock().unwrap().pop_front() {
+                Some(draft) => crate::model::parse_turn(&draft, id),
+                None => Ok(ModelTurn::Answer("Fixture plan response".into())),
+            }
+        }
+    }
+
+    fn dependency_draft(actions: Vec<serde_json::Value>) -> serde_json::Value {
+        json!({"goal":"Perform the fixture sequence","answer":"","actions":actions})
+    }
+
+    fn dependency_read(path: &std::path::Path, dependencies: &[usize]) -> serde_json::Value {
+        json!({"kind":"read_file","payload":{"path":path,"max_bytes":1024},"depends_on":dependencies})
+    }
+
+    #[tokio::test]
+    async fn normal_runs_stop_after_the_first_failure_without_a_model_repair_or_alternate_action() {
+        let data = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let missing = root.join("missing.txt");
+        let alternate = root.join("alternate.txt");
+        std::fs::write(&alternate, "must never be used as a replacement").unwrap();
+        let provider = DependencyPlanFixture::new(vec![
+            dependency_draft(vec![dependency_read(&missing, &[])]),
+            dependency_draft(vec![dependency_read(&alternate, &[])]),
+        ]);
+        let mut configuration = CoreConfig::for_test(data.path());
+        configuration.maximum_replans = 0;
+        let core = SageCore::new_with_secret_store(
+            configuration,
+            provider.clone(),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let id = core
+            .submit_scoped(
+                "Inspect the fixture input".into(),
+                None,
+                false,
+                None,
+                vec![crate::contracts::ResourceScope {
+                    root,
+                    effects: BTreeSet::from([crate::contracts::Effect::Read]),
+                }],
+            )
+            .await
+            .unwrap();
+        let task = completed(&core, id).await;
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.contract.as_ref().unwrap().max_repairs, 0);
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(task.actions.len(), 1);
+        assert_eq!(task.completed_count(), 0);
+        assert!(task.actions.values().all(|state| matches!(&state.proposal.action, Action::ReadFile { path, .. } if path == &missing)));
+    }
+
+    #[tokio::test]
+    async fn result_bound_plan_reuses_full_verified_reads_and_rechecks_after_exact_approval() {
+        // Success, denial, artifact removal/expiry and changed result lineage.
+        for case in 0..5 {
+            let data = tempdir().unwrap();
+            let workspace = tempdir().unwrap();
+            let root = workspace.path().canonicalize().unwrap();
+            let first = root.join("first.txt");
+            let second = root.join("second.txt");
+            let destination = root.join("report.txt");
+            let long_body = format!("{}\nfull input tail", "a".repeat(9_000));
+            let second_body = "Second input — café 🙂";
+            std::fs::write(&first, &long_body).unwrap();
+            std::fs::write(&second, second_body).unwrap();
+            std::fs::write(&destination, "original destination").unwrap();
+            let expected = format!("Report\n{long_body}\n{second_body}\nEnd");
+            let provider = DependencyPlanFixture::new(vec![dependency_draft(vec![
+                json!({"kind":"read_file","payload":{"path":first,"max_bytes":20000},"depends_on":[]}),
+                dependency_read(&second, &[]),
+                json!({"kind":"write_file","payload":{"path":destination,"content":{"parts":[
+                    {"kind":"literal","text":"Report\n"}, {"kind":"result_text","action":0},
+                    {"kind":"literal","text":"\n"}, {"kind":"result_text","action":1},
+                    {"kind":"literal","text":"\nEnd"}
+                ]},"overwrite":true},"depends_on":[0,1]}),
+                json!({"kind":"read_file","payload":{"path":destination,"max_bytes":20000},"depends_on":[2]}),
+            ])]);
+            let core = SageCore::new_with_secret_store(
+                CoreConfig::for_test(data.path()),
+                provider.clone(),
+                Arc::new(MemorySecretStore::default()),
+            )
+            .unwrap();
+            let id = core
+                .submit_scoped(
+                    "Assemble the two fixture texts in the existing report".into(),
+                    None,
+                    false,
+                    None,
+                    vec![crate::contracts::ResourceScope {
+                        root,
+                        effects: BTreeSet::from([
+                            crate::contracts::Effect::Read,
+                            crate::contracts::Effect::Create,
+                        ]),
+                    }],
+                )
+                .await
+                .unwrap();
+            let approval = timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(approval) = core
+                        .snapshot(true)
+                        .await
+                        .pending_approvals
+                        .into_iter()
+                        .find(|approval| approval.task_id == id)
+                    {
+                        break approval;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                provider.calls(),
+                1,
+                "no second model call between read and final preview"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&destination).unwrap(),
+                "original destination"
+            );
+            assert!(approval.explanation.contains("full input tail"));
+            assert!(approval.explanation.contains(second_body));
+            let prepared = core.get_task(id).await.unwrap();
+            assert_eq!(prepared.completed_count(), 2);
+            let writer = &prepared.actions[&approval.action_id].proposal;
+            assert!(
+                matches!(&writer.action,Action::WriteFile {content,..} if content == &expected)
+            );
+            assert_eq!(
+                approval.digest,
+                crate::policy::approval_digest(writer).unwrap()
+            );
+            assert!(
+                prepared
+                    .tool_results
+                    .iter()
+                    .any(|result| result.output["truncated"] == true)
+            );
+            if (2..=3).contains(&case) {
+                core.store.with_connection(|db| {
+                    if case == 2 {
+                        db.execute("DELETE FROM private_artifacts WHERE task_id=?1",[id.to_string()])?;
+                    } else {
+                        db.execute("UPDATE private_artifacts SET expires_at='2000-01-01T00:00:00Z' WHERE task_id=?1",[id.to_string()])?;
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+            if case == 4 {
+                core.update_task(id, |task| {
+                    task.tool_results[0].observed_at += chrono::Duration::seconds(1);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            core.resolve_approval(
+                approval.approval_id,
+                id,
+                approval.action_id,
+                &approval.digest,
+                if case == 1 {
+                    ApprovalResolution::Denied
+                } else {
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            let finished = completed(&core, id).await;
+            if case == 0 {
+                assert_eq!(
+                    finished.status,
+                    TaskStatus::Succeeded,
+                    "{:?}",
+                    finished.final_outcome
+                );
+                assert_eq!(finished.completed_count(), 4);
+                assert_eq!(std::fs::read_to_string(&destination).unwrap(), expected);
+                assert_eq!(provider.calls(), 2, "one plan plus final answer");
+                let result = finished
+                    .tool_results
+                    .iter()
+                    .find(|result| result.action_id == approval.action_id)
+                    .unwrap();
+                assert_eq!(result.verdict, crate::contracts::Verdict::Confirmed);
+                assert_eq!(
+                    result.label.source_ids.len(),
+                    3,
+                    "write retains both input labels"
+                );
+                let skill = core
+                    .store
+                    .capture_skill(&finished, "Assemble fixture texts")
+                    .unwrap();
+                let sink = skill
+                    .graph
+                    .nodes
+                    .iter()
+                    .find(|node| matches!(node.proposal.action, Action::WriteFile { .. }))
+                    .unwrap();
+                assert!(
+                    matches!(&sink.proposal.action,Action::WriteFile {content,..} if content.is_empty())
+                );
+                assert!(
+                    !serde_json::to_string(&skill.graph)
+                        .unwrap()
+                        .contains("full input tail")
+                );
+                assert!(
+                    skill
+                        .preview()
+                        .unwrap()
+                        .contains("newly verified text reads")
+                );
+                assert!(skill.preview().unwrap().contains("Full text from step"));
+                assert!(skill.preview().unwrap().contains("Text: \"Report\\n\""));
+                let review_preview = skill.preview().unwrap();
+                let write_position = review_preview
+                    .find(&format!("Replace {}", destination.display()))
+                    .unwrap();
+                assert!(review_preview.find(first.to_str().unwrap()).unwrap() < write_position);
+                assert!(review_preview.find(second.to_str().unwrap()).unwrap() < write_position);
+                core.workflow_command(sage_protocol::sage::ipc::v2::WorkflowCommand {
+                    operation: "review_skill".into(),
+                    id: skill.id.to_string(),
+                    json: json!({"digest":skill.digest().unwrap()}).to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                assert!(core.store.skill(skill.id).unwrap().unwrap().is_reviewed());
+                let workflow = crate::workflows::Workflow {
+                    id: Uuid::new_v4(),
+                    name: "Assemble current fixture inputs".into(),
+                    skill_ids: vec![skill.id],
+                    enabled: true,
+                };
+                core.store.save_workflow(&workflow).unwrap();
+                std::fs::write(&first, "new current input").unwrap();
+                let rerun = core
+                    .submit_scoped(
+                        "Run the reviewed fixture recipe".into(),
+                        None,
+                        false,
+                        Some(
+                            core.store
+                                .workflow_graph(workflow.id, Uuid::new_v4())
+                                .unwrap(),
+                        ),
+                        prepared.contract.as_ref().unwrap().resources.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let next_approval = timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(approval) = core
+                            .snapshot(true)
+                            .await
+                            .pending_approvals
+                            .into_iter()
+                            .find(|approval| approval.task_id == rerun)
+                        {
+                            break approval;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_ne!(next_approval.action_id, approval.action_id);
+                assert!(next_approval.explanation.contains("new current input"));
+                assert!(!next_approval.explanation.contains("full input tail"));
+                core.resolve_approval(
+                    next_approval.approval_id,
+                    rerun,
+                    next_approval.action_id,
+                    &next_approval.digest,
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    },
+                )
+                .await
+                .unwrap();
+                let rerun = completed(&core, rerun).await;
+                assert_eq!(
+                    rerun.status,
+                    TaskStatus::Succeeded,
+                    "{:?}",
+                    rerun.final_outcome
+                );
+                assert_eq!(rerun.completed_count(), 4);
+                assert_eq!(
+                    std::fs::read_to_string(&destination).unwrap(),
+                    format!("Report\nnew current input\n{second_body}\nEnd")
+                );
+                assert_eq!(provider.calls(), 2, "reviewed recipe uses no model");
+                wait_for_run_owner_release(&core, rerun.id).await;
+                core.undo_last_action(rerun.id, rerun.rollback_action_id.unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read_to_string(&destination).unwrap(), expected);
+                assert_eq!(
+                    core.get_task(rerun.id).await.unwrap().undo.unwrap().phase,
+                    crate::domain::UndoPhase::Verified
+                );
+            } else {
+                assert_ne!(finished.status, TaskStatus::Succeeded);
+                assert_eq!(finished.completed_count(), 2);
+                assert_eq!(
+                    std::fs::read_to_string(&destination).unwrap(),
+                    "original destination"
+                );
+                assert_eq!(
+                    provider.calls(),
+                    if case == 3 { 2 } else { 1 },
+                    "only an expired source may return to planning after definite pre-dispatch failure"
+                );
+                assert!(
+                    !finished
+                        .tool_results
+                        .iter()
+                        .any(|result| result.tool == "write_file")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_plan_runs_a_verified_file_chain_without_intermediate_model_calls() {
+        let data = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let folder = root.join("report");
+        let destination = folder.join("summary.txt");
+        let input = root.join("input.txt");
+        std::fs::write(&input, "independent fixture input").unwrap();
+        let provider = DependencyPlanFixture::new(vec![dependency_draft(vec![
+            json!({"kind":"create_folder","payload":{"path":folder},"depends_on":[]}),
+            json!({"kind":"write_file","payload":{"path":destination,"content":"verified planned output","overwrite":false},"depends_on":[0]}),
+            dependency_read(&input, &[]),
+            dependency_read(&destination, &[1, 2]),
+        ])]);
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            provider.clone(),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let id = core
+            .submit_scoped(
+                "Prepare the fixture output and inspect both inputs".into(),
+                None,
+                false,
+                None,
+                vec![crate::contracts::ResourceScope {
+                    root,
+                    effects: BTreeSet::from([
+                        crate::contracts::Effect::Read,
+                        crate::contracts::Effect::Create,
+                    ]),
+                }],
+            )
+            .await
+            .unwrap();
+        let task = completed(&core, id).await;
+        assert_eq!(
+            task.status,
+            TaskStatus::Succeeded,
+            "{:?}",
+            task.final_outcome
+        );
+        assert_eq!(task.completed_count(), 4);
+        assert_eq!(
+            provider.calls(),
+            2,
+            "one plan and one final answer; no per-step model round trips"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "verified planned output"
+        );
+        assert_eq!(task.tool_results.len(), 4);
+        assert!(
+            task.tool_results
+                .iter()
+                .all(|result| result.verdict == crate::contracts::Verdict::Confirmed)
+        );
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
+        let contexts = provider.contexts.lock().unwrap();
+        assert_eq!(contexts[0].planning.current_state["remaining_steps"], 32);
+        assert_eq!(contexts[1].planning.current_state["remaining_steps"], 28);
+        assert_eq!(
+            contexts[1].planning.current_state["plan_progress"]["verified"],
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn dependency_plan_retires_a_failed_prerequisite_cone_before_replanning() {
+        let data = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let input = root.join("input.txt");
+        let missing = root.join("missing.txt");
+        let never_write = root.join("must-not-be-created.txt");
+        std::fs::write(&input, "retained independent work").unwrap();
+        let provider = DependencyPlanFixture::new(vec![dependency_draft(vec![
+            dependency_read(&missing, &[]),
+            json!({"kind":"write_file","payload":{"path":never_write,"content":"must not run","overwrite":false},"depends_on":[0]}),
+            dependency_read(&never_write, &[1]),
+            dependency_read(&input, &[]),
+        ])]);
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            provider.clone(),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let id = core
+            .submit_scoped(
+                "Inspect the fixture prerequisite and prepare its output".into(),
+                None,
+                false,
+                None,
+                vec![crate::contracts::ResourceScope {
+                    root,
+                    effects: BTreeSet::from([
+                        crate::contracts::Effect::Read,
+                        crate::contracts::Effect::Create,
+                    ]),
+                }],
+            )
+            .await
+            .unwrap();
+        let task = completed(&core, id).await;
+        assert_eq!(task.status, TaskStatus::Partial, "{:?}", task.final_outcome);
+        assert!(!never_write.exists());
+        assert_eq!(provider.calls(), 2);
+        let descendants = task
+            .actions
+            .values()
+            .filter(|state| {
+                matches!(&state.proposal.action,
+            Action::WriteFile { path, .. } | Action::ReadFile { path, .. } if path == &never_write)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(descendants.len(), 2);
+        assert!(
+            descendants
+                .iter()
+                .all(|state| state.status == ActionStatus::Skipped && state.attempts == 0)
+        );
+        let contexts = provider.contexts.lock().unwrap();
+        assert_eq!(
+            contexts[1].planning.current_state["plan_progress"]["pending"],
+            0
+        );
+        assert_eq!(
+            contexts[1].planning.current_state["plan_progress"]["failed_or_skipped"],
+            3
+        );
+        assert_eq!(
+            contexts[1].planning.current_state["plan_progress"]["verified"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn dependency_plan_approval_denial_and_stop_prevent_every_unstarted_effect() {
+        for stop in [false, true] {
+            let data = tempdir().unwrap();
+            let workspace = tempdir().unwrap();
+            let destination = workspace
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("needs-approval.txt");
+            let provider = DependencyPlanFixture::new(vec![dependency_draft(vec![
+                json!({"kind":"write_file","payload":{"path":destination,"content":"not authorized yet","overwrite":false},"depends_on":[]}),
+                dependency_read(&destination, &[0]),
+            ])]);
+            let core = SageCore::new_with_secret_store(
+                CoreConfig::for_test(data.path()),
+                provider.clone(),
+                Arc::new(MemorySecretStore::default()),
+            )
+            .unwrap();
+            let id = core
+                .submit_task("Prepare the fixture at the reviewed destination")
+                .await
+                .unwrap();
+            let approval = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(approval) = core
+                        .snapshot(true)
+                        .await
+                        .pending_approvals
+                        .into_iter()
+                        .find(|approval| approval.task_id == id)
+                    {
+                        break approval;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!destination.exists());
+            if stop {
+                core.control_task(id, TaskStatus::Cancelled).await.unwrap();
+            } else {
+                core.resolve_approval(
+                    approval.approval_id,
+                    id,
+                    approval.action_id,
+                    &approval.digest,
+                    ApprovalResolution::Denied,
+                )
+                .await
+                .unwrap();
+            }
+            let task = completed(&core, id).await;
+            assert_eq!(
+                task.status,
+                if stop {
+                    TaskStatus::Cancelled
+                } else {
+                    TaskStatus::Failed
+                }
+            );
+            assert_eq!(provider.calls(), 1);
+            assert!(!destination.exists());
+            assert_eq!(task.completed_count(), 0);
+            assert!(
+                task.actions
+                    .values()
+                    .filter(|state| matches!(state.proposal.action, Action::ReadFile { .. }))
+                    .all(|state| state.attempts == 0)
+            );
+            assert!(
+                core.resolve_approval(
+                    approval.approval_id,
+                    id,
+                    approval.action_id,
+                    &approval.digest,
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false
+                    }
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_plan_read_successors_pipeline_before_an_unrelated_read_finishes() {
+        let data = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let paths: Vec<_> = ["a", "b", "c", "d"].map(|name| root.join(name)).into();
+        for path in &paths {
+            std::fs::write(path, "pipeline fixture").unwrap();
+        }
+        let provider = DependencyPlanFixture::new(vec![dependency_draft(vec![
+            dependency_read(&paths[0], &[]),
+            dependency_read(&paths[1], &[]),
+            dependency_read(&paths[2], &[]),
+            dependency_read(&paths[3], &[0, 1]),
+        ])]);
+        let observer = Arc::new(PipelineObserver {
+            inner: crate::observation::DeterministicObserver,
+            blocked: paths[2].clone(),
+            dependent: paths[3].clone(),
+            entered: Notify::new(),
+            release: Notify::new(),
+            successor: Notify::new(),
+        });
+        let mut core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            provider.clone(),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        Arc::get_mut(&mut core).unwrap().observer = observer.clone();
+        let id = core
+            .submit_scoped(
+                "Inspect the fixture prerequisite graph".into(),
+                None,
+                false,
+                None,
+                vec![crate::contracts::ResourceScope {
+                    root,
+                    effects: BTreeSet::from([crate::contracts::Effect::Read]),
+                }],
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(8), observer.entered.notified())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(8), observer.successor.notified())
+            .await
+            .expect("the ready successor must not wait for unrelated work");
+        let task = core.get_task(id).await.unwrap();
+        assert!(task.actions.values().any(|state| matches!(&state.proposal.action, Action::ReadFile { path, .. } if path == &paths[2]) && state.status == ActionStatus::Verifying));
+        assert_eq!(provider.calls(), 1);
+        observer.release.notify_one();
+        assert_eq!(completed(&core, id).await.completed_count(), 4);
+        assert_eq!(provider.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn dependency_plan_cannot_reset_the_run_budget_or_partially_dispatch_an_oversized_turn() {
+        let data = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let input = root.join("input.txt");
+        let destination = root.join("over-budget.txt");
+        std::fs::write(&input, "budget fixture").unwrap();
+        let provider = DependencyPlanFixture::new(vec![
+            dependency_draft((0..31).map(|_| dependency_read(&input, &[])).collect()),
+            dependency_draft(vec![
+                json!({"kind":"write_file","payload":{"path":destination,"content":"over budget","overwrite":false},"depends_on":[]}),
+                dependency_read(&destination, &[0]),
+            ]),
+        ]);
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            provider.clone(),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let id = core
+            .submit_scoped(
+                "Inspect the fixture inputs within the run budget".into(),
+                None,
+                false,
+                None,
+                vec![crate::contracts::ResourceScope {
+                    root,
+                    effects: BTreeSet::from([
+                        crate::contracts::Effect::Read,
+                        crate::contracts::Effect::Create,
+                    ]),
+                }],
+            )
+            .await
+            .unwrap();
+        let task = completed(&core, id).await;
+        assert_eq!(task.status, TaskStatus::Interrupted);
+        assert!(task.budget_exhausted);
+        assert_eq!(task.actions.len(), 31);
+        assert_eq!(task.completed_count(), 31);
+        assert!(!destination.exists());
+        assert_eq!(provider.calls(), 2);
+        assert_eq!(
+            provider.contexts.lock().unwrap()[1].planning.current_state["remaining_steps"],
+            1
         );
     }
 
@@ -14401,6 +16224,7 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Succeeded);
         assert_eq!(task.completed_count(), 1);
 
+        wait_for_run_owner_release(&core, task_id).await;
         core.undo_last_action(task_id, task.rollback_action_id.unwrap())
             .await
             .unwrap();
@@ -14750,6 +16574,7 @@ mod tests {
         assert_eq!(paused.status, TaskStatus::Interrupted);
         assert!(paused.budget_exhausted);
         assert_eq!(paused.actions.len(), 32);
+        wait_for_run_owner_release(&core, id).await;
         core.control_task(id, TaskStatus::Running).await.unwrap();
         let next = core
             .tasks
@@ -14932,11 +16757,13 @@ mod tests {
         .unwrap();
         let mut schedule:crate::workflows::Schedule=serde_json::from_value(json!({"id":Uuid::new_v4(),"name":"watch","request":"Review changes","conversation_id":Uuid::new_v4(),"workflow_id":null,"trigger":{"kind":"folder_changed","path":directory},"enabled":true,"next_run_at":Utc::now(),"last_task_id":null,"last_condition":false,"last_error":null,"resources":[{"root":root,"effects":["read"]}],"expires_at":Utc::now()+ChronoDuration::hours(1),"remaining_runs":2})).unwrap();
         core.validate_trigger(&schedule).unwrap();
+        core.store.save_schedule(&schedule).unwrap();
         std::fs::remove_dir(&directory).unwrap();
         std::os::unix::fs::symlink(outside.path(), &directory).unwrap();
         assert!(core.validate_trigger(&schedule).is_err());
         schedule.next_run_at = Utc::now() - ChronoDuration::seconds(1);
-        core.store.save_schedule(&schedule).unwrap();
+        // Keep the original durable schedule and baseline; the replaced path
+        // must fail closed when the pending run is checked.
         core.scheduler_tick(&mut Default::default()).await.unwrap();
         assert!(!core.store.schedules().unwrap()[0].enabled);
     }
@@ -14957,6 +16784,7 @@ mod tests {
             "resources":[{"root":root,"effects":["read"]}],"expires_at":Utc::now()+ChronoDuration::hours(1),"remaining_runs":2
         })).unwrap();
         core.store.save_schedule(&schedule).unwrap();
+        std::fs::write(root.join("changed.txt"), b"a real folder change").unwrap();
         core.store.with_connection(|db| { db.execute_batch("CREATE TEMP TRIGGER fail_trigger_save BEFORE UPDATE ON schedules BEGIN SELECT RAISE(ABORT,'fixture storage unavailable'); END;")?; Ok(()) }).unwrap();
         let mut changed = std::collections::HashSet::from([root]);
         assert!(core.scheduler_tick(&mut changed).await.is_err());
@@ -14987,7 +16815,10 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    struct NativeActivationFixture;
+    struct NativeActivationFixture {
+        toggle: bool,
+        model_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
     #[cfg(target_os = "macos")]
     #[async_trait]
@@ -15002,6 +16833,8 @@ mod tests {
             unreachable!()
         }
         async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            self.model_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if context.results.is_empty() {
                 let selector = |role: &str, label: &str| crate::domain::ElementSelector {
                     role: Some(role.into()),
@@ -15011,11 +16844,19 @@ mod tests {
                 };
                 Ok(proposal_turn(
                     context.planning.task_id,
-                    Action::ActivateApplicationControl {
-                        application: "com.example.ActivationFixture".into(),
-                        selector: selector("button", "Preferences"),
-                        expected_selector: selector("group", "Fixture settings"),
-                        expected_visible: true,
+                    if self.toggle {
+                        Action::SetApplicationToggle {
+                            application: "com.example.ActivationFixture".into(),
+                            selector: selector("checkbox", "Show grid"),
+                            value: true,
+                        }
+                    } else {
+                        Action::ActivateApplicationControl {
+                            application: "com.example.ActivationFixture".into(),
+                            selector: selector("button", "Preferences"),
+                            expected_selector: selector("group", "Fixture settings"),
+                            expected_visible: true,
+                        }
                     },
                 ))
             } else {
@@ -15028,15 +16869,24 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn native_activation_requires_exact_approval_and_independent_readback() {
+    async fn native_controls_require_exact_approval_and_independent_readback() {
         use sage_protocol::sage::ipc::v2 as wire;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        // Success, unchanged UI, replaced window, rejected approval, wrong readback process.
-        for case in 0..5 {
+        // Success, unchanged UI, replaced window, denied approval, wrong process;
+        // toggles additionally reject wrong binding/control/selector/value type/identity.
+        for (literal, toggle, case) in [false, true].into_iter().flat_map(|literal| {
+            [false, true].into_iter().flat_map(move |toggle| {
+                (0..if toggle { 10 } else { 5 }).map(move |case| (literal, toggle, case))
+            })
+        }) {
             let data = tempdir().unwrap();
+            let model_calls = Arc::new(AtomicUsize::new(0));
             let core = SageCore::new(
                 CoreConfig::for_test(data.path()),
-                Arc::new(NativeActivationFixture),
+                Arc::new(NativeActivationFixture {
+                    toggle,
+                    model_calls: Arc::clone(&model_calls),
+                }),
             )
             .unwrap();
             let session = Uuid::new_v4().to_string();
@@ -15051,7 +16901,15 @@ mod tests {
                         cancellations: None,
                         terminate: tokio::sync::watch::channel(false).0,
                     },
-                    &["application_activation_v1".into()],
+                    &[
+                        if toggle {
+                            "application_toggle_v1"
+                        } else {
+                            "application_activation_v1"
+                        }
+                        .into(),
+                        "native_readiness_v1".into(),
+                    ],
                 )
                 .await
                 .unwrap();
@@ -15066,14 +16924,28 @@ mod tests {
                 ),
                 code_digests: digests,
             };
-            let anchor = crate::application_target::ApplicationActivationAnchor {
-                binding_id: Uuid::new_v4().to_string(),
-                process_id: 42,
-                window_id: "b".repeat(64),
-                window_title: "Fixture document".into(),
-                control_id: "c".repeat(64),
-                expires_at_unix_ms: Utc::now().timestamp_millis() + 120_000,
-                before_visible: false,
+            let anchor = if toggle {
+                serde_json::to_value(crate::application_target::ApplicationToggleAnchor {
+                    binding_id: Uuid::new_v4().to_string(),
+                    process_id: 42,
+                    window_id: "b".repeat(64),
+                    window_title: "Fixture document".into(),
+                    control_id: "c".repeat(64),
+                    expires_at_unix_ms: Utc::now().timestamp_millis() + 120_000,
+                    before_value: false,
+                })
+                .unwrap()
+            } else {
+                serde_json::to_value(crate::application_target::ApplicationActivationAnchor {
+                    binding_id: Uuid::new_v4().to_string(),
+                    process_id: 42,
+                    window_id: "b".repeat(64),
+                    window_title: "Fixture document".into(),
+                    control_id: "c".repeat(64),
+                    expires_at_unix_ms: Utc::now().timestamp_millis() + 120_000,
+                    before_visible: false,
+                })
+                .unwrap()
             };
             let executions = Arc::new(AtomicUsize::new(0));
             let observations = Arc::new(AtomicUsize::new(0));
@@ -15086,31 +16958,63 @@ mod tests {
                     let payload: serde_json::Value = serde_json::from_str(&request.json).unwrap();
                     let mut observed_process_id = 42;
                     let result = match request.operation.as_str() {
+                        "readiness" => json!({"accessibility_allowed":true}),
                         "reference" => json!({"available":false}),
                         "application_identity" => json!({}),
-                        "prepare_application_activation" => {
+                        "prepare_application_activation" | "prepare_application_toggle" => {
+                            assert_eq!(
+                                request.operation,
+                                if toggle {
+                                    "prepare_application_toggle"
+                                } else {
+                                    "prepare_application_activation"
+                                }
+                            );
                             assert_eq!(
                                 request.application_target.as_ref().unwrap().identifier,
                                 target.identifier
                             );
-                            assert_eq!(payload["selector"]["label"], "Preferences");
+                            assert_eq!(
+                                payload["selector"]["label"],
+                                if toggle { "Show grid" } else { "Preferences" }
+                            );
                             assert!(payload["prior_anchor"].is_null());
-                            json!({"activation_anchor":anchor})
+                            if toggle {
+                                json!({"toggle_anchor":anchor})
+                            } else {
+                                json!({"activation_anchor":anchor})
+                            }
                         }
-                        "refresh_application_activation" => {
+                        "refresh_application_activation" | "refresh_application_toggle" => {
+                            assert_eq!(
+                                request.operation,
+                                if toggle {
+                                    "refresh_application_toggle"
+                                } else {
+                                    "refresh_application_activation"
+                                }
+                            );
                             assert_eq!(
                                 payload["prior_anchor"],
                                 serde_json::to_value(&anchor).unwrap()
                             );
                             let mut current = anchor.clone();
                             if case == 2 {
-                                current.window_id = "d".repeat(64);
+                                current["window_id"] = json!("d".repeat(64));
                             }
-                            json!({"activation_anchor":current})
+                            if toggle {
+                                json!({"toggle_anchor":current})
+                            } else {
+                                json!({"activation_anchor":current})
+                            }
                         }
                         "execute" => {
                             assert_eq!(
-                                payload["application_activation_anchor"],
+                                payload[if toggle {
+                                    "application_toggle_anchor"
+                                } else {
+                                    "application_activation_anchor"
+                                }],
                                 serde_json::to_value(&anchor).unwrap()
                             );
                             let grant = request.grant.as_ref().expect("native activation grant");
@@ -15122,20 +17026,46 @@ mod tests {
                             // Only the independent read may prove the transition.
                             json!({"activated":true, "visible":true, "external_effects_verified":false})
                         }
-                        "observe_application_activation" => {
+                        "observe_application_activation" | "observe_application_toggle" => {
                             assert_eq!(
-                                payload["activation_anchor"],
+                                request.operation,
+                                if toggle {
+                                    "observe_application_toggle"
+                                } else {
+                                    "observe_application_activation"
+                                }
+                            );
+                            assert_eq!(
+                                payload[if toggle {
+                                    "toggle_anchor"
+                                } else {
+                                    "activation_anchor"
+                                }],
                                 serde_json::to_value(&anchor).unwrap()
                             );
                             worker_observations.fetch_add(1, Ordering::SeqCst);
                             if case == 4 {
                                 observed_process_id = 43;
                             }
-                            json!({"binding_id":anchor.binding_id, "selector":payload["action"]["expected_selector"],
-                                "visible":case != 1, "observed_at":Utc::now().to_rfc3339()})
+                            if toggle {
+                                json!({
+                                    "binding_id":if case == 5 { json!(Uuid::new_v4().to_string()) } else { anchor["binding_id"].clone() },
+                                    "control_id":if case == 6 { json!("d".repeat(64)) } else { anchor["control_id"].clone() },
+                                    "selector":if case == 7 { json!({"role":"checkbox","label":"Other"}) } else { payload["action"]["selector"].clone() },
+                                    "value":if case == 8 { json!("true") } else { json!(case != 1) },
+                                    "observed_at":Utc::now().to_rfc3339(),
+                                })
+                            } else {
+                                json!({"binding_id":anchor["binding_id"], "selector":payload["action"]["expected_selector"],
+                                    "visible":case != 1, "observed_at":Utc::now().to_rfc3339()})
+                            }
                         }
                         operation => panic!("Unexpected native operation: {operation}"),
                     };
+                    let mut result_target = target.to_wire();
+                    if case == 9 && request.operation == "observe_application_toggle" {
+                        result_target.identifier = "com.example.Other".into();
+                    }
                     worker_core
                         .adapters
                         .complete(
@@ -15144,7 +17074,7 @@ mod tests {
                                 request_id: request.request_id,
                                 success: true,
                                 json: result.to_string(),
-                                application_target: Some(target.to_wire()),
+                                application_target: Some(result_target),
                                 observed_process_id,
                                 ..Default::default()
                             },
@@ -15155,7 +17085,15 @@ mod tests {
             });
             let mut events = core.events().subscribe();
             let task_id = core
-                .submit_task("Activate the Preferences button and show fixture settings")
+                .submit_task(if literal && toggle {
+                    "Set checkbox \"Show grid\" in \"com.example.ActivationFixture\" to on"
+                } else if literal {
+                    "Click button \"Preferences\" in \"com.example.ActivationFixture\" to show group \"Fixture settings\""
+                } else if toggle {
+                    "Turn on Show grid in the fixture application"
+                } else {
+                    "Activate the Preferences button and show fixture settings"
+                })
                 .await
                 .unwrap();
             let (approval_id, action_id, digest) = timeout(Duration::from_secs(10), async {
@@ -15202,6 +17140,232 @@ mod tests {
                 );
                 assert_eq!(observations.load(Ordering::SeqCst), 1);
             }
+            assert_eq!(
+                task.status == TaskStatus::Succeeded,
+                case == 0,
+                "case={case}, task={task:?}"
+            );
+            assert_eq!(task.completed_count(), usize::from(case == 0));
+            assert_eq!(
+                model_calls.load(Ordering::SeqCst) == 0,
+                literal,
+                "literal={literal}, toggle={toggle}, case={case}, task={task:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn literal_native_text_uses_no_model_and_keeps_exact_approval_and_session() {
+        use sage_protocol::sage::ipc::v2 as wire;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for case in 0..9 {
+            let data = tempdir().unwrap();
+            let core = SageCore::new(
+                CoreConfig::for_test(data.path()),
+                Arc::new(UnconfiguredModelProvider),
+            )
+            .unwrap();
+            let session = Uuid::new_v4().to_string();
+            let (requests, mut rx) = tokio::sync::mpsc::channel(8);
+            core.adapters
+                .register(
+                    "native",
+                    &session,
+                    wire::ClientKind::Macos as i32,
+                    crate::execution::bridge::AdapterEndpoint {
+                        requests,
+                        cancellations: None,
+                        terminate: tokio::sync::watch::channel(false).0,
+                    },
+                    &[
+                        "application_text_entry_v1".into(),
+                        "native_readiness_v1".into(),
+                    ],
+                )
+                .await
+                .unwrap();
+            let code_digests = vec!["a".repeat(40)];
+            let target = crate::application_target::ApplicationTarget {
+                platform: "macos".into(),
+                bundle_path: "/Applications/LiteralFixture.app".into(),
+                identifier: "com.example.LiteralFixture".into(),
+                signer: "adhoc".into(),
+                code_digest: crate::application_target::ApplicationTarget::code_set_digest(
+                    &code_digests,
+                ),
+                code_digests,
+            };
+            let anchor = crate::application_target::ApplicationTextEntryAnchor {
+                binding_id: Uuid::new_v4().to_string(),
+                process_id: 42,
+                control_id: "c".repeat(64),
+                role: "text_field".into(),
+                label: "Draft".into(),
+                original_value_sha256: "b".repeat(64),
+                expected_value_sha256: "e".repeat(64),
+                selection_location: 0,
+                selection_length: 0,
+                expected_selection_location: 5,
+            };
+            let executions = Arc::new(AtomicUsize::new(0));
+            let observations = Arc::new(AtomicUsize::new(0));
+            let worker_core = Arc::clone(&core);
+            let worker_executions = Arc::clone(&executions);
+            let worker_observations = Arc::clone(&observations);
+            let worker_session = session.clone();
+            let worker = tokio::spawn(async move {
+                while let Some(request) = rx.recv().await {
+                    let payload: serde_json::Value = serde_json::from_str(&request.json).unwrap();
+                    let mut process_id = 42;
+                    let mut result_target = target.to_wire();
+                    let result = match request.operation.as_str() {
+                        "readiness" => json!({"accessibility_allowed":true}),
+                        "reference" => json!({"available":false}),
+                        "application_identity" => {
+                            assert!(
+                                ["My Editor", target.identifier.as_str()]
+                                    .contains(&payload["application"].as_str().unwrap())
+                            );
+                            json!({})
+                        }
+                        "prepare_application_text_entry" => {
+                            assert_eq!(payload["text"], "hello");
+                            assert_eq!(
+                                payload["selector"],
+                                json!({"role":"text_field","label":"Draft","automation_id":null,"browser_selector":null})
+                            );
+                            assert!(payload["prior_anchor"].is_null());
+                            json!({"text_entry_anchor":anchor})
+                        }
+                        "refresh_application_text_entry" => {
+                            assert_eq!(
+                                payload["prior_anchor"],
+                                serde_json::to_value(&anchor).unwrap()
+                            );
+                            let mut refreshed = anchor.clone();
+                            if case == 2 {
+                                refreshed.control_id = "d".repeat(64);
+                            }
+                            json!({"text_entry_anchor":refreshed})
+                        }
+                        "execute" => {
+                            assert_eq!(
+                                payload["application_text_entry_anchor"],
+                                serde_json::to_value(&anchor).unwrap()
+                            );
+                            assert_eq!(
+                                request.grant.as_ref().unwrap().worker_session,
+                                worker_session
+                            );
+                            assert_eq!(payload["action"]["application"], target.identifier);
+                            worker_executions.fetch_add(1, Ordering::SeqCst);
+                            json!({"inserted":true})
+                        }
+                        "observe_application_text_entry" => {
+                            worker_observations.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(payload["binding_id"], anchor.binding_id);
+                            if case == 4 {
+                                process_id = 43;
+                            }
+                            if case == 8 {
+                                result_target.identifier = "com.example.Other".into();
+                            }
+                            json!({"control_id":anchor.control_id, "role":if case == 7 { "text_area" } else { "text_field" },
+                                "label":anchor.label, "value_sha256":if case == 1 { "f".repeat(64) } else { anchor.expected_value_sha256.clone() },
+                                "selection_location":if case == 6 { 0 } else { 5 }, "selection_length":0,
+                                "observed_at":Utc::now().to_rfc3339()})
+                        }
+                        operation => panic!("Unexpected native text operation: {operation}"),
+                    };
+                    worker_core
+                        .adapters
+                        .complete(
+                            &worker_session,
+                            wire::AdapterResult {
+                                request_id: request.request_id,
+                                success: true,
+                                json: result.to_string(),
+                                application_target: Some(result_target),
+                                observed_process_id: process_id,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut events = core.events().subscribe();
+            let task_id = core
+                .submit_task("Type \"hello\" into text field \"Draft\" in \"My Editor\"")
+                .await
+                .unwrap();
+            let (approval_id, action_id, digest) = timeout(Duration::from_secs(10), async {
+                loop {
+                    if let CoreEventKind::ApprovalRequested {
+                        approval_id,
+                        action_id,
+                        digest,
+                        ..
+                    } = events.recv().await.unwrap().kind
+                    {
+                        break (approval_id, action_id, digest);
+                    }
+                }
+            })
+            .await
+            .expect("literal native text did not request exact approval");
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+            let (replacement, mut replacement_requests) = tokio::sync::mpsc::channel(8);
+            if case == 5 {
+                core.adapters.disconnect(&session).await;
+                core.adapters
+                    .register(
+                        "native",
+                        &Uuid::new_v4().to_string(),
+                        wire::ClientKind::Macos as i32,
+                        crate::execution::bridge::AdapterEndpoint {
+                            requests: replacement,
+                            cancellations: None,
+                            terminate: tokio::sync::watch::channel(false).0,
+                        },
+                        &["application_text_entry_v1".into()],
+                    )
+                    .await
+                    .unwrap();
+            }
+            core.resolve_approval(
+                approval_id,
+                task_id,
+                action_id,
+                &digest,
+                if case == 3 {
+                    ApprovalResolution::Denied
+                } else {
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            let task = completed(&core, task_id).await;
+            worker.abort();
+            assert!(task.intent.is_some());
+            assert_eq!(
+                executions.load(Ordering::SeqCst),
+                usize::from(![2, 3, 5].contains(&case)),
+                "case={case}, task={task:?}"
+            );
+            assert_eq!(
+                observations.load(Ordering::SeqCst),
+                usize::from(![2, 3, 5].contains(&case)),
+                "case={case}, task={task:?}"
+            );
+            assert!(
+                replacement_requests.try_recv().is_err(),
+                "text was disclosed to a replacement adapter"
+            );
             assert_eq!(
                 task.status == TaskStatus::Succeeded,
                 case == 0,
@@ -15770,6 +17934,18 @@ mod tests {
             })
         }
     }
+    async fn wait_for_run_owner_release(core: &Arc<SageCore>, task: Uuid) {
+        // A committed terminal projection can precede the final asynchronous
+        // credential checkpoint. Undo and Continue retain their owner fence.
+        timeout(Duration::from_secs(15), async {
+            while core.runtime.is_active(task) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("run owner did not settle after its saved result");
+    }
+
     async fn completed(core: &Arc<SageCore>, task: Uuid) -> Task {
         // This is a fixture liveness bound, not an operation latency target.
         // Encrypted-store startup plus concurrent filesystem tests can exceed 5s.
@@ -16456,6 +18632,296 @@ mod tests {
         let task = completed(&core, task_id).await;
         assert_eq!(task.status, TaskStatus::Answered);
         assert_eq!(*sent_payloads.lock().unwrap(), vec![payload]);
+    }
+
+    #[tokio::test]
+    async fn model_configuration_change_closes_held_release_without_calling_the_provider() {
+        let data = tempdir().unwrap();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(ExactReleaseProvider {
+                payload: br#"{"fixture":"private context"}"#.to_vec(),
+                sent_payloads: sent.clone(),
+            }),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let id = core
+            .submit_task("Explain the fixture context")
+            .await
+            .unwrap();
+        let approval = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(approval) = core
+                    .snapshot(true)
+                    .await
+                    .pending_approvals
+                    .into_iter()
+                    .find(|p| p.task_id == id)
+                {
+                    break approval;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        core.model_configuration()
+            .select(crate::model_configuration::Selection::Disabled, 0)
+            .await
+            .unwrap();
+        assert_eq!(completed(&core, id).await.status, TaskStatus::Failed);
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
+        let closed: String = core
+            .store
+            .with_connection(|db| {
+                Ok(db.query_row(
+                    "SELECT state FROM decisions WHERE id=?1",
+                    [approval.approval_id.to_string()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(closed, "cancelled");
+        assert!(
+            core.resolve_approval(
+                approval.approval_id,
+                id,
+                approval.action_id,
+                &approval.digest,
+                ApprovalResolution::Approved {
+                    native_authentication_satisfied: false
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn model_configuration_change_drops_an_inflight_model_future() {
+        let (_data, core, id, dropped) = stalled_run().await;
+        core.model_configuration()
+            .select(crate::model_configuration::Selection::Disabled, 0)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .unwrap();
+        run_exited(&core, id).await;
+        let task = core.get_task(id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(
+            task.final_outcome
+                .unwrap()
+                .contains("model connection changed")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_configuration_key_wait_does_not_block_stop() {
+        struct DelayedModelVault {
+            memory: MemorySecretStore,
+            entered: Notify,
+            released: (std::sync::Mutex<bool>, std::sync::Condvar),
+        }
+        impl SecretStore for DelayedModelVault {
+            fn get(&self, account: &str) -> CoreResult<Option<SecretBytes>> {
+                if account.starts_with("model-connection-v1/") {
+                    self.entered.notify_one();
+                    let mut released = self.released.0.lock().unwrap();
+                    while !*released {
+                        released = self.released.1.wait(released).unwrap();
+                    }
+                }
+                self.memory.get(account)
+            }
+            fn set(&self, account: &str, key: &SecretBytes) -> CoreResult<()> {
+                self.memory.set(account, key)
+            }
+            fn delete(&self, account: &str) -> CoreResult<()> {
+                self.memory.delete(account)
+            }
+        }
+        struct ReleaseOnExit(Arc<DelayedModelVault>);
+        impl Drop for ReleaseOnExit {
+            fn drop(&mut self) {
+                *self.0.released.0.lock().unwrap() = true;
+                self.0.released.1.notify_all();
+            }
+        }
+        let data = tempdir().unwrap();
+        let vault = Arc::new(DelayedModelVault {
+            memory: MemorySecretStore::default(),
+            entered: Notify::new(),
+            released: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        });
+        let _release_on_exit = ReleaseOnExit(vault.clone());
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            vault.clone(),
+        )
+        .unwrap();
+        let connection_id = Uuid::new_v4();
+        core.model_configuration()
+            .save(crate::model_configuration::SaveConnection {
+                id: connection_id,
+                expected_revision: 0,
+                name: "Slow vault fixture".into(),
+                model: "fixture-model".into(),
+                base_url: "https://example.com/v1".into(),
+                api_key: zeroize::Zeroizing::new("fixture-model-key".into()),
+                select: true,
+            })
+            .await
+            .unwrap();
+        // An explicit reconnect discards the warm credential and exercises
+        // the production lazy-load path on the next model turn.
+        core.model_configuration()
+            .select(
+                crate::model_configuration::Selection::Connection { id: connection_id },
+                1,
+            )
+            .await
+            .unwrap();
+        let id = core
+            .submit_task("Explain the slow vault fixture")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), vault.entered.notified())
+            .await
+            .unwrap();
+        timeout(
+            Duration::from_secs(1),
+            core.control_task(id, TaskStatus::Cancelled),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        run_exited(&core, id).await;
+        assert_eq!(
+            core.get_task(id).await.unwrap().status,
+            TaskStatus::Cancelled
+        );
+        assert!(
+            !*vault.released.0.lock().unwrap(),
+            "Stop settled while the accepted OS read was still blocked"
+        );
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn selected_loopback_model_answers_through_core_without_remote_data_approval() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let data = tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        core.model_configuration()
+            .save(crate::model_configuration::SaveConnection {
+                id: Uuid::new_v4(),
+                expected_revision: 0,
+                name: "Mock connection".into(),
+                model: "fixture-model".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: zeroize::Zeroizing::new("fixture-saved-key-canary".into()),
+                select: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err(),
+            "saving must not contact the service"
+        );
+        let id = core
+            .submit_task("Explain the fixture document")
+            .await
+            .unwrap();
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+                assert!(request.len() < 16 * 1024);
+            };
+            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+            assert!(headers.starts_with("POST /v1/responses HTTP/1.1\r\n"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-saved-key-canary")
+            );
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            assert!(length < 512 * 1024);
+            while request.len() - header_end < length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&request[header_end..])
+                    .contains("fixture-saved-key-canary")
+            );
+            assert_eq!(body["model"], "fixture-model");
+            assert_eq!(body["store"], false);
+            let response = serde_json::to_vec(&serde_json::json!({
+                "status":"completed", "output":[{"type":"message","content":[{"type":"output_text",
+                "text":"{\"goal\":\"Explain\",\"answer\":\"Saved connection fixture answer\",\"actions\":[]}"}]}]
+            })).unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&response).await.unwrap();
+        });
+        let task = completed(&core, id).await;
+        assert_eq!(
+            task.status,
+            TaskStatus::Answered,
+            "{:?}",
+            task.final_outcome
+        );
+        assert_eq!(
+            task.final_outcome.as_deref(),
+            Some("Saved connection fixture answer")
+        );
+        assert!(
+            !serde_json::to_string(&task)
+                .unwrap()
+                .contains("fixture-saved-key-canary")
+        );
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     struct StalledProvider {

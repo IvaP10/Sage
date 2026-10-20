@@ -23,8 +23,13 @@ pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: Risk
     matches!(
         action,
         Action::TypeText { .. }
+            | Action::InspectApplication { .. }
+            | Action::InspectBrowserPage {}
+            | Action::SearchBrowserPage { .. }
+            | Action::OpenBrowserTab { .. }
             | Action::ActivateBrowserControl { .. }
             | Action::ActivateApplicationControl { .. }
+            | Action::SetApplicationToggle { .. }
     ) || !scoped
         || risk >= RiskLevel::Destructive
 }
@@ -87,6 +92,20 @@ impl PolicyEngine {
             });
         }
 
+        if matches!(proposal.action, Action::InspectBrowserPage {}) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Consequential,
+                explanation: "Read the active paired page's visible text and controls for this task. This does not click, type, submit, navigate or grant access to other pages.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::InspectApplication { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Consequential,
+                explanation: "Read the named foreground application's visible controls for this task. The snapshot stays in this task; this does not click, type, switch apps or grant continuing observation.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
         if matches!(proposal.action, Action::TypeText { .. }) {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Consequential,
@@ -386,11 +405,29 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
             digest,
         ));
     }
-    if matches!(proposal.action, Action::OpenApplication { .. }) {
+    if let Action::OpenBrowserTab { url, .. } = &proposal.action {
         let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
         return Ok(format!(
-            "Open {}\nBundle: {}\nSigner: {}\nCode identity: {}",
+            "Open a new browser tab\nURL: {url}\nApplication: {}\nBundle: {}\nSigner: {}\nCode identity: {}\nThe browser will contact this website using its normal session. Sage verifies the new tab and address, including a redirect that only adds www. Page loading is separate.",
             target.identifier, target.bundle_path, target.signer, target.code_digest
+        ));
+    }
+    if matches!(
+        proposal.action,
+        Action::OpenApplication { .. } | Action::InspectApplication { .. }
+    ) {
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        return Ok(format!(
+            "{} {}\nBundle: {}\nSigner: {}\nCode identity: {}",
+            if matches!(proposal.action, Action::InspectApplication { .. }) {
+                "Read visible controls in"
+            } else {
+                "Open"
+            },
+            target.identifier,
+            target.bundle_path,
+            target.signer,
+            target.code_digest
         ));
     }
     if let Action::SetApplicationControl {
@@ -418,6 +455,32 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
             target.signer,
             system_fingerprint,
             control_id,
+        ));
+    }
+    if let Action::SetApplicationToggle {
+        selector, value, ..
+    } = &proposal.action
+    {
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        let anchor = crate::application_target::ApplicationToggleAnchor::from_proposal(proposal)?;
+        if proposal.target_resource != target.identifier {
+            return Err(CoreError::PermissionRequired(
+                "Native toggle resource changed".into(),
+            ));
+        }
+        return Ok(format!(
+            "Bring {} forward and set {} labeled {} to {}\nWindow: {}\nBundle: {}\nSigner: {}\nCode identity: {}\nProcess: {}\nWindow binding: {}\nControl binding: {}\nThe application handler runs once and may change data or cause external effects. A Boolean readback verifies only this control's value, not a website or service commitment.",
+            target.identifier,
+            selector.role.as_deref().unwrap_or("toggle"),
+            serde_json::to_string(&selector.label)?,
+            if *value { "on" } else { "off" },
+            serde_json::to_string(&anchor.window_title)?,
+            target.bundle_path,
+            target.signer,
+            target.code_digest,
+            anchor.process_id,
+            anchor.window_id,
+            anchor.control_id,
         ));
     }
     if let Action::ActivateApplicationControl {
@@ -479,7 +542,7 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
             ));
         }
         return Ok(format!(
-            "Enter text in the focused {} labeled {} in {}\nText: {}\nThe current field value stays on this Mac; approval binds its digest, cursor position, signed app identity and this exact text. The application may react to the change; Sage will not submit a form.",
+            "Enter text in the focused {} labeled {} in {}\nText: {}\nApproval binds the existing value's digest, cursor position, signed app identity and this exact text. The application may react to the change and cause external effects. Readback verifies the field and cursor only.",
             anchor.role.replace('_', " "),
             anchor.label,
             target.identifier,
@@ -575,6 +638,13 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
             } else {
                 "hidden"
             },
+        ));
+    }
+    if let Action::SearchBrowserPage { query, selector } = &proposal.action {
+        let destination = crate::browser_target::search_destination(proposal)?;
+        return Ok(format!(
+            "Search this page\nField: {}\nQuery: {query}\nURL: {destination}",
+            selector.label.as_deref().unwrap_or("Search")
         ));
     }
     if let Action::FollowBrowserLink { selector } = &proposal.action {

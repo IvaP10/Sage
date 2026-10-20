@@ -1,0 +1,262 @@
+{
+  "artifacts": {
+    "sage-chrome-broker-contracts-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-broker-contracts-final.log",
+      "sha256": "116f314846380591f5d174fa264fe1b07cc02bccd3eed3effcd4c7a292944fe6"
+    },
+    "sage-chrome-broker-contracts-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-broker-contracts-rerun.log",
+      "sha256": "ce5998203e1b766f21f73d9fd91a757eebc049af1ce2aefa0252006a6ab95318"
+    },
+    "sage-chrome-broker-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-broker-contracts.log",
+      "sha256": "6746fb66e05daffb08ec4c953608883ae557fc3741f75d9c01b9503d6bdcabc4"
+    },
+    "sage-chrome-browser-contract-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-browser-contract-compile.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-chrome-browser-contract.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-browser-contract.log",
+      "sha256": "519519a8ba52a6fd4ab2aa275fe1f6c1333e50805a3231f09be09366b14a5709"
+    },
+    "sage-chrome-cache-swift-build-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-cache-swift-build-rerun.log",
+      "sha256": "9b9d88cf53b9843ab326c89eb41bc830baded1e03450921323b77074ef43d947"
+    },
+    "sage-chrome-cache-swift-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-cache-swift-build.log",
+      "sha256": "6f85a1757b4622721915c8808974a457abd312d45838c1f9e3c580fae70a824b"
+    },
+    "sage-chrome-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-clippy.log",
+      "sha256": "7640b1e755dd0d1d65f78625ee3efefbbe74e6212f6cfc3be2c52d64c03a5fe3"
+    },
+    "sage-chrome-core-check-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-core-check-rerun.log",
+      "sha256": "4d778f805da83ce4db5b64ee59b44c42ac898442b895f47cc87b8c38ccba2954"
+    },
+    "sage-chrome-core-check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-core-check.log",
+      "sha256": "4f74e05b4917b8b7b5df681372a9ede6a9468fddb4e4988db71c4afec59c06be"
+    },
+    "sage-chrome-current-tcc-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-current-tcc-rerun.log",
+      "sha256": "d32047cc2f971cbfa878320f2e9c7a4add10d5de8033afd28cbc7d8ef9b31b46"
+    },
+    "sage-chrome-current-tcc.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-current-tcc.log",
+      "sha256": "b5c3bff535772d79298b31b05d42e4b914bff14ac4ef8c91165130cb8fbe9b49"
+    },
+    "sage-chrome-fmt-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-fmt-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-chrome-format.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-chrome-native-build-current.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-native-build-current.log",
+      "sha256": "9f261ced556256d9480074ce7d55171c089e56ae2dead3e7f8f5f3e6632d658d"
+    },
+    "sage-chrome-native-build-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-native-build-final.log",
+      "sha256": "97ffbad9e41e08d80c08b3c22c128e2e04f7374be4e3f892d088bd537662b301"
+    },
+    "sage-chrome-native-contracts-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-native-contracts-final.log",
+      "sha256": "56354d5fc07358f4f557a814f3aae1b570a84876b166269c069a523fa36d20d7"
+    },
+    "sage-chrome-native-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-native-contracts.log",
+      "sha256": "41f0ee4b680c2fa657dfcee69acd533b467b958bb0003e162c59cc049400ec97"
+    },
+    "sage-chrome-optimized-permission-failure.json": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-optimized-permission-failure.json",
+      "sha256": "6214e18a02c3c8975f27e80c6f081da95d93dbb38e07769560047701f5ecc747"
+    },
+    "sage-chrome-optional-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-optional-clippy.log",
+      "sha256": "f25fdee5229c56cf66bb1e571c92341ad9d6dd9fa3945e141afe4e25b716b4cd"
+    },
+    "sage-chrome-optional-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-optional-tests.log",
+      "sha256": "d347574f6828e546a581707d24ad42a81606d7cd2b498b469b392f3004e573f8"
+    },
+    "sage-chrome-package-current.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-package-current.log",
+      "sha256": "ff6188f208e5cb82abe00950b5b15f211b6d417c86b0e2747849a847dc4ac9c5"
+    },
+    "sage-chrome-package-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-package-final.log",
+      "sha256": "e6989317c225d1b419e3e1b571a2bff1ec3dfefabd65a2dc5987aca988df442b"
+    },
+    "sage-chrome-package-optimized.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-package-optimized.log",
+      "sha256": "ba4c686d6ac40fb0c3fa6121026cd2fafd0d0748d37f28a9da6ba36f339087c8"
+    },
+    "sage-chrome-package.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-package.log",
+      "sha256": "1ade63767f1d21e0b6e1d823b197a90b477cf8f85255b99193de1e75108910ec"
+    },
+    "sage-chrome-permission-failure-timing.json": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-permission-failure-timing.json",
+      "sha256": "bcb8632a1e2a83bcfb1a7b63b8cae866690f9ed13a73c6deb9a66bbcccf178b6"
+    },
+    "sage-chrome-regressions-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-regressions-final.log",
+      "sha256": "34ff0cafb708346be4e6e2f1aeb1742590a30791e1e776586604835efd8ebc71"
+    },
+    "sage-chrome-regressions.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-regressions.log",
+      "sha256": "b7e2630728029320cb4ccee7f8d3907fdb33c3f4b11901789ef10265da9c0484"
+    },
+    "sage-chrome-release-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-release-final.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "sage-chrome-release-gates.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-release-gates.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "sage-chrome-repository-check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-repository-check.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "sage-chrome-repository-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-repository-final.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "sage-chrome-signature-cache-cost-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-signature-cache-cost-final.log",
+      "sha256": "06b4aad8d9d62630dc39b6a37cb50bf8940fd0b0a3ef27852ed0623fa40d5746"
+    },
+    "sage-chrome-signature-cache-cost.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-signature-cache-cost.log",
+      "sha256": "05e302c5780037e5aca5ce35fe9eef18c978b5d50fe75fecc6848497933fb884"
+    },
+    "sage-chrome-signature-cost.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-signature-cost.log",
+      "sha256": "b75d0fc8efdb0e6faae14cd324a5d87d6453d308af5f3f24db4f28084c92af3a"
+    },
+    "sage-chrome-swift-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-swift-build.log",
+      "sha256": "5f17febb5148bfa947311c96b78aa4da2ea2994059311a74dc82d1a8143f9ee0"
+    },
+    "sage-chrome-timing-report-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-timing-report-build.log",
+      "sha256": "e4077fe9e1058e19c572765c4355f12117f236b32d350dc36320be556db981ae"
+    },
+    "sage-chrome-timing-report-current-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-timing-report-current-build.log",
+      "sha256": "8a5087592a138e5f9e5d49803f9898073611f94c300947a66cb9d84324ff4847"
+    },
+    "sage-chrome-whitespace-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-whitespace-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-chrome-workspace-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-chrome-workspace-tests.log",
+      "sha256": "93382a7690f911bbb9caf3df9453496caaedda12710b0dbcfdb1ec66237068ab"
+    },
+    "live-attempt-2026-10-19.json": {
+      "path": "/Users/ivanpadeliya/Desktop/Sage/evals/evidence/chrome-opening/live-attempt-2026-10-19.json",
+      "sha256": "aeeed90c89d86893b2f426568951d564153f5572cd8c3372e3c88cfb121772ab"
+    },
+    "sage-browser-deadline-sdk26-absolute-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-browser-deadline-sdk26-absolute-build.log",
+      "sha256": "5e5b33e787d9beeb23c470ccb2729b0c22042b08eb835c5c62b7325c041f3b06"
+    },
+    "sage-browser-deadline-native-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-opening/logs/sage-browser-deadline-native-contracts.log",
+      "sha256": "616eb7158ae053657b0615583e78bfd2031f8c9e3a7939112db5f22a218bfa18"
+    }
+  },
+  "cold_signature_component_ms": 5508.788458,
+  "current_blocker": "Chrome live tab verification failed despite Accessibility being allowed for the unchanged app. Notes fallback did not reach native dispatch because the local inference worker/model runtime is unavailable. Current source has not been installed; stable code signing is unavailable on this Mac.",
+  "full_redesign_complete": false,
+  "live_browser_verified": false,
+  "live_failed_task_ids": [
+    "8b6c933e-86c4-4ba9-b522-1164e77fa31d",
+    "7c15c15f-25a5-4c37-85e8-aa86249ab446",
+    "dc7b9bbd-8c94-4ca7-8fa1-176dc81bd5a9"
+  ],
+  "one_second_end_to_end_verified": false,
+  "open_release_gates": 22,
+  "optional_core_tests": {
+    "failed": 0,
+    "ignored": 9,
+    "passed": 506,
+    "suites": 6
+  },
+  "package": {
+    "core_sha256": "d503f6cc51efbd38ec2d3b06b599b04f2920e4f7d6c52413e65e34dbe2310502",
+    "designated_requirement": "Executable=/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app/Contents/MacOS/Sage\n# designated => cdhash H\"7d69a70168b9bfb74bf126e4e4283c77e6bfe1e9\"",
+    "launched": true,
+    "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app",
+    "ui_sha256": "a0ba4e17eec2854747a685c65b2a207e8dc6af6abeba52e503e5cb13ef408137"
+  },
+  "recorded_at_utc": "2026-10-19T05:45:41Z",
+  "schema_version": 1,
+  "scope": "chrome-opening",
+  "source_digest": "75b21062e215e298757446d08df716e3c6c563661c0ea522cacf5e1d1e0907a0",
+  "warm_signature_component_ms": [
+    26.112417,
+    25.981458,
+    25.874
+  ],
+  "workspace_tests": {
+    "failed": 0,
+    "ignored": 53,
+    "passed": 744,
+    "suites": 23
+  },
+  "last_live_attempt": {
+    "task_id": "dc7b9bbd-8c94-4ca7-8fa1-176dc81bd5a9",
+    "status": "interrupted",
+    "live_permission": "Accessibility allowed for the unchanged optimized Sage build",
+    "task_request": "open a new tab in chrome and open youtube.com",
+    "sage_result": "failed verification after one reported URL dispatch",
+    "tab_created_and_verified": false,
+    "browser_receipts": 0,
+    "browser_verification_evidence": 0,
+    "page_render_verified": false,
+    "durations_seconds": {
+      "task_start_to_approval_request": 0.724,
+      "approval_wait": 6.378,
+      "action_start_to_failure": 6.186,
+      "task_start_to_failure": 13.317
+    },
+    "verification_window_seconds": {
+      "installed_live_build": 6.0,
+      "current_uninstalled_source": 0.85
+    },
+    "current_source_live_tested": false,
+    "recorded_at_utc": "2026-10-19T05:45:41Z",
+    "notes_fallback": {
+      "request": "Open Apple Notes and write exactly: Sage live verification",
+      "result": "could not finish before opening Notes",
+      "reason": "Sage's first-party local inference worker is not yet available; no external model service or runtime is enabled",
+      "note_created_or_modified": false
+    },
+    "focused_native_control_contracts": "passed after the 0.85-second post-dispatch deadline change",
+    "current_workspace_source_digest": "561c43792668367e33aa76170cb436029a9e888d1116eb16383afcdc3f5bd693",
+    "source_verification": {
+      "sdk_26_5_full_native_build": "passed",
+      "focused_native_control_contracts": "passed",
+      "repository_platform_guard": "passed",
+      "installed_into_permission_granted_app": false,
+      "valid_code_signing_identities_available": 0
+    }
+  },
+  "current_workspace_source_digest": "561c43792668367e33aa76170cb436029a9e888d1116eb16383afcdc3f5bd693",
+  "latest_source_checks": {
+    "sdk": "macOS 26.5",
+    "full_native_build": "passed",
+    "focused_native_control_contracts": "passed",
+    "repository_platform_guard": "passed",
+    "installed_into_permission_granted_app": false,
+    "valid_code_signing_identities_available": 0
+  }
+}

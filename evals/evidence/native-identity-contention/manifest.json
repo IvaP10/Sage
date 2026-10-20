@@ -1,0 +1,189 @@
+{
+  "artifacts": {
+    "sage-identity-baseline-cache.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-identity-baseline-cache.swift",
+      "sha256": "bf1e2eec233dd75ed49839f8e43bfb2a1b4a1614e9dd6560f4ad170211b742d9"
+    },
+    "sage-identity-baseline-instrumented.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-identity-baseline-instrumented.swift",
+      "sha256": "15ef8cacfb83518b8d5a601fcbe009845f753e4328441319971030f17f2467d7"
+    },
+    "sage-identity-baseline-preparation.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-identity-baseline-preparation.swift",
+      "sha256": "1a964a863e07f7cf66e14575cfc032c745d66c4b405016da316c8bd6d7905301"
+    },
+    "sage-identity-baseline-production.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-identity-baseline-production.swift",
+      "sha256": "8598f78d6948364d2b6c90676f3be75368365d1971ca91beea1cf9c9aa53b86d"
+    },
+    "sage-identity-cache-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cache-contracts.log",
+      "sha256": "92cc9feb4e34e7d9bfac573508b853d42ad938fcbcb326afd57e0928de227cd4"
+    },
+    "sage-identity-cache-current-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cache-current-compile.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-identity-cache-native-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cache-native-build.log",
+      "sha256": "b5a274313f06b825e99eed92ab036ea44e8dfab3e3b0ddacfc8dc17c41fc55cd"
+    },
+    "sage-identity-cache-repository.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cache-repository.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "sage-identity-cache-whitespace.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cache-whitespace.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-identity-cold-baseline-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cold-baseline-compile.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-identity-cold-baseline.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cold-baseline.log",
+      "sha256": "48a2ae09fe77101340f3e63580aacf723f893fdf38648eba4f3b898f262ce593"
+    },
+    "sage-identity-cold-profile-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cold-profile-compile.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-identity-cold-profile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-cold-profile.log",
+      "sha256": "3aba5153f2def067ccbbe659b7ebca94449dbef1f141b07a691579aa9b4249b2"
+    },
+    "sage-identity-contention-baseline-compile-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-contention-baseline-compile-rerun.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-identity-contention-baseline-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-contention-baseline-compile.log",
+      "sha256": "c7c3643f33e1a2f65b32439989aa172a6f83aea66fee8ce416c64281f18a0a3b"
+    },
+    "sage-identity-contention-current-compile-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-contention-current-compile-rerun.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-identity-contention-current-compile.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-contention-current-compile.log",
+      "sha256": "c7c3643f33e1a2f65b32439989aa172a6f83aea66fee8ce416c64281f18a0a3b"
+    },
+    "sage-identity-contention-results-errors.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-contention-results-errors.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-identity-contention-results.jsonl": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/logs/sage-identity-contention-results.jsonl",
+      "sha256": "662208fa22a0c4732c69ea2c2972f21295b1dc6e553c5e185f1041be1d0ae619"
+    },
+    "sage-identity-contention.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-identity-contention.swift",
+      "sha256": "25cd80384a69522b7e0f9a10ff570f256c4745354d36286002a31b689dfd55e5"
+    },
+    "sage-identity-current-instrumented.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-identity-current-instrumented.swift",
+      "sha256": "1959bea901ba72fc0009cc6ca4fa748c67b0c34e213bc5497284661bc520b09c"
+    },
+    "sage-native-identity-cost-production.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-native-identity-cost-production.swift",
+      "sha256": "d4b1054a3fdf31bdad78e58e968b25bcecd7a13a4cc17b2ae235e264868e93cd"
+    },
+    "sage-native-identity-cost.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-native-identity-cost.swift",
+      "sha256": "5863656085940477707fe5f18654ac7d681e48dd4c45e76e2a03072f3a767764"
+    },
+    "sage-profiled-SignedApplicationIdentity.swift": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/sources/sage-profiled-SignedApplicationIdentity.swift",
+      "sha256": "6ef60a0e093a64a4657bf89caee6e3a789cd98106bd4226f6d5490fe9487c738"
+    }
+  },
+  "baseline_checkpoint": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/setup-cancellation/source-manifest.json",
+  "baseline_hash_verification": {
+    "apps/macos/Sources/SageMac/SignedApplicationIdentity.swift": {
+      "matches_prior_checkpoint": true,
+      "sha256": "8598f78d6948364d2b6c90676f3be75368365d1971ca91beea1cf9c9aa53b86d"
+    },
+    "apps/macos/Sources/SageMac/SignedBundleValidationCache.swift": {
+      "matches_prior_checkpoint": true,
+      "sha256": "bf1e2eec233dd75ed49839f8e43bfb2a1b4a1614e9dd6560f4ad170211b742d9"
+    }
+  },
+  "benchmark_modifications": "Only a timing barrier before full signature validation; old private actor extracted with visibility relaxed. First compile attempts failed on a blocking async semaphore wait, corrected before all six successful measured executions.",
+  "browser_action_performed": false,
+  "current_live_blocker": "Mac locked again after the protected Touch ID sheet remained pending; no app picker, completed grant or successful Chrome navigation observed",
+  "host": {
+    "hw.memsize": "8589934592",
+    "hw.model": "Mac15,3",
+    "machdep.cpu.brand_string": "Apple M3"
+  },
+  "live_browser_verified": false,
+  "one_second_completion_verified": false,
+  "raw_component_measurements": [
+    {
+      "browser_action_performed": false,
+      "cold_identifier": "com.google.Chrome",
+      "cold_inspection_ms": 4868.232542,
+      "ready_identifier": "com.apple.calculator",
+      "ready_lookup_ms": 4811.365709,
+      "variant": "baseline"
+    },
+    {
+      "browser_action_performed": false,
+      "cold_identifier": "com.google.Chrome",
+      "cold_inspection_ms": 5610.211583,
+      "ready_identifier": "com.apple.calculator",
+      "ready_lookup_ms": 1.448875,
+      "variant": "current"
+    },
+    {
+      "browser_action_performed": false,
+      "cold_identifier": "com.google.Chrome",
+      "cold_inspection_ms": 4695.226708,
+      "ready_identifier": "com.apple.calculator",
+      "ready_lookup_ms": 4669.828125,
+      "variant": "baseline"
+    },
+    {
+      "browser_action_performed": false,
+      "cold_identifier": "com.google.Chrome",
+      "cold_inspection_ms": 4741.507584,
+      "ready_identifier": "com.apple.calculator",
+      "ready_lookup_ms": 1.392125,
+      "variant": "current"
+    },
+    {
+      "browser_action_performed": false,
+      "cold_identifier": "com.google.Chrome",
+      "cold_inspection_ms": 4825.243625,
+      "ready_identifier": "com.apple.calculator",
+      "ready_lookup_ms": 4799.745208,
+      "variant": "baseline"
+    },
+    {
+      "browser_action_performed": false,
+      "cold_identifier": "com.google.Chrome",
+      "cold_inspection_ms": 4855.628834,
+      "ready_identifier": "com.apple.calculator",
+      "ready_lookup_ms": 2.077083,
+      "variant": "current"
+    }
+  ],
+  "recorded_at_utc": "2026-10-19T04:59:30.690048+00:00",
+  "release_gates_remaining": 22,
+  "source_manifest": {
+    "aggregate_encoding": "SHA256 of sorted compact JSON path-to-SHA256 map",
+    "aggregate_sha256": "ad5b3a6437053f461a159512e2a19db94bc04999a6b31ddcb35b4e4a6a8a7757",
+    "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-identity-contention/source-manifest.json",
+    "sha256": "46210a699dd174884c6f39620ab812dc11af386fa7602a3dfb4324c7f810f776"
+  },
+  "unchanged_live_package": {
+    "binary_sha256": {
+      "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app/Contents/Helpers/sage-core": "d503f6cc51efbd38ec2d3b06b599b04f2920e4f7d6c52413e65e34dbe2310502",
+      "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app/Contents/MacOS/Sage": "a0ba4e17eec2854747a685c65b2a207e8dc6af6abeba52e503e5cb13ef408137"
+    },
+    "contains_current_source_changes": false,
+    "designated_requirement": "cdhash H\"7d69a70168b9bfb74bf126e4e4283c77e6bfe1e9\"",
+    "packaged_source_aggregate_sha256": "75b21062e215e298757446d08df716e3c6c563661c0ea522cacf5e1d1e0907a0",
+    "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app"
+  }
+}

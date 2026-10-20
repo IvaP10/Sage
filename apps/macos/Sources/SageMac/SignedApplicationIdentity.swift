@@ -5,8 +5,27 @@ import CryptoKit
 /// Signature inspection has no authority to launch an application. Callers run
 /// the expensive validation away from the main actor, then recheck the grant.
 enum SignedApplicationIdentity {
+    private static let validationCache = SignedBundleValidationCache<Sage_Ipc_V2_ApplicationTarget>()
+
+    /// Move the first full validation off the interaction path. This only
+    /// inspects the installed browser bundle; it never opens the application.
+    static func prewarm(_ url: URL) -> Task<Void, Never> {
+        Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            _ = try? Self.inspect(url)
+        }
+    }
+
     static func inspect(_ url: URL) throws -> Sage_Ipc_V2_ApplicationTarget {
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+        return try validationCache.validated(canonical) { try inspectUncached(canonical) }
+    }
+
+    fileprivate static func cachedIdentity(_ url: URL) -> Sage_Ipc_V2_ApplicationTarget? {
+        validationCache.cachedValue(url.resolvingSymlinksInPath().standardizedFileURL)
+    }
+
+    private static func inspectUncached(_ canonical: URL) throws -> Sage_Ipc_V2_ApplicationTarget {
         guard canonical.pathExtension == "app", let bundle = Bundle(url: canonical),
               let identifier = bundle.bundleIdentifier else { throw failure("Target is not an installed application bundle") }
         var code: SecStaticCode?
@@ -81,13 +100,34 @@ enum SignedApplicationIdentity {
             throw failure("Running process code identity is unavailable")
         }
         let info = try signingInformation(staticCode)
-        guard let actualExecutable = info[kSecCodeInfoMainExecutable] as? URL,
-              actualExecutable.resolvingSymlinksInPath() == Bundle(url: URL(fileURLWithPath: target.bundlePath))?.executableURL?.resolvingSymlinksInPath(),
-              let digest = info[kSecCodeInfoUnique] as? Data,
-              target.codeDigests.contains(digest.map({ String(format: "%02x", $0) }).joined()),
-              info[kSecCodeInfoIdentifier] as? String == target.identifier,
-              try signer(info, staticCode: staticCode) == target.signer else {
+        let bundle = Bundle(url: URL(fileURLWithPath: target.bundlePath))
+        try validateProcessIdentity(
+            executable: info[kSecCodeInfoMainExecutable] as? URL,
+            digest: info[kSecCodeInfoUnique] as? Data,
+            identifier: info[kSecCodeInfoIdentifier] as? String,
+            signer: try signer(info, staticCode: staticCode),
+            installedExecutable: bundle?.executableURL,
+            applicationName: bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? target.identifier,
+            target: target
+        )
+    }
+
+    /// Called only after dynamic and installed-bundle signature validation.
+    /// A browser updater can replace the bundle while macOS keeps the old
+    /// signed executable in a code_sign_clone. It still cannot use a grant
+    /// prepared for the new bundle; explain recovery without relaxing identity.
+    static func validateProcessIdentity(
+        executable: URL?, digest: Data?, identifier: String?, signer: String,
+        installedExecutable: URL?, applicationName: String,
+        target: Sage_Ipc_V2_ApplicationTarget
+    ) throws {
+        guard identifier == target.identifier, signer == target.signer,
+              let executable, let digest, !digest.isEmpty, let installedExecutable else {
             throw failure("Running process is not the approved signed application")
+        }
+        guard executable.resolvingSymlinksInPath() == installedExecutable.resolvingSymlinksInPath(),
+              target.codeDigests.contains(digest.map({ String(format: "%02x", $0) }).joined()) else {
+            throw failure("The running copy of \(applicationName) differs from the installed app. Quit and reopen \(applicationName), then try again.")
         }
     }
 
@@ -111,4 +151,25 @@ enum SignedApplicationIdentity {
         return result
     }
     private static func failure(_ text: String) -> Error { SageClientError.protocolError(text) }
+}
+
+/// A synchronous system validation may outlive cancellation. Only one actor
+/// starts full preparations; queued cancelled requests are discarded on entry.
+/// Existing validations can be reused without waiting behind that actor.
+actor ApplicationIdentityPreparation {
+    nonisolated func inspect(_ url: URL) async throws -> Sage_Ipc_V2_ApplicationTarget {
+        try Task.checkCancellation()
+        if let target = SignedApplicationIdentity.cachedIdentity(url) {
+            try Task.checkCancellation()
+            return target
+        }
+        return try await inspectSerially(url)
+    }
+
+    private func inspectSerially(_ url: URL) throws -> Sage_Ipc_V2_ApplicationTarget {
+        try Task.checkCancellation()
+        let target = try SignedApplicationIdentity.inspect(url)
+        try Task.checkCancellation()
+        return target
+    }
 }

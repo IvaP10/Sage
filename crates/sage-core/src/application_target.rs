@@ -64,8 +64,11 @@ impl ApplicationTarget {
         target.validate()?;
         let action_matches = match &proposal.action {
             crate::domain::Action::OpenApplication { application }
+            | crate::domain::Action::InspectApplication { application }
+            | crate::domain::Action::OpenBrowserTab { application, .. }
             | crate::domain::Action::SetApplicationControl { application, .. }
             | crate::domain::Action::ActivateApplicationControl { application, .. }
+            | crate::domain::Action::SetApplicationToggle { application, .. }
             | crate::domain::Action::TypeText { application, .. } => {
                 application == &target.identifier
             }
@@ -155,6 +158,60 @@ impl ApplicationActivationAnchor {
                 })?,
         )?;
         anchor.validate(*expected_visible)?;
+        Ok(anchor)
+    }
+}
+
+/// A checkbox/switch binding is distinct from a press/visibility binding.
+/// Sharing an opaque ID across operation types never transfers authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationToggleAnchor {
+    pub binding_id: String,
+    pub process_id: u32,
+    pub window_id: String,
+    pub window_title: String,
+    pub control_id: String,
+    pub expires_at_unix_ms: i64,
+    pub before_value: bool,
+}
+
+impl ApplicationToggleAnchor {
+    pub fn validate(&self, value: bool) -> CoreResult<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        if !uuid::Uuid::parse_str(&self.binding_id)
+            .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == self.binding_id)
+            || self.process_id == 0
+            || !crate::features::valid_lower_hex_digest(&self.window_id)
+            || self.window_title.len() > 512
+            || self.window_title.chars().any(char::is_control)
+            || !crate::features::valid_lower_hex_digest(&self.control_id)
+            || self.expires_at_unix_ms <= now
+            || self.expires_at_unix_ms > now.saturating_add(125_000)
+            || self.before_value == value
+        {
+            return Err(CoreError::CapabilityRejected(
+                "Native toggle binding is invalid, expired or already satisfied".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn from_proposal(proposal: &crate::domain::ActionProposal) -> CoreResult<Self> {
+        let crate::domain::Action::SetApplicationToggle { value, .. } = &proposal.action else {
+            return Err(CoreError::InvalidAction(
+                "No native toggle was requested".into(),
+            ));
+        };
+        let anchor: Self = serde_json::from_str(
+            proposal
+                .metadata
+                .get("application_toggle_anchor")
+                .ok_or_else(|| {
+                    CoreError::CapabilityRejected("Native toggle was not prepared".into())
+                })?,
+        )?;
+        anchor.validate(*value)?;
         Ok(anchor)
     }
 }
@@ -257,6 +314,254 @@ mod native_activation_tests {
         ] {
             assert!(bad.validate(true).is_err());
         }
+    }
+
+    fn toggle_proposal() -> ActionProposal {
+        let mut proposal = proposal();
+        let anchor = ApplicationActivationAnchor::from_proposal(&proposal).unwrap();
+        let application = ApplicationTarget::from_proposal(&proposal)
+            .unwrap()
+            .identifier;
+        proposal.action = Action::SetApplicationToggle {
+            application,
+            selector: selector("checkbox", "Show grid"),
+            value: true,
+        };
+        proposal.metadata.remove("application_activation_anchor");
+        proposal.metadata.insert(
+            "application_toggle_anchor".into(),
+            serde_json::to_string(&ApplicationToggleAnchor {
+                binding_id: anchor.binding_id,
+                process_id: anchor.process_id,
+                window_id: anchor.window_id,
+                window_title: anchor.window_title,
+                control_id: anchor.control_id,
+                expires_at_unix_ms: anchor.expires_at_unix_ms,
+                before_value: false,
+            })
+            .unwrap(),
+        );
+        crate::verification::bind_required_outcome(&mut proposal).unwrap();
+        proposal
+    }
+
+    #[test]
+    fn native_toggle_bindings_reject_expiry_substitution_and_already_satisfied_values() {
+        let proposal = toggle_proposal();
+        let anchor = ApplicationToggleAnchor::from_proposal(&proposal).unwrap();
+        let encoded = serde_json::to_value(&anchor).unwrap();
+        assert!(serde_json::from_value::<ApplicationActivationAnchor>(encoded.clone()).is_err());
+        for (field, value) in [
+            (
+                "binding_id",
+                serde_json::json!(uuid::Uuid::nil().to_string()),
+            ),
+            (
+                "binding_id",
+                serde_json::json!("11111111-1111-4111-8111-11111111111A"),
+            ),
+            ("process_id", serde_json::json!(0)),
+            ("window_id", serde_json::json!("x".repeat(64))),
+            ("control_id", serde_json::json!("D".repeat(64))),
+            ("window_title", serde_json::json!("Window\nspoof")),
+            ("window_title", serde_json::json!("x".repeat(513))),
+            (
+                "expires_at_unix_ms",
+                serde_json::json!(chrono::Utc::now().timestamp_millis() - 1),
+            ),
+            (
+                "expires_at_unix_ms",
+                serde_json::json!(chrono::Utc::now().timestamp_millis() + 600_000),
+            ),
+            ("before_value", serde_json::json!(true)),
+        ] {
+            let mut bad = encoded.clone();
+            bad[field] = value;
+            assert!(
+                serde_json::from_value::<ApplicationToggleAnchor>(bad)
+                    .unwrap()
+                    .validate(true)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut with_extra = encoded;
+        with_extra["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ApplicationToggleAnchor>(with_extra).is_err());
+    }
+
+    #[test]
+    fn native_toggle_requires_negotiation_semantic_inputs_and_exact_approval() {
+        let proposal = toggle_proposal();
+        let manifest = crate::features::manifests()
+            .into_iter()
+            .find(|feature| feature.id == "set_application_toggle")
+            .unwrap();
+        assert_eq!(
+            manifest.input_schema["properties"]["application"]["maxLength"],
+            256
+        );
+        assert!(manifest.effects.contains(&"external_commitment".into()));
+        let prepared =
+            crate::contracts::PreparedAction::new(&proposal, Default::default()).unwrap();
+        assert!(
+            prepared
+                .effects
+                .contains(&crate::contracts::Effect::ControlApplication)
+        );
+        assert!(
+            prepared
+                .effects
+                .contains(&crate::contracts::Effect::ExternalCommitment)
+        );
+        assert!(
+            crate::compiler::ActionCompiler
+                .compile(proposal.clone(), &Default::default())
+                .is_err()
+        );
+        let available = crate::compiler::ExecutorAvailability {
+            native_toggle: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::compiler::ActionCompiler
+                .compile(proposal.clone(), &available)
+                .is_ok(),
+            cfg!(target_os = "macos")
+        );
+        assert!(
+            crate::compiler::ActionCompiler
+                .compile(
+                    proposal.clone(),
+                    &crate::compiler::ExecutorAvailability {
+                        accessibility: false,
+                        ..available
+                    }
+                )
+                .is_err()
+        );
+        for bad in [
+            selector("button", "Show grid"),
+            selector("radio_button", "Show grid"),
+            selector("checkbox", " Show grid"),
+            selector("switch", "Show\ngrid"),
+            selector("checkbox", ""),
+            selector("switch", &"x".repeat(161)),
+            ElementSelector {
+                browser_selector: Some("#grid".into()),
+                ..selector("checkbox", "Show grid")
+            },
+            ElementSelector {
+                automation_id: Some("grid".into()),
+                ..selector("checkbox", "Show grid")
+            },
+        ] {
+            assert!(
+                crate::features::validate(&Action::SetApplicationToggle {
+                    application: proposal.target_resource.clone(),
+                    selector: bad,
+                    value: true
+                })
+                .is_err()
+            );
+        }
+        assert!(!crate::interaction_mode::InteractionMode::Guide.permits_action(&proposal.action));
+        assert!(
+            !crate::interaction_mode::InteractionMode::Guide.permits_tool("set_application_toggle")
+        );
+        assert!(crate::policy::requires_explicit_user_approval(
+            &proposal.action,
+            true,
+            crate::policy::RiskLevel::Sensitive
+        ));
+        let preview = crate::policy::prepared_preview(&proposal).unwrap();
+        assert!(
+            preview.contains("Show grid")
+                && preview.contains("Fixture document")
+                && preview.contains("external effects")
+        );
+        let digest = crate::policy::approval_digest(&proposal).unwrap();
+        let mut changed = proposal.clone();
+        let mut anchor = ApplicationToggleAnchor::from_proposal(&changed).unwrap();
+        anchor.window_id = "d".repeat(64);
+        changed.metadata.insert(
+            "application_toggle_anchor".into(),
+            serde_json::to_string(&anchor).unwrap(),
+        );
+        assert_ne!(digest, crate::policy::approval_digest(&changed).unwrap());
+    }
+
+    #[test]
+    fn native_toggle_verification_binds_process_node_selector_and_boolean() {
+        let proposal = toggle_proposal();
+        let ExpectedOutcome::ApplicationToggleValue {
+            target,
+            process_id,
+            binding_id,
+            control_id,
+            selector,
+            value,
+        } = proposal.expected_outcome.clone()
+        else {
+            unreachable!()
+        };
+        let evidence = Evidence::ApplicationToggleValue {
+            target,
+            process_id,
+            binding_id,
+            control_id,
+            selector,
+            value,
+        };
+        let observe = |evidence| Observation {
+            observed_at: chrono::Utc::now(),
+            provenance: Provenance::external(
+                crate::domain::ProvenanceSource::OperatingSystem,
+                "fixture",
+            ),
+            summary: "Boolean UI only".into(),
+            evidence: vec![evidence],
+        };
+        crate::verification::Verifier
+            .verify(&proposal.expected_outcome, &observe(evidence.clone()))
+            .unwrap();
+        let good = serde_json::to_value(evidence).unwrap();
+        for (field, value) in [
+            ("process_id", serde_json::json!(0)),
+            ("process_id", serde_json::json!(43)),
+            (
+                "binding_id",
+                serde_json::json!(uuid::Uuid::new_v4().to_string()),
+            ),
+            ("control_id", serde_json::json!("d".repeat(64))),
+            (
+                "selector",
+                serde_json::json!({"role":"checkbox","label":"Other"}),
+            ),
+            ("value", serde_json::json!(false)),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(
+                crate::verification::Verifier
+                    .verify(
+                        &proposal.expected_outcome,
+                        &observe(serde_json::from_value(bad).unwrap())
+                    )
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut bad = good;
+        bad["target"]["identifier"] = serde_json::json!("com.example.Other");
+        assert!(
+            crate::verification::Verifier
+                .verify(
+                    &proposal.expected_outcome,
+                    &observe(serde_json::from_value(bad).unwrap())
+                )
+                .is_err()
+        );
     }
 
     #[test]

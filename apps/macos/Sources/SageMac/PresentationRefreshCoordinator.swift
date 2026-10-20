@@ -1,5 +1,20 @@
 import Foundation
 
+enum TaskPresentationInvalidation {
+    static func requiresSnapshot(kind: String, hasKnownTask: Bool) -> Bool {
+        if !hasKnownTask { return true }
+        switch kind {
+        case "task_started", "task_status_changed", "plan_generated", "action_proposed",
+             "policy_denied", "approval_resolved", "action_started", "action_succeeded",
+             "action_failed", "verification_failed", "replanning_started", "undo_changed",
+             "sandbox_terminated", "model_disconnected":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 /// One bounded refresh lane. Deltas remain immediate; a burst of invalidations
 /// produces one request and, if state changed while it was in flight, one follow-up.
 @MainActor

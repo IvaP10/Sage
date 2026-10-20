@@ -10,6 +10,18 @@ use uuid::Uuid;
 use crate::domain::{Action, ActionStatus, Task};
 
 pub(crate) const MAX_PARALLEL_READS: usize = 4;
+const ONE_GIB: u64 = 1024 * 1024 * 1024;
+
+/// Keep independent file reads responsive under memory pressure while using
+/// spare capacity when the host can safely support a wider wave. Two read
+/// slots preserve progress when one observation stalls; the fixed maximum
+/// remains four.
+pub(crate) fn parallel_read_limit(available_bytes: Option<u64>) -> usize {
+    match available_bytes {
+        Some(bytes) if bytes >= 6 * ONE_GIB => MAX_PARALLEL_READS,
+        _ => 2,
+    }
+}
 
 type ActionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -278,6 +290,17 @@ impl TimingPersistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_read_limit_tracks_available_memory_and_keeps_two_slots() {
+        assert_eq!(parallel_read_limit(None), 2);
+        assert_eq!(parallel_read_limit(Some(0)), 2);
+        assert_eq!(parallel_read_limit(Some(2 * ONE_GIB - 1)), 2);
+        assert_eq!(parallel_read_limit(Some(2 * ONE_GIB)), 2);
+        assert_eq!(parallel_read_limit(Some(6 * ONE_GIB - 1)), 2);
+        assert_eq!(parallel_read_limit(Some(6 * ONE_GIB)), 4);
+        assert_eq!(parallel_read_limit(Some(u64::MAX)), MAX_PARALLEL_READS);
+    }
 
     #[test]
     fn bounded_background_timing_writer_flushes_queued_samples() {

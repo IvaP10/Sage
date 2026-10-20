@@ -56,6 +56,8 @@ enum TaskStatus {
 }
 
 message Frame {
+  reserved 22, 23;
+  reserved "keychain_request", "keychain_result";
   uint32 protocol_version = 1;
   uint64 sequence = 2;
   oneof payload {
@@ -117,10 +119,82 @@ message UiCommand {
     UpdateIntent update_intent = 22;
     WorldModelCommand world_model_command = 23;
     PeerCommand peer_command = 24;
+    ModelConfigurationCommand model_configuration_command = 25;
   }
 }
 
 message UnlockStorage {}
+
+// Native-only, feature-negotiated model setup. Saving never contacts a service
+// or authorizes disclosure. Every generated remote turn still needs approval.
+message ModelConfigurationCommand {
+  oneof operation {
+    GetModelConfiguration get = 1;
+    SaveModelConnection save = 2;
+    SelectModelConnection select = 3;
+    RemoveModelConnection remove = 4;
+    RetryModelCredentialCleanup retry_cleanup = 5;
+  }
+}
+
+message GetModelConfiguration {
+  bool unlock_storage = 1;
+}
+
+message SaveModelConnection {
+  string connection_id = 1;
+  uint64 expected_revision = 2;
+  string name = 3;
+  string model = 4;
+  string base_url = 5;
+  // Write-only. Never returned in events, stored in history, or logged.
+  // Empty retains an existing key only for the same normalized endpoint.
+  string api_key = 6;
+  bool select = 7;
+}
+
+enum ModelSelectionKind {
+  MODEL_SELECTION_UNSPECIFIED = 0;
+  MODEL_SELECTION_DISABLED = 1;
+  MODEL_SELECTION_STARTUP = 2;
+  MODEL_SELECTION_CONNECTION = 3;
+}
+
+message SelectModelConnection {
+  uint64 expected_revision = 1;
+  ModelSelectionKind selection = 2;
+  string connection_id = 3;
+}
+
+message RemoveModelConnection {
+  uint64 expected_revision = 1;
+  string connection_id = 2;
+}
+
+message RetryModelCredentialCleanup {
+  uint64 expected_revision = 1;
+}
+
+message ModelConnectionInfo {
+  string connection_id = 1;
+  string name = 2;
+  string model = 3;
+  string base_url = 4;
+  string endpoint = 5;
+  bool removal_pending = 6;
+}
+
+message ModelConfigurationState {
+  string request_id = 1;
+  bool storage_locked = 2;
+  uint64 revision = 3;
+  ModelSelectionKind selection = 4;
+  string selected_connection_id = 5;
+  string startup_display_name = 6;
+  bool startup_available = 7;
+  repeated ModelConnectionInfo connections = 8;
+  uint32 pending_credential_cleanup = 9;
+}
 
 // Ephemeral native input, never a submission or an execution capability.
 // Monotonic revisions are scoped to the authenticated IPC connection.
@@ -165,6 +239,14 @@ message SubmitTask {
   string voice_stream_id = 6;
   bool streamed_prefix = 7;
   bool finalize_stream = 8;
+  // Native setup check: Core generates an isolated answer-only challenge.
+  // Requires setup_checks_v1. Text, folders, conversation and voice fields
+  // must be empty/default; exact provider release approval remains mandatory.
+  bool model_connection_check = 9;
+  uint64 expected_model_revision = 10;
+  // One bounded listing of one explicitly selected read-only folder.
+  // Core creates the task graph; this never invokes a model or writes files.
+  bool setup_folder_check = 11;
 }
 
 message ControlTask {
@@ -252,6 +334,7 @@ message CoreEvent {
     WorldModelState world_model_state = 25;
     PeerDiscoveryState peer_discovery_state = 26;
     PeerPairingState peer_pairing_state = 27;
+    ModelConfigurationState model_configuration_state = 28;
   }
 }
 
@@ -450,7 +533,14 @@ message BrowserTarget {
   string origin = 6;
   string url = 7;
 }
-message AdapterResult { string request_id = 1; bool success = 2; string json = 3; string error = 4; ApplicationTarget application_target = 5; uint32 observed_process_id = 6; }
+// Transport facts from the authenticated adapter, never a success verifier.
+// Unknown includes legacy replies and every observation-only operation.
+enum AdapterEffectState {
+  ADAPTER_EFFECT_STATE_UNKNOWN = 0;
+  ADAPTER_EFFECT_STATE_NOT_DISPATCHED = 1;
+  ADAPTER_EFFECT_STATE_DISPATCHED = 2;
+}
+message AdapterResult { string request_id = 1; bool success = 2; string json = 3; string error = 4; ApplicationTarget application_target = 5; uint32 observed_process_id = 6; AdapterEffectState effect_state = 7; }
 
 message AgentEvent {
   string task_id = 1;

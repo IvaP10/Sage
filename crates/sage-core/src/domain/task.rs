@@ -62,6 +62,10 @@ pub struct ActionState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_connection_check: Option<crate::setup::ModelConnectionCheck>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_folder_check: bool,
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
@@ -124,6 +128,8 @@ impl Task {
         let now = Utc::now();
         Self {
             id: Uuid::new_v4(),
+            model_connection_check: None,
+            setup_folder_check: false,
             revision: 0,
             execution_attempt: 0,
             continuation_of: None,
@@ -162,6 +168,10 @@ impl Task {
         self.control_scope_id.unwrap_or(self.id)
     }
 
+    pub fn is_setup_check(&self) -> bool {
+        self.model_connection_check.is_some() || self.setup_folder_check
+    }
+
     pub fn action_is_current(&self, id: Uuid) -> bool {
         self.intent
             .as_ref()
@@ -175,6 +185,17 @@ impl Task {
     }
 
     pub fn install_plan(&mut self, graph: ActionGraph) -> Result<(), String> {
+        if self.model_connection_check.is_some() {
+            return Err("A model connection check cannot contain actions".into());
+        }
+        if self.setup_folder_check
+            && (graph.nodes.len() != 1
+                || !matches!(&graph.nodes[0].proposal.action,
+            super::Action::ListDirectory {path,page_size:16,cursor:None}
+                if self.contract.as_ref().is_some_and(|contract| contract.resources.len()==1 && contract.resources[0].root==*path)))
+        {
+            return Err("A folder check can only list its selected folder once".into());
+        }
         graph.validate(self.id)?;
         if graph.nodes.len() > 32 {
             return Err("Workflow exceeds the 32-step run budget".into());
@@ -208,6 +229,9 @@ impl Task {
     }
 
     pub fn append_plan(&mut self, graph: ActionGraph) -> Result<(), String> {
+        if self.is_setup_check() {
+            return Err("A setup check cannot append actions".into());
+        }
         graph.validate(self.id)?;
         if graph
             .nodes
@@ -258,6 +282,9 @@ impl Task {
         &mut self,
         graph: ActionGraph,
     ) -> Result<(), String> {
+        if self.is_setup_check() {
+            return Err("A setup check cannot append actions".into());
+        }
         let new_ids = graph
             .nodes
             .iter()
@@ -332,40 +359,32 @@ impl Task {
         super::ExecutionFacts::for_task(self).all_verified()
     }
 
-    pub fn install_replan(
-        &mut self,
-        failed_action_id: Uuid,
-        graph: ActionGraph,
-    ) -> Result<(), String> {
-        graph.validate(self.id)?;
-        if graph
-            .nodes
-            .iter()
-            .any(|node| self.actions.contains_key(&node.proposal.id))
-        {
-            return Err("replan must use fresh action ids".into());
+    /// A failed prerequisite cannot be revived by a later reasoning turn.
+    /// Retain the graph/evidence, but retire its unstarted dependent cone.
+    /// Independent work and every already-dispatched state remain untouched.
+    pub(crate) fn skip_pending_dependents(&mut self, failed_action_id: Uuid) {
+        let mut blocked = BTreeSet::from([failed_action_id]);
+        loop {
+            let before = blocked.len();
+            for (id, dependencies) in &self.dependencies {
+                if self.action_is_current(*id) && !dependencies.is_disjoint(&blocked) {
+                    blocked.insert(*id);
+                }
+            }
+            if blocked.len() == before {
+                break;
+            }
         }
-        if let Some(failed) = self.actions.get_mut(&failed_action_id) {
-            failed.status = ActionStatus::Skipped;
+        blocked.remove(&failed_action_id);
+        for id in blocked {
+            if let Some(state) = self.actions.get_mut(&id)
+                && state.status == ActionStatus::Pending
+            {
+                state.status = ActionStatus::Skipped;
+                state.summary = Some("Skipped because a required earlier step failed.".into());
+            }
         }
-        self.goal = Some(graph.goal);
-        for node in graph.nodes {
-            self.dependencies
-                .insert(node.proposal.id, node.depends_on.clone());
-            self.actions.insert(
-                node.proposal.id,
-                ActionState {
-                    proposal: node.proposal,
-                    status: ActionStatus::Pending,
-                    attempts: 0,
-                    summary: None,
-                    error: None,
-                },
-            );
-        }
-        self.status = TaskStatus::Running;
         self.touch();
-        Ok(())
     }
 
     pub fn touch(&mut self) {

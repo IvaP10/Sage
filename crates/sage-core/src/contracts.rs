@@ -53,7 +53,7 @@ impl RunContract {
             data_destinations: BTreeSet::new(),
             expires_at: Utc::now() + Duration::hours(2),
             max_steps: 32,
-            max_repairs: 2,
+            max_repairs: 0,
             policy_version: POLICY_VERSION,
         }
     }
@@ -241,6 +241,7 @@ impl PreparedAction {
         proposal: &crate::domain::ActionProposal,
         input_refs: BTreeSet<Uuid>,
     ) -> CoreResult<Self> {
+        crate::plan_bindings::validate_materialized(proposal)?;
         crate::features::validate(&proposal.action)?;
         let file = |path: &PathBuf| -> CoreResult<PreparedTarget> {
             let before = proposal.metadata.get("file_precondition").ok_or_else(|| {
@@ -552,6 +553,14 @@ impl PreparedAction {
                 PreparedTarget::Network { url: url.clone() },
                 BTreeSet::from([Effect::Read, Effect::ReleaseData]),
             ),
+            Action::InspectApplication { .. } => (
+                PreparedTarget::Application {
+                    identity: crate::application_target::ApplicationTarget::from_proposal(
+                        proposal,
+                    )?,
+                },
+                BTreeSet::from([Effect::Read]),
+            ),
             Action::OpenApplication { .. } => (
                 PreparedTarget::Application {
                     identity: crate::application_target::ApplicationTarget::from_proposal(
@@ -559,6 +568,18 @@ impl PreparedAction {
                     )?,
                 },
                 BTreeSet::from([Effect::ControlApplication]),
+            ),
+            Action::OpenBrowserTab { .. } => (
+                PreparedTarget::Application {
+                    identity: crate::application_target::ApplicationTarget::from_proposal(
+                        proposal,
+                    )?,
+                },
+                BTreeSet::from([
+                    Effect::ControlApplication,
+                    Effect::ReleaseData,
+                    Effect::ExternalCommitment,
+                ]),
             ),
             Action::SetApplicationControl { .. } => (
                 PreparedTarget::Application {
@@ -568,6 +589,20 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::ControlApplication]),
             ),
+            Action::SetApplicationToggle { .. } => {
+                crate::application_target::ApplicationToggleAnchor::from_proposal(proposal)?;
+                let identity =
+                    crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+                if proposal.target_resource != identity.identifier {
+                    return Err(CoreError::CapabilityRejected(
+                        "Native toggle resource changed".into(),
+                    ));
+                }
+                (
+                    PreparedTarget::Application { identity },
+                    BTreeSet::from([Effect::ControlApplication, Effect::ExternalCommitment]),
+                )
+            }
             Action::ActivateApplicationControl { .. } => {
                 crate::application_target::ApplicationActivationAnchor::from_proposal(proposal)?;
                 let identity =
@@ -588,9 +623,29 @@ impl PreparedAction {
                         proposal,
                     )?,
                 },
-                BTreeSet::from([Effect::ControlApplication]),
+                BTreeSet::from([Effect::ControlApplication, Effect::ExternalCommitment]),
             ),
+            Action::InspectBrowserPage {} => {
+                let document: crate::browser_target::BrowserTarget = serde_json::from_str(
+                    proposal.metadata.get("browser_target").ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Browser inspection identity is missing".into(),
+                        )
+                    })?,
+                )?;
+                document.validate()?;
+                if proposal.target_resource != document.origin {
+                    return Err(CoreError::CapabilityRejected(
+                        "Browser inspection differs from its prepared origin".into(),
+                    ));
+                }
+                (
+                    PreparedTarget::Browser { document },
+                    BTreeSet::from([Effect::Read]),
+                )
+            }
             Action::NavigateUrl { .. }
+            | Action::SearchBrowserPage { .. }
             | Action::FollowBrowserLink { .. }
             | Action::ActivateBrowserControl { .. }
             | Action::SetBrowserControl { .. }
@@ -611,6 +666,7 @@ impl PreparedAction {
                 if matches!(
                     &proposal.action,
                     Action::SetBrowserControl { .. }
+                        | Action::SearchBrowserPage { .. }
                         | Action::FillBrowserField { .. }
                         | Action::SelectBrowserOption { .. }
                         | Action::FollowBrowserLink { .. }
@@ -626,7 +682,9 @@ impl PreparedAction {
                     PreparedTarget::Browser { document },
                     if matches!(
                         &proposal.action,
-                        Action::NavigateUrl { .. } | Action::FollowBrowserLink { .. }
+                        Action::NavigateUrl { .. }
+                            | Action::FollowBrowserLink { .. }
+                            | Action::SearchBrowserPage { .. }
                     ) {
                         BTreeSet::from([Effect::ExternalCommitment, Effect::ReleaseData])
                     } else {

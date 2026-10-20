@@ -146,6 +146,19 @@ async function handle(request, replyPort, record, usedGrants) {
         throw Error("Browser document or active tab changed during link preparation");
       response.data = { ...resolved, browser_target: targetAfter };
     }
+    else if (request.operation === "prepare_search") {
+      if (!sameTarget(target, payload.browser_target)) throw Error("Paired document changed before search preparation");
+      const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      checkAlive();
+      if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired page must be active to prepare a search");
+      const resolved = await dom(target, "resolve_search", payload);
+      checkAlive();
+      const after = await binding();
+      const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (!sameTarget(target, after) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+        throw Error("The paired document changed during search preparation");
+      response.data = { ...resolved, browser_target: after };
+    }
     else if (request.operation === "prepare_scroll") {
       if (!sameTarget(target, payload.browser_target)) throw Error("Paired document changed before scroll preparation");
       const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -248,15 +261,16 @@ async function handle(request, replyPort, record, usedGrants) {
       const action = payload.action || {}, grant = payload.capability || {};
       if (!sameTarget(target, payload.browser_target)) throw Error("Approved browser target is stale; prepare the action again");
       for (const [id, expiry] of usedGrants) if (expiry <= Date.now()) usedGrants.delete(id);
-      const requiredOperations = action.type === "navigate_url"
+      const requiredOperations = action.type === "inspect_browser_page" ? ["observe"] : action.type === "navigate_url"
         ? ["network", "control"]
-        : action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "follow_browser_link" || action.type === "scroll_browser_page" || action.type === "activate_browser_control"
+        : action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "follow_browser_link" || action.type === "scroll_browser_page" || action.type === "activate_browser_control" || action.type === "search_browser_page"
           ? ["observe", "control", "network"]
           : [];
       if (grant.domain !== "browser" || grant.policy_version !== 2 || grant.remaining_uses !== 0 || grant.revoked || !grant.id
         || !Number.isFinite(Date.parse(grant.expires_at)) || Date.parse(grant.expires_at) <= Date.now()
         || grant.resource?.kind !== "browser_origin" || grant.resource.origin !== target.origin || usedGrants.has(grant.id)
-        || requiredOperations.length === 0 || requiredOperations.some(operation => !grant.operations?.includes(operation)))
+        || requiredOperations.length === 0 || requiredOperations.some(operation => !grant.operations?.includes(operation))
+        || (action.type === "inspect_browser_page" && grant.operations?.length !== 1))
         throw Error("Browser capability does not match this session");
       let destination;
       let preparedLinkUrl;
@@ -265,13 +279,23 @@ async function handle(request, replyPort, record, usedGrants) {
         if (destination.origin !== target.origin || !["http:", "https:"].includes(destination.protocol) || destination.username || destination.password)
           throw Error("Pair a tab on the destination origin before navigating");
         if (action.new_tab) throw Error("Open and pair the new tab first");
+      } else if (action.type === "search_browser_page") {
+        destination = new URL(payload.browser_search_url);
+        if (destination.origin !== target.origin || !["http:", "https:"].includes(destination.protocol)
+          || destination.username || destination.password || destination.hash || destination.href.length > 4096)
+          throw Error("The prepared search destination is invalid");
+        const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        checkAlive();
+        if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired search page is no longer active");
+        const current = await dom(target, "resolve_search", { selector: action.selector, query: action.query });
+        if (current.url !== destination.href) throw Error("The search form changed after approval");
       } else if (action.type === "follow_browser_link") {
         preparedLinkUrl = new URL(payload.browser_link_url);
         if (preparedLinkUrl.href.length > 4096 || preparedLinkUrl.origin !== target.origin || !["http:", "https:"].includes(preparedLinkUrl.protocol)
           || preparedLinkUrl.username || preparedLinkUrl.password || preparedLinkUrl.search || preparedLinkUrl.hash
           || preparedLinkUrl.href === target.url)
           throw Error("Prepared link differs from the approved same-origin destination");
-      } else if (action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "activate_browser_control") {
+      } else if (action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "activate_browser_control" || action.type === "inspect_browser_page") {
         const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         checkAlive();
         if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired tab must be active before changing a control");
@@ -279,8 +303,20 @@ async function handle(request, replyPort, record, usedGrants) {
       usedGrants.set(grant.id, Date.parse(grant.expires_at));
       if (!sameTarget(await binding(), target)) throw Error("Browser target changed before dispatch");
       checkAlive();
-      dispatched = true;
-      if (action.type === "activate_browser_control") {
+      dispatched = action.type !== "inspect_browser_page";
+      if (action.type === "inspect_browser_page") {
+        const reference = await dom(target, "reference", { include_page_text: true, reference_kind: "page" });
+        const discovered = await dom(target, "discover", {});
+        checkAlive();
+        const targetAfter = await binding();
+        const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+          throw Error("The paired document changed during inspection");
+        const observation = { ...reference, visible_controls: discovered.controls, truncated: discovered.truncated };
+        if (new TextEncoder().encode(JSON.stringify(observation)).length > 32768)
+          throw Error("The paired page snapshot exceeds its 32 KiB bound");
+        response.data = { observation, browser_target: targetAfter };
+      } else if (action.type === "activate_browser_control") {
         const activated = await dom(target, "activate_control", { action, activation_anchor: payload.browser_activation_anchor });
         checkAlive();
         const targetAfter = await binding();
@@ -288,7 +324,7 @@ async function handle(request, replyPort, record, usedGrants) {
         if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
           throw Error("Browser document or active tab changed after control activation; website effects are unverified");
         response.data = { ...activated, browser_target: targetAfter };
-      } else if (action.type === "navigate_url") {
+      } else if (action.type === "navigate_url" || action.type === "search_browser_page") {
         await chrome.tabs.update(target.tab_id, { url: destination.href });
         checkAlive();
         const resultTarget = await waitForNavigation(target.tab_id, destination.href, target, checkAlive);
@@ -333,6 +369,7 @@ async function handle(request, replyPort, record, usedGrants) {
     checkAlive();
     response.success = true;
   } catch (error) { response.error = String(error.message || error).slice(0, 4000); }
+  if (request.operation === "execute") response.effect_state = dispatched ? "dispatched" : "not_dispatched";
   if (replyPort === port) replyPort.postMessage(response);
 }
 
@@ -651,9 +688,23 @@ export async function pageOperation(origin, operation, payload) {
       globalThis[guidanceKey] = { cleanup, validate: update };
       return { status: "shown", target_label: label, target_role: role, expires_in_ms: 12_000, coordinate_space: "browser_viewport_css_pixels" };
     };
+    // Filter by a fixed semantic role before imposing the inspection bound.
+    // A large page with many links must not make its one search field unusable.
+    const roleQuery = role => ({
+      textbox: 'input,textarea,[role="textbox"],[contenteditable="true"]',
+      searchbox: 'input,[role="searchbox"]',
+      combobox: 'input,select,[role="combobox"]',
+      button: 'button,input[type="submit"],input[type="button"],input[type="reset"],input[type="image"],[role="button"]',
+      link: 'a,[role="link"]',
+      checkbox: 'input[type="checkbox"],[role="checkbox"]',
+      radio: 'input[type="radio"],[role="radio"]',
+      switch: '[role="switch"]',
+      tab: '[role="tab"]',
+      menuitem: '[role="menuitem"]',
+    })[String(role || "").toLowerCase()] || 'button,input,textarea,a,select,dialog,h1,h2,h3,h4,h5,h6,[role],[contenteditable="true"]';
     const candidates = selector => {
       if (!selector || !Object.values(selector).some(v => typeof v === "string" && v.length)) throw Error("Explicit selector required");
-      const source = selector.browser_selector ? document.querySelectorAll(selector.browser_selector) : document.querySelectorAll('button,input,textarea,a,select,[role],[contenteditable="true"]');
+      const source = selector.browser_selector ? document.querySelectorAll(selector.browser_selector) : document.querySelectorAll(roleQuery(selector.role));
       if (source.length > 500) throw Error("Selector is too broad");
       return [...source].filter(e => {
         if (!visible(e) || !safe(e)) return false;
@@ -677,7 +728,7 @@ export async function pageOperation(origin, operation, payload) {
     };
     const visibilityRoles = ["button", "tab", "menuitem", "dialog", "alert", "status", "heading", "region", "listbox", "combobox", "checkbox", "switch", "radio", "link", "textbox", "searchbox", "slider", "tooltip"];
     const semanticMatches = selector => {
-      const source = document.querySelectorAll("button,input,textarea,a,select,dialog,h1,h2,h3,h4,h5,h6,[role],[contenteditable='true']");
+      const source = document.querySelectorAll(roleQuery(selector.role));
       if (source.length > 500) throw Error("The page has too many semantic elements to bind a unique control");
       return [...source].filter(element => safe(element) && guidanceVisible(element)
         && element.isConnected !== false && roleFor(element) === selector.role && labelFor(element, selector.role) === selector.label);
@@ -869,12 +920,41 @@ export async function pageOperation(origin, operation, payload) {
       if (after !== wanted) throw Error("Browser control did not reach the approved state");
       return { value: after, changed: before !== after };
     }
+    if (operation === "resolve_search") {
+      const selector = semanticSelector(payload.selector, ["textbox", "searchbox", "combobox"]);
+      const query = payload.query;
+      if (typeof query !== "string" || !query.trim() || new TextEncoder().encode(query).length > 4096)
+        throw Error("Specify one bounded search query");
+      const matches = candidates(selector);
+      if (matches.length !== 1) throw Error("Exactly one visible search field must match the approved label");
+      const field = matches[0];
+      if (field.disabled || field.readOnly || field.getAttribute("aria-disabled") === "true"
+        || !["input", "textarea"].includes(field.tagName.toLowerCase()))
+        throw Error("The search field is disabled or unsupported");
+      const type = (field.getAttribute("type") || "text").toLowerCase();
+      if (field.tagName.toLowerCase() === "input" && !["text", "search", "email", "url", "tel"].includes(type))
+        throw Error("The search field is not a supported text input");
+      const form = field.form;
+      const key = field.getAttribute("name") || "";
+      if (!form || String(form.method || "get").toLowerCase() !== "get"
+        || !["", "_self"].includes(form.target || "")
+        || !key.trim() || new TextEncoder().encode(key).length > 128 || /[\u0000-\u001f\u007f]/.test(key))
+        throw Error("This field is not a supported same-page GET search form");
+      const destination = new URL(form.action || location.href, location.href);
+      if (destination.origin !== origin || !["http:", "https:"].includes(destination.protocol)
+        || destination.username || destination.password || destination.hash)
+        throw Error("The search form must use the current paired origin");
+      // Serialize only the explicitly requested query, never hidden form values.
+      destination.searchParams.set(key, query);
+      if (destination.href.length > 4096) throw Error("The search URL exceeds its limit");
+      return { url: destination.href, query_key: key };
+    }
     if (operation === "set_text") {
       const selector = payload.selector || {};
       const role = String(selector.role || "").toLowerCase();
       const wanted = payload.text;
-      if (!["textbox", "searchbox"].includes(role) || typeof wanted !== "string" || new TextEncoder().encode(wanted).length > 4096)
-        throw Error("Only bounded text may be entered into a textbox or searchbox");
+      if (!["textbox", "searchbox", "combobox"].includes(role) || typeof wanted !== "string" || new TextEncoder().encode(wanted).length > 4096)
+        throw Error("Only bounded text may be entered into a text field or editable combobox");
       const matches = candidates(selector);
       if (matches.length !== 1) throw Error("Browser field selector must identify exactly one visible field");
       const element = matches[0];
@@ -979,7 +1059,7 @@ export async function pageOperation(origin, operation, payload) {
       if (condition.kind === "browser_field_value") {
         const selector = condition.selector || {};
         const role = String(selector.role || "").toLowerCase();
-        if (!["textbox", "searchbox"].includes(role)) throw Error("Unsupported browser field readback type");
+        if (!["textbox", "searchbox", "combobox"].includes(role)) throw Error("Unsupported browser field readback type");
         const matches = candidates(selector);
         if (matches.length !== 1 || roleFor(matches[0]).toLowerCase() !== role)
           throw Error("Browser field readback did not identify one supported field");

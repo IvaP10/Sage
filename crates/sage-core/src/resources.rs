@@ -372,14 +372,19 @@ fn target_resource(action: &Action) -> String {
         }
         Action::DownloadFile { destination, .. } => destination.to_string_lossy().into_owned(),
         Action::OpenApplication { application }
+        | Action::InspectApplication { application }
+        | Action::OpenBrowserTab { application, .. }
         | Action::SetApplicationControl { application, .. }
         | Action::ActivateApplicationControl { application, .. }
+        | Action::SetApplicationToggle { application, .. }
         | Action::CloseApplication { application }
         | Action::ClickElement { application, .. }
         | Action::TypeText { application, .. }
         | Action::PressShortcut { application, .. }
         | Action::SendMessage { application, .. } => application.clone(),
         Action::NavigateUrl { url, .. } => url.clone(),
+        Action::InspectBrowserPage {} => "paired browser page".into(),
+        Action::SearchBrowserPage { .. } => "paired browser search".into(),
         Action::SetBrowserControl { .. }
         | Action::FillBrowserField { .. }
         | Action::SelectBrowserOption { .. }

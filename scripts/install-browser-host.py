@@ -1,31 +1,28 @@
 #!/usr/bin/env python3
-"""Register Sage's native messaging host for one explicitly selected extension."""
+"""Developer CLI for the same compiled browser registration used by Sage setup."""
 import argparse
-import json
 from pathlib import Path
 import platform
-import re
+import subprocess
 
-parser = argparse.ArgumentParser()
-parser.add_argument("extension_id", help="ID shown by Chrome/Edge for the loaded Sage companion")
-parser.add_argument("--executable", type=Path, required=True)
-args = parser.parse_args()
-if not re.fullmatch(r"[a-p]{32}", args.extension_id):
-    parser.error("Expected the 32-letter extension ID")
-executable = args.executable.resolve(strict=True)
-if platform.system() == "Darwin":
-    data = Path.home() / "Library/Application Support/Sage"
-    roots = [Path.home() / "Library/Application Support" / name / "NativeMessagingHosts" for name in ["Google/Chrome", "Microsoft Edge", "BraveSoftware/Brave-Browser"]]
-else:
-    parser.error("This installer supports macOS only")
-data.mkdir(parents=True, exist_ok=True)
-manifest = {"name": "com.ivanpadeliya.sage.browser", "description": "Sage local browser adapter", "path": str(executable), "type": "stdio", "allowed_origins": [f"chrome-extension://{args.extension_id}/"]}
-host = data / "browser-host.json"
-host.write_text(json.dumps(manifest, indent=2) + "\n")
-host.chmod(0o600)
-for root in roots:
-    root.mkdir(parents=True, exist_ok=True)
-    destination = root / "com.ivanpadeliya.sage.browser.json"
-    destination.write_text(host.read_text())
-    destination.chmod(0o600)
-print("Registered the selected extension. Open Sage, then click its browser companion on the tab to pair.")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("extension_id", help="Exact ID shown for the installed Sage Browser Companion")
+    parser.add_argument("--executable", type=Path, required=True, help="Packaged sage-browser-worker")
+    parser.add_argument("--data-dir", type=Path, required=True, help="Exact profile shown by the running Sage app")
+    parser.add_argument("--browser", choices=["chrome", "edge", "brave"], default="chrome")
+    args = parser.parse_args()
+    if platform.system() != "Darwin":
+        parser.error("This installer supports macOS only")
+    try:
+        executable = args.executable.resolve(strict=True)
+        result = subprocess.run([str(executable), "--register", "--data-dir", str(args.data_dir),
+                                 "--extension-id", args.extension_id, "--browser", args.browser], check=False)
+    except OSError as error:
+        parser.error(str(error))
+    raise SystemExit(result.returncode)
+
+
+if __name__ == "__main__":
+    main()

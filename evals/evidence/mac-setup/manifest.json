@@ -1,0 +1,95 @@
+{
+  "artifacts": {
+    "sage-setup-check-all.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-check-all.log",
+      "sha256": "5b1ab0fbc63be9c4016f53dd9d2c3985531565fedfad56fce8b4facff3694085"
+    },
+    "sage-setup-clippy-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-clippy-rerun.log",
+      "sha256": "460d2f86582e918546662fce0b92057df5eb17e94fd8f08b5142f10f2c579450"
+    },
+    "sage-setup-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-clippy.log",
+      "sha256": "3769e936dedc52fcbd0090df5d1f90e6691977fcebe2a6a3166971174a8f1711"
+    },
+    "sage-setup-core-check-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-core-check-rerun.log",
+      "sha256": "2e5711e303251ac0c6fac203889faa076c986b8364d2c39640ce42b5d3afe933"
+    },
+    "sage-setup-core-check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-core-check.log",
+      "sha256": "63ef3d248e5b78cda766a1346e088548797ecb3ba137f9e5c23e07c87963758b"
+    },
+    "sage-setup-core-tests-expanded-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-core-tests-expanded-rerun.log",
+      "sha256": "2090077b05b50e963cc85d70e41306b0cca1d84a59a4445ab8511b004211d91b"
+    },
+    "sage-setup-core-tests-expanded.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-core-tests-expanded.log",
+      "sha256": "0043007a538497036c60efa0c90ad663502ac54d1e3d0e48a43195d962e37ab2"
+    },
+    "sage-setup-core-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-core-tests.log",
+      "sha256": "bfc4227feb7eff0641077a2b13e0796472696e646858f139dbe41fc0250ab0d7"
+    },
+    "sage-setup-generate.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-generate.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-setup-native-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-native-build.log",
+      "sha256": "b7bface4b9b82fdddc2c37dba5f70cb248d4e8966db1bdb39d2104b5b6c1f91a"
+    },
+    "sage-setup-native-contracts-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-native-contracts-final.log",
+      "sha256": "c7cd9335afda56361fe21be37a93feaf7d00b26a30e06d8a0939670c78181cb0"
+    },
+    "sage-setup-native-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-native-contracts.log",
+      "sha256": "84e42a93c083d180f1b909714231fc46ccd85994731bb9841c1543ed28474d7d"
+    },
+    "sage-setup-optional-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-optional-tests.log",
+      "sha256": "187f8d7e54391aa0908c10fdb236cce9413457ad976b8e43ddc70477870e94db"
+    },
+    "sage-setup-package.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-package.log",
+      "sha256": "c55c4366f0e010210eca1b89ec699aa7babd7a1be9ecad3e8a0de4222d3bb62e"
+    },
+    "sage-setup-permission-exact-app.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-permission-exact-app.log",
+      "sha256": "bd8c5b3e967f12f5e631d1f35386662e86abf8b818e3a32d59bd2bc865fcc4ed"
+    },
+    "sage-setup-ui-observation-sample.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-ui-observation-sample.log",
+      "sha256": "a35437de010bc8b8fc1feb2bda1b544e21d5fc85c4b116d6f3c8454056e249b1"
+    },
+    "sage-setup-ui-observation.sample.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-ui-observation.sample.txt",
+      "sha256": "c6a70d644028bddddceef2586a742da6257c40a56bf506101b0e085f03bf71ad"
+    },
+    "sage-setup-workspace-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/mac-setup/logs/sage-setup-workspace-tests.log",
+      "sha256": "ce464aa7d185139f7a9b7d48e5d08a350ce2d6ba834437f06a922c3f60f9ad98"
+    }
+  },
+  "full_redesign_complete": false,
+  "open_release_gates": 22,
+  "optional_core_tests": {
+    "failed": 0,
+    "ignored": 9,
+    "passed": 503,
+    "suites": 5
+  },
+  "qualification": "partial; native, voice, model-service and reconnect cancellation acceptance remain open",
+  "recorded_at_utc": "2026-10-19T04:04:41.995237+00:00",
+  "schema_version": 1,
+  "scope": "mac-setup",
+  "source_digest": "75b21062e215e298757446d08df716e3c6c563661c0ea522cacf5e1d1e0907a0",
+  "workspace_tests": {
+    "failed": 0,
+    "ignored": 53,
+    "passed": 741,
+    "suites": 22
+  }
+}

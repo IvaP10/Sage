@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "scope": "macos-task-completion-and-terminal-failure-toast-current-validation",
+  "recorded_at_utc": "2026-10-19T15:02:18Z",
+  "source_digest": "f8620b1201b5d43fbd5e095ddc08ec561a8595665036fd0fb6b0e73b0b800573",
+  "results": {
+    "workspace_tests": {
+      "command": "scripts/with-build-cache.sh cargo test --workspace --all-targets",
+      "suites": 23,
+      "passed": 752,
+      "failed": 0,
+      "ignored": 53
+    },
+    "native_contracts": {
+      "command": "./scripts/test-native-control.sh",
+      "outcome": "passed",
+      "includes": [
+        "privacy-safe completion and terminal task-failure notification smoke",
+        "theme contrast",
+        "browser URL contracts",
+        "permission, dictation, cancellation and native control contracts"
+      ]
+    },
+    "macos_product_build": {
+      "command": "./scripts/with-build-cache.sh swift build --package-path apps/macos --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk --build-system native -c debug --product SageMac",
+      "outcome": "passed"
+    },
+    "swift_package_tests": {
+      "command": "scripts/with-build-cache.sh swift test --package-path apps/macos --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk --build-system native",
+      "outcome": "unavailable",
+      "reason": "The active Command Line Tools SDK does not provide XCTest; no full Xcode installation is present."
+    },
+    "notification_xctest_source": {
+      "command": "swiftc -parse apps/macos/Tests/SageMacTests/NotificationPresentationTests.swift",
+      "outcome": "passed_syntax_only"
+    },
+    "repository_checks": {
+      "format": "passed",
+      "diff_check": "passed",
+      "macos_only_and_credential_guard": "passed",
+      "release_gate_definitions": "valid_with_22_open_gates"
+    }
+  },
+  "live_acceptance": "not performed: the Mac is locked in the current computer-use snapshot; the checked QA cache contains only Sage Controls Fixture.app, no current Sage bundle is packaged or installed, and security find-identity reports zero valid code-signing identities",
+  "artifacts": [
+    {
+      "label": "full workspace tests",
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/full-workspace-2026-10-19.log",
+      "sha256": "313dcb76b59acbbd272b76c33292c720b346139e95534a378b7531d8be6fdca8"
+    },
+    {
+      "label": "native contracts including notifications",
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-contracts-2026-10-19-notifications-final.log",
+      "sha256": "f5f5fcdbbf64aa3c6264819895f73f5295bf0a18e4e5b1c66e3bbe7348b02840"
+    },
+    {
+      "label": "macOS product build",
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/sage-macos-build-2026-10-19-notifications-final.log",
+      "sha256": "68bbf1a005041336cb82178545dd91880ecc79e208ea5aea8fefb47da4c84395"
+    },
+    {
+      "label": "Swift package tests unavailable on active toolchain",
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/sage-macos-swift-tests-2026-10-19.log",
+      "sha256": "6557110d9ebaac2b3ba46cc59535f0cb40b386e1118b3c33574173306c1c868c"
+    }
+  ]
+}

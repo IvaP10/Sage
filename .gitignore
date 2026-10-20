@@ -4,6 +4,7 @@
 
 # Rust
 /target
+/.build/
 
 # Swift Package Manager / Xcode
 /apps/macos/.build

@@ -1,0 +1,267 @@
+{
+  "artifacts": {
+    "check-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/check-rerun.log",
+      "sha256": "201b3f25233d9fa932b8f98f50b6f91280a35265656ee9f70bed69c771782edf"
+    },
+    "check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/check.log",
+      "sha256": "4358832fe3d3ebee5c5912e5dce984de919267652dfdea96192d8d7de718387b"
+    },
+    "clippy-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/clippy-final.log",
+      "sha256": "2985a736ddba2dc97ec64f9036290342894b49b0e5cb03daad5bb77acd21da8c"
+    },
+    "clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/clippy.log",
+      "sha256": "7cf92748dafe511f8c78c8c7770dd19df60121b7b2d9bb457aaa4e3211278f9e"
+    },
+    "cmd-n-after-fix.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/cmd-n-after-fix.ax.txt",
+      "sha256": "3400101a9d08e5d97509f6521dee3fe68c589dca2f4ef964016d407ecc9c463f"
+    },
+    "cmd-n-opened-extra-window-before-fix.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/cmd-n-opened-extra-window-before-fix.ax.txt",
+      "sha256": "0de53986d1398208e3a6d10c00861880e306801657c418a7ae3ef688c8ccc42a"
+    },
+    "core-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/core-tests.log",
+      "sha256": "87d7d29c1a122a18b72fac7f89ff232d8fcb41cdaed5083a6688b44f1a0a7512"
+    },
+    "diff-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/diff-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "diff.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/diff.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "file-menu-after-fix.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/file-menu-after-fix.ax.txt",
+      "sha256": "0181f19a476afc7a0032ffc25303e78b8e34e392c7e7549ce347f9fb7bc7f8ba"
+    },
+    "final-home.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/final-home.ax.txt",
+      "sha256": "af3e1f61a614ef4215be3ffe3011ded56ac89975612ad2e21dd1bd681b9e80a2"
+    },
+    "final-home.png": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/final-home.png",
+      "sha256": "cab660ff5ca3acb60d34d01dad4e707f3a8ecc3402d274c4b4018f5efbb22d15"
+    },
+    "fmt-check-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/fmt-check-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "fmt-check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/fmt-check.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "format.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/format.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "local-model-editor-after-shortcut-fix.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/local-model-editor-after-shortcut-fix.ax.txt",
+      "sha256": "45e16c67975b686a8c22276d4c9ff18e2eea5b2915db5de47f5b56c3fc8c937d"
+    },
+    "local-model-editor.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/local-model-editor.ax.txt",
+      "sha256": "45e16c67975b686a8c22276d4c9ff18e2eea5b2915db5de47f5b56c3fc8c937d"
+    },
+    "local-model-editor.png": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/local-model-editor.png",
+      "sha256": "03fb6c91dfdd7d375b22966b814fb86af63ca2a13a5fa4eced599db29b05709e"
+    },
+    "local-settings.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/local-settings.ax.txt",
+      "sha256": "9c6936a80cbe096626dcc19f443bb4872694d229e0fed319cd94f729545d8a56"
+    },
+    "native-contracts-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/native-contracts-final.log",
+      "sha256": "cb8626b3ee4603b1b957b6f6d9fb3a0cbee4eec3ea7994a9991ebb6aaa1c076c"
+    },
+    "native-tests-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/native-tests-final.log",
+      "sha256": "8ae93bdda08e51d5c467e4a17350892427642e62db63aadb603498c3ce5a5893"
+    },
+    "native-tests-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/native-tests-rerun.log",
+      "sha256": "f002c71443809f8783e9427c9e2e754d618f3cb5ae98a3ea9c72ceb5bd5f743c"
+    },
+    "native-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/native-tests.log",
+      "sha256": "501c25e634240f00cf02dfaafc1d33e287941967379276f162ce5bebf6963c29"
+    },
+    "optional-clippy-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/optional-clippy-final.log",
+      "sha256": "38f50bbfbb1db3d4bea06a38f8ef98385a4f6caaba99979e056cd5b170afc68a"
+    },
+    "optional-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/optional-clippy.log",
+      "sha256": "9ecfb90e716feaac53b4a4a94b443c1bfc01a7daf5216f2a35ec401c0bc0f704"
+    },
+    "optional-tests-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/optional-tests-final.log",
+      "sha256": "d6dcfec65d3dae924bd15ed1efc78502f1811a09a4e288fc485fbd1570014a12"
+    },
+    "optional-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/optional-tests.log",
+      "sha256": "6ca25ca51fb7274000ac8c07c7f20d6a80735a67b1221bb323556e8fee817706"
+    },
+    "package-shortcut-fix.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/package-shortcut-fix.log",
+      "sha256": "1909c6493192537b51e6590ca7fd378fdf96ae214e16fc23020bb69d52bba2ed"
+    },
+    "package.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/package.log",
+      "sha256": "07a331cbf784eaee7243301f3bb639a56b536fc116b1919a53ed37df06233f74"
+    },
+    "release-gates-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/release-gates-final.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "release-gates.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/release-gates.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "repository-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/repository-final.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "repository.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/repository.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "source-check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/source-check.log",
+      "sha256": "ba78279b9769330048bdfccd5e25814bc19a6502cd78080329d4284341220511"
+    },
+    "swift-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/swift-final.log",
+      "sha256": "da48a447a3cc25fe418d385104c389afce83499b73438801399acdd30a2e6390"
+    },
+    "swift.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/swift.log",
+      "sha256": "c81b3ec883bf546b46e0a3f93dffef86aa04a5660a4c9612bcb700e3b601337c"
+    },
+    "workspace-tests-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/workspace-tests-final.log",
+      "sha256": "85b4aecb4902b11efbf8bd720b7d03fd133ad1f9b30d5a21710065fcd46793b9"
+    },
+    "workspace-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/native-toggle-control/workspace-tests.log",
+      "sha256": "ecd4ce940004ead4f9bc0f51274d8066a1df5a77d79a36bdbaed3517caffaa15"
+    }
+  },
+  "base_commit": "4237122d3a9255b635dafe8241dbc8c67e862fc3",
+  "binary_sha256": {
+    "app": "83f3817a56ac6bb7456df67c790e0820fc1883b5800ef0747d9d0a3fcf9fbc86",
+    "browser_worker": "95b5153c6ccca8fd6c6db716ca42ffa54ca76ff738aedd6d5989b6383b2592dc",
+    "core": "1e54304abd1cd2be270ecba319036c8295cd9ce755937cf4975ef20b42ebe720",
+    "document_worker": "185bd045f32b649a7d56a4f0d204bc8e56def9b889326180bc44fd95303526af",
+    "inference_worker": "f6042478befc1accc25f0192c171ebc51444aba673060be2de9331bd3091bd01"
+  },
+  "checks": {
+    "deep_strict_signature_verification": "passed",
+    "format_whitespace_repository": "passed",
+    "native_contracts": "passed",
+    "native_focused_tests": {
+      "failed": 0,
+      "ignored": 0,
+      "passed": 31
+    },
+    "native_sdk_26_5_build_and_final_package": "passed",
+    "optional_core_tests": {
+      "failed": 0,
+      "ignored": 9,
+      "passed": 479
+    },
+    "strict_optional_core_all_target_clippy": "passed",
+    "strict_workspace_all_target_clippy": "passed",
+    "unfinished_release_gates": 22,
+    "workspace_all_target_tests": {
+      "failed": 0,
+      "ignored": 53,
+      "passed": 718
+    }
+  },
+  "commands": {
+    "guards": [
+      "cargo fmt --all -- --check",
+      "git diff --check",
+      "./scripts/check-repository.sh",
+      "python3 scripts/check-v2-release.py"
+    ],
+    "native_contracts": "./scripts/test-native-control.sh",
+    "optional": "./scripts/with-build-cache.sh cargo test -p sage-core --features qwen35-worker-generate,qwen35-evaluation --locked --offline -- --test-threads=4",
+    "optional_clippy": "./scripts/with-build-cache.sh cargo clippy -p sage-core --all-targets --features qwen35-worker-generate,qwen35-evaluation --locked --offline -- -D warnings",
+    "package": "CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only SAGE_MACOS_CONFIGURATION=debug SAGE_MACOS_PACKAGE_FORMAT=app SAGE_MACOS_SWIFT_BUILD_SYSTEM=native SAGE_MACOS_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ./scripts/package-macos.sh",
+    "workspace": "./scripts/with-build-cache.sh cargo test --workspace --all-targets --locked --offline -- --test-threads=4",
+    "workspace_clippy": "./scripts/with-build-cache.sh cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
+  },
+  "limitations": [
+    "Permission-enabled native toggle/activation, focus, Stop and multiple-display acceptance remain open.",
+    "Boolean UI evidence does not prove external handler commitments.",
+    "The two-second settlement deadline is not a strict total wall-time ceiling over bounded AX scans.",
+    "Local files use account/file protection; old encrypted history is preserved separately and not imported.",
+    "The full redesign and all 22 release gates remain open."
+  ],
+  "native_acceptance": {
+    "actual_toggle_actor_ui_effect_exercised": false,
+    "cold_core_history_restored_automatically": true,
+    "command_n_returns_from_settings_to_empty_chat": true,
+    "file_menu_new_chat_entries": 1,
+    "final_home_captured_and_left_open_connected": true,
+    "final_model_editor_opened_cancelled_without_key_entry": true,
+    "keychain_prompt_after_storage_replacement": false,
+    "missing_accessibility_refused_before_effect": true,
+    "os_permissions_changed": false,
+    "real_credential_entered_or_provider_contacted": false,
+    "same_main_window_id_after_command_n": "main"
+  },
+  "native_control_fixture": {
+    "activation_cases": 5,
+    "exact_approval_precedes_dispatch": true,
+    "success_receipt_alone_never_proves_value": true,
+    "toggle_cases": 10,
+    "wrong_process_binding_control_selector_value_type_and_identity_refused": true
+  },
+  "package": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/packages/macos/arm64/development/Sage Development.app",
+  "platform": "macOS arm64 only",
+  "recorded_at_utc": "2026-10-18T04:34:32.816815+00:00",
+  "signing": "ad hoc; not notarized",
+  "source_and_evidence_boundary": "Rust and native-actor checks precede a Swift scene/command-only shortcut fix; their source did not change. A subsequent full Mac package build, signature verification and native UI inspection cover the scene fix.",
+  "source_checkout_kib_including_git": 38280,
+  "source_digest": "13a0930ebce2683c436a22297eca276d1682f2bc7bdb5e8605666d9682bcf143",
+  "source_sha256": {
+    "README.md": "c09709486c28467a3f7c0c0a6d0774ef37384d9f014da7f2268f9cf343addc91",
+    "apps/macos/Sources/SageMac/AppModel.swift": "d9f16969138ffc4affed9fe25513c6401d410d6cf3a0acf71e136793b40a69ac",
+    "apps/macos/Sources/SageMac/NativeControlActivation.swift": "1aeafe567be8a9c4468e75f0e00b311a66e07db0b8b4463661dd29040be1fe0e",
+    "apps/macos/Sources/SageMac/PlatformAdapter.swift": "fc605596ca1757a846dd7fb982dd39d2da1e366831a0ecc93ccd814cebba5e3d",
+    "apps/macos/Sources/SageMac/SageApp.swift": "0573cd41c52395b62cffefe75657c471410c247da382f15a8d03e2a048a215cb",
+    "apps/macos/Sources/SageMac/SageCoreClient.swift": "24e8f7140e450aff04a8e33778bb391229057c8241eaec1584b32e3f67d88f2d",
+    "crates/sage-core/src/application_target.rs": "63a8c81499d149be945d839a0d4dcb75da096b0802dda04f562c70d97378fab9",
+    "crates/sage-core/src/capability.rs": "f6ed397aee9bfb2ded7e4a439789f4c5ccd8d19c639a5158a9ce1f85f23f99af",
+    "crates/sage-core/src/compiler.rs": "42f7f10339983e9e2838775622a771dbd7d7aaaaede01a0c9bcc96e9d45eda13",
+    "crates/sage-core/src/contracts.rs": "5cd6e1587c6083c6b7fd131fd1ea2802bfb2e5a66da12436bbfc77a30d1e5886",
+    "crates/sage-core/src/domain/action.rs": "2c6f3ff680601318c1ff2dc621de0cd906625b7d30fb891e1204c3b51b190e65",
+    "crates/sage-core/src/effect_ownership.rs": "f2ab111a9e850cadb62fecf9aa8f82317eba40cc75b73bb6a0af5257d9f34480",
+    "crates/sage-core/src/engine.rs": "881e58642e7cc7cccbc0791f2d0f0657ceaba142298255dc588de62bfa148b6a",
+    "crates/sage-core/src/execution/bridge.rs": "3923c1aff277fb1d2039682e747636fd61f09b3ba8e610696d6c207f36109845",
+    "crates/sage-core/src/features.rs": "ae4b7fa98b405cb40d3b00b2ce3ebff374a01fcb4c973d77526afef136a4142e",
+    "crates/sage-core/src/file_secret_store.rs": "7f5d4b33fcac0a2f724532cdc521fafba2bb88b5a0105ae3ae123c3c95fd78b9",
+    "crates/sage-core/src/ipc/server.rs": "f715444daa874173d8376ad2f9ac21cf7c6bd57162293841232271470a7e006c",
+    "crates/sage-core/src/main.rs": "70354e9163e7b467d2113d3b6f098d3386c8ecfc6eca370f5db3b14e9cbc742a",
+    "crates/sage-core/src/observation.rs": "6171dcb2f77d3bde71871f1487da8f8e2b284e47cba6a2aa2c80ac4d72bcacba",
+    "crates/sage-core/src/policy.rs": "5ee715246abcafa444cb22a93627776716c21c1df103621fb731836322de0d5e",
+    "crates/sage-core/src/resources.rs": "2bfc43d9ef33caf86dddd13639124d2bb6d4ac325a7e6e40e9827386b7176a54",
+    "crates/sage-core/src/secrets.rs": "8de33ed104862d686e289a8a0a9f105346d31dcb735896fa9ae303770b6e0ce4",
+    "crates/sage-core/src/verification.rs": "c38df97f056669114966f2d1fdcd22352141c66e188bf70c782f1b1dfff72e6a",
+    "docs/architecture.md": "b26233e6f3bdfeb6a2a30722a6bf750558374d5caadd27aa49b1f31732da03c3",
+    "docs/model_setup.md": "fea97821c7488c39b938ca7b760a2d4251845fbf10d9a2aebfdfccbf86f91472",
+    "docs/v3/implementation-ledger.md": "202a27129f27fe7b5bbf06b8af12cd3f1f306df14729bf3f5086539f3bfa2ea5",
+    "scripts/native-activation-smoke.swift": "8f657aac6789711884956962ec5bc5b85de2423679000dd0377edc9540f0954d",
+    "scripts/test-native-control.sh": "a2ff54b70d834c753cd10be023e949609ba952547445a278c67cd09819d2467d"
+  },
+  "source_state": "dirty main; accumulated authorized changes retained; no commit or push"
+}

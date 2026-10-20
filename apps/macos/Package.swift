@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "SageMac", targets: ["SageMac"]),
+        .executable(name: "sage-pdf-ocr-worker", targets: ["SagePDFOCRWorker"]),
     ],
     dependencies: [
         .package(
@@ -23,6 +24,17 @@ let package = Package(
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency"),
             ]
+        ),
+        .target(name: "SageDocumentOCR", path: "Sources/SageDocumentOCR"),
+        .executableTarget(
+            name: "SagePDFOCRWorker",
+            dependencies: ["SageDocumentOCR"],
+            path: "Sources/SagePDFOCRWorker"
+        ),
+        .testTarget(
+            name: "SageDocumentOCRTests",
+            dependencies: ["SageDocumentOCR"],
+            path: "Tests/SageDocumentOCRTests"
         ),
         .testTarget(name: "SageMacTests", dependencies: ["SageMac"], path: "Tests/SageMacTests"),
     ]

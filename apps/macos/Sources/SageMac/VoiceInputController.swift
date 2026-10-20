@@ -6,6 +6,7 @@ import Foundation
 final class VoiceInputController {
     enum Activation: Equatable {
         case microphoneButton
+        case dictation
         case wakeWord
     }
 
@@ -159,7 +160,8 @@ final class VoiceInputController {
         if wakeListeningEnabled { resumeWakeListeningIfAuthorized() }
     }
 
-    func startFromMicrophoneButton() async {
+    func startFromMicrophoneButton(dictation: Bool = false) async {
+        guard !Task.isCancelled else { return }
         microphoneStartGeneration = UUID()
         let generation = microphoneStartGeneration
         wakeTimeoutTask?.cancel()
@@ -170,9 +172,9 @@ final class VoiceInputController {
         restartTask = nil
         do {
             try await requestPermissionsForImmediateUse()
-            guard generation == microphoneStartGeneration else { return }
+            guard !Task.isCancelled, generation == microphoneStartGeneration else { return }
             let recognizer = try makeOnDeviceRecognizer()
-            guard generation == microphoneStartGeneration else { return }
+            guard !Task.isCancelled, generation == microphoneStartGeneration else { return }
             wakeListeningPaused = false
             wakeStartupGeneration = UUID()
             wakeStartupTask?.cancel()
@@ -181,11 +183,11 @@ final class VoiceInputController {
             if audioEngine == nil { try startCapture() }
             startCommandRecognition(
                 recognizer: recognizer,
-                activation: .microphoneButton,
+                activation: dictation ? .dictation : .microphoneButton,
                 preRoll: []
             )
         } catch {
-            guard generation == microphoneStartGeneration else { return }
+            guard !Task.isCancelled, generation == microphoneStartGeneration else { return }
             stopCapture(nextState: .idle)
             onError?(error.localizedDescription)
             if wakeListeningEnabled { scheduleWakeRestart() }
@@ -351,6 +353,7 @@ final class VoiceInputController {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = true
+        request.addsPunctuation = activation == .dictation
         request.taskHint = .dictation
         request.contextualStrings = [wakePhrase, "Sage"]
 

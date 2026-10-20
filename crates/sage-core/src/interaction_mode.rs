@@ -38,6 +38,8 @@ impl InteractionMode {
             Self::Guide => matches!(
                 action,
                 Action::FetchPublic { .. }
+                    | Action::InspectApplication { .. }
+                    | Action::InspectBrowserPage {}
                     | Action::ReadFile { .. }
                     | Action::ListDirectory { .. }
                     | Action::SearchFiles { .. }
@@ -53,6 +55,8 @@ impl InteractionMode {
             Self::Guide => matches!(
                 name,
                 "fetch_public"
+                    | "inspect_application"
+                    | "inspect_browser_page"
                     | "read_file"
                     | "list_directory"
                     | "search_files"

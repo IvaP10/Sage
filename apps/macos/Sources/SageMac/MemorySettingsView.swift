@@ -234,7 +234,7 @@ struct WorkflowSettingsView: View {
                 Text("Once").tag(0); Text("Every hour").tag(3600); Text("Every day").tag(86400)
             }
             TextField("Watch a folder (optional)", text: $folder).textFieldStyle(.roundedBorder)
-            Text("Expires after 30 days or 100 runs. A watched folder may be read in the background. Additional access pauses for your approval.").font(.caption).foregroundStyle(.secondary)
+            Text("Expires after 30 days or 100 runs. Sage watches this folder and its subfolders using file metadata, including changes missed while Sage was closed. The scheduled task may read approved files in the background. Additional access pauses for your approval.").font(.caption).foregroundStyle(.secondary)
             Button("Schedule") { model.schedule(name: name, request: request, date: date, interval: recurrence, folder: folder); name = ""; request = ""; folder = "" }
                 .disabled(name.isEmpty || request.isEmpty)
         }

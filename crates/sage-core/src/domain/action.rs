@@ -77,6 +77,9 @@ pub enum Condition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExpectedOutcome {
+    BrowserInspected {
+        target: crate::browser_target::BrowserTarget,
+    },
     DirectoryPage {
         path: PathBuf,
         page_size: u32,
@@ -85,10 +88,22 @@ pub enum ExpectedOutcome {
     SignedApplication {
         target: crate::application_target::ApplicationTarget,
     },
+    OpenedBrowserTab {
+        target: crate::application_target::ApplicationTarget,
+        url: String,
+    },
     ApplicationControlValue {
         target: crate::application_target::ApplicationTarget,
         control_id: String,
         value: ApplicationControlValue,
+    },
+    ApplicationToggleValue {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        binding_id: String,
+        control_id: String,
+        selector: ElementSelector,
+        value: bool,
     },
     ApplicationTextValue {
         target: crate::application_target::ApplicationTarget,
@@ -196,6 +211,13 @@ pub enum Action {
     OpenApplication {
         application: String,
     },
+    InspectApplication {
+        application: String,
+    },
+    OpenBrowserTab {
+        application: String,
+        url: String,
+    },
     SetApplicationControl {
         application: String,
         system_id: Uuid,
@@ -210,6 +232,11 @@ pub enum Action {
         expected_selector: ElementSelector,
         expected_visible: bool,
     },
+    SetApplicationToggle {
+        application: String,
+        selector: ElementSelector,
+        value: bool,
+    },
     SetBrowserControl {
         selector: ElementSelector,
         value: bool,
@@ -217,6 +244,11 @@ pub enum Action {
     FillBrowserField {
         selector: ElementSelector,
         text: String,
+    },
+    InspectBrowserPage {},
+    SearchBrowserPage {
+        selector: ElementSelector,
+        query: String,
     },
     SelectBrowserOption {
         selector: ElementSelector,
@@ -338,10 +370,15 @@ impl Action {
         match self {
             Self::FetchPublic { .. } => "fetch_public",
             Self::OpenApplication { .. } => "open_application",
+            Self::InspectApplication { .. } => "inspect_application",
+            Self::OpenBrowserTab { .. } => "open_browser_tab",
             Self::SetApplicationControl { .. } => "set_application_control",
             Self::ActivateApplicationControl { .. } => "activate_application_control",
+            Self::SetApplicationToggle { .. } => "set_application_toggle",
             Self::SetBrowserControl { .. } => "set_browser_control",
             Self::FillBrowserField { .. } => "fill_browser_field",
+            Self::InspectBrowserPage {} => "inspect_browser_page",
+            Self::SearchBrowserPage { .. } => "search_browser_page",
             Self::SelectBrowserOption { .. } => "select_browser_option",
             Self::FollowBrowserLink { .. } => "follow_browser_link",
             Self::ActivateBrowserControl { .. } => "activate_browser_control",
@@ -380,6 +417,8 @@ impl Action {
                 ExecutionDomain::Browser
             }
             Self::NavigateUrl { .. }
+            | Self::InspectBrowserPage {}
+            | Self::SearchBrowserPage { .. }
             | Self::SetBrowserControl { .. }
             | Self::FillBrowserField { .. }
             | Self::SelectBrowserOption { .. }
@@ -411,6 +450,9 @@ impl Action {
 
     pub fn redacted_summary(&self) -> String {
         match self {
+            Self::OpenBrowserTab { application, url } => {
+                format!("Open {url} in a new tab in {application}")
+            }
             Self::TypeText {
                 application,
                 sensitive,
@@ -468,6 +510,16 @@ impl Action {
                 } else {
                     "hidden"
                 }
+            ),
+            Self::SetApplicationToggle {
+                application,
+                selector,
+                value,
+            } => format!(
+                "Set {} in {} to {} (application handlers may cause external effects)",
+                selector.label.as_deref().unwrap_or("toggle"),
+                application,
+                if *value { "on" } else { "off" }
             ),
             Self::SetBrowserControl { selector, value } => format!(
                 "set browser control {} on the paired browser to {value} (page handlers may run)",
@@ -567,6 +619,7 @@ impl ActionGraph {
                 return Err("action references an unknown dependency".into());
             }
         }
+        crate::plan_bindings::validate_graph(self).map_err(|error| error.to_string())?;
 
         let mut resolved = BTreeSet::new();
         loop {

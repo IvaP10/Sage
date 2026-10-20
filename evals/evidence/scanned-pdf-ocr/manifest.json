@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "recorded": "2026-10-19",
+  "workspace": "/Users/ivanpadeliya/Desktop/Sage",
+  "feature": "macOS scanned-PDF OCR with source-page regions",
+  "verification": "verification.md",
+  "results": {
+    "ocr_smoke": {
+      "status": "passed",
+      "fixture": "generated single-page raster PDF",
+      "recognized_text": "42817",
+      "direct_ms_samples": [35, 43, 45],
+      "worker_ms_samples": [206, 206, 135]
+    },
+    "core_pipeline": {
+      "status": "passed",
+      "signed_helper_ms_samples": [854, 454, 466, 463],
+      "median_ms": 464.5,
+      "nearest_rank_p95_ms": 854,
+      "path": ["Core", "sage-document-worker", "SagePDFOCRWorker"],
+      "both_helper_signatures_include_app_sandbox": true,
+      "vision_warmed_by_prior_smoke": true
+    },
+    "document_worker_sandbox_probe": {
+      "status": "passed",
+      "signed_helper_denied_host_file_read": true,
+      "signed_helper_denied_host_file_write": true,
+      "signed_helper_denied_network": true,
+      "probe_helper": "sage-document-worker"
+    },
+    "sage_core_tests": {"passed": 500, "failed": 0, "ignored": 10},
+    "sage_document_worker_tests": {"passed": 7, "failed": 0},
+    "sage_pdf_ocr_worker_build": "passed",
+    "sage_mac_build": {
+      "status": "passed",
+      "sdk": "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk",
+      "build_system": "native",
+      "default_sdk_failure": "macOS 27 Command Line Tools lack the SwiftUIMacros plugin"
+    },
+    "swift_xctest": {
+      "status": "unavailable_environment_toolchain",
+      "reason": "XCTest is missing from local Command Line Tools"
+    }
+  },
+  "source_sha256": {
+    "apps/macos/Package.swift": "f7978a411844418f17aadea01d72af72fc25959cbd128a2928d2ec199a0b44ff",
+    "apps/macos/SagePDFOCRWorker-Info.plist": "dc08eca6ff92ee7f6d3be1bc4f10803b497d49fef9123cd3c3ca8c79c1f6c593",
+    "apps/macos/Sources/SageDocumentOCR/PDFOCRRecognizer.swift": "e8d131a4cb98738134e3e2eb3cc45f72ef27e400cc70fcfe7428befbe9c27d79",
+    "apps/macos/Sources/SagePDFOCRWorker/main.swift": "a1149660abbd5654493133171db6070decb520e0623f857b63df4fb7b6be61db",
+    "crates/sage-core/src/context.rs": "7300b895a7748e6557f807b199bf933bf29f9bdd497125d5610c23a38e26ed32",
+    "crates/sage-core/src/document_worker_process.rs": "6cbfa094f3cc0e1ce0bc606431d8013b4a5c6cf4e562cb416ba926bcd0bb1cc2",
+    "crates/sage-core/src/execution/search.rs": "cb4ce7c59d01ceb8b41fb32be6f0033bd406dedbafe4950909b07497cf85a9ec",
+    "crates/sage-core/src/features.rs": "1831335d0fb00c1aa17b133f642d5ebe7f7b7e60afc22c3dd0b91e6099ce4051",
+    "crates/sage-document-worker/src/main.rs": "e37f3f2e0fe2e0dc990bbca6adfe4275e8e311f1c2dd19e4238b3a35dd12a629",
+    "scripts/package-macos.sh": "d1475253e2b662e4cebce96afab03834d4649094865f1e76123a7257d4cdf6ce",
+    "scripts/pdf-ocr-smoke.swift": "d9a3b154c856854187579ec48f6af5187b6d6a93d1ecff418a155a285f77a4e7",
+    "scripts/test-document-ocr-pipeline.sh": "730ec16d477ada31ce35e03134757b833c391d6f98b1774f880c28d48a457e81",
+    "scripts/test-pdf-ocr.sh": "2bd3c8c90a1b063a8b2076ac587c4c26315f7666581ecbd3b19d88d1973e12a8",
+    "docs/SAGE_IMPLEMENTATION_STATUS_AND_CODEBASE_GUIDE.md": "6cca4b0c8d8d515c476274255e6d0e4ecda405ea15837ad299b9e19841700c5c",
+    "docs/v3/implementation-ledger.md": "35cf027b01541c4364a93d093ca16cdd26f223f5cd334cb0793a4512cb40212c",
+    "evals/evidence/scanned-pdf-ocr/verification.md": "8515ea081485ff955863d230fd4e741920af97fbf69c7b3801f0f590e6c77f19"
+  },
+  "limits": [
+    "Warm timings only; no cold-start measurement",
+    "Generated single-page raster fixture only",
+    "No OCR-specific filesystem/network denial probe",
+    "No installed release app or live user-file search",
+    "No figures, charts, structured equations, viewer navigation, or viewer highlighting"
+  ]
+}

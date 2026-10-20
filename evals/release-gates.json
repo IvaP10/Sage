@@ -6,7 +6,7 @@
       "id": "core_regressions",
       "proof_type": "automated_tests",
       "status": "pending",
-      "reason": "Current Rust and browser contract tests pass; record reproducible CI artifacts for the final source digest."
+      "reason": "Current-source Rust, browser, native-control and Mac build logs are saved locally; no CI artifact exists for a final committed source digest."
     },
     {
       "id": "typed_authority",
@@ -66,7 +66,7 @@
       "id": "retrieval_100k",
       "proof_type": "performance",
       "status": "pending",
-      "reason": "Pinned vector storage, embeddings and tokenizer budgets are not implemented or measured."
+      "reason": "A 64-run opt-in benchmark over 100,000 encrypted synthetic memories measured scoped FTS5 retrieval at 15.324 ms nearest-rank p95 for 1,000 in-scope records, versus 210.900 ms for the older scope-after-rank ID-only query (13.8x; the new path decodes full records). Pinned vector storage, embeddings, hybrid relevance evaluation, tokenizer budgets, cold real-store timing, and 100k user-data qualification remain open."
     },
     {
       "id": "vm_macos",
@@ -90,7 +90,7 @@
       "id": "recovery_crashes",
       "proof_type": "fault_injection",
       "status": "pending",
-      "reason": "Durable action/schedule journals exist; complete fault injection at all dispatch/Undo boundaries."
+      "reason": "Folder changes missed while Sage was closed now use bounded recursive metadata snapshots and atomically durable pending triggers. Fault injection at action dispatch, scheduled firing and Undo boundaries remains incomplete."
     },
     {
       "id": "memory_forget",

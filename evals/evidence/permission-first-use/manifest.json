@@ -1,0 +1,118 @@
+{
+  "artifacts": {
+    "sage-permission-frozen-binaries.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-frozen-binaries.log",
+      "sha256": "e2d59907fc1079e0c58c3c394202f505e0d959c79384fb10be46bd48b6562c06"
+    },
+    "sage-permission-frozen-requirement-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-frozen-requirement-final.log",
+      "sha256": "c150222ec85a49daf442d1f33a31ceb064a2b3d84315225cef3a8127b12df35c"
+    },
+    "sage-permission-frozen-requirement.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-frozen-requirement.log",
+      "sha256": "1a06491c85b3c2def703ad5a996f1d9728e9fca6d8d71b46ad0528d9fd6402e5"
+    },
+    "sage-permission-native-build-current.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-native-build-current.log",
+      "sha256": "b7db33771def95e3a95124fc5850fd1dd6f2568b35ec3b19ec9a8aae9a885663"
+    },
+    "sage-permission-native-build-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-native-build-final.log",
+      "sha256": "589e8bf59ac6fc77a054d7282b75fb55409b1b71b2823fcee77be58c4dc8104b"
+    },
+    "sage-permission-native-build.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-native-build.log",
+      "sha256": "c5f3a445b1e857c6c8b318e95910d5b91dc1ee0707d0f063d718c1dd55703511"
+    },
+    "sage-permission-native-contracts-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-native-contracts-final.log",
+      "sha256": "e183ec9b058def3e655292bf98a147abb4022b30fa8fdb9e5e8ef00e12e1e128"
+    },
+    "sage-permission-native-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-native-contracts.log",
+      "sha256": "b9d2211c3890a9b1a9656dd3328959b73321e662c5ece9de7d41458101e165e0"
+    },
+    "sage-permission-release-definitions.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-release-definitions.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "sage-permission-repository-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-repository-final.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "sage-permission-repository.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-repository.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "sage-permission-request-compile-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-request-compile-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-permission-request-contracts-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-request-contracts-final.log",
+      "sha256": "e43e6031a53e341a2f8859049e4090c02bf713242cac5e51aeece6c08e48e8e2"
+    },
+    "sage-permission-request-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-request-contracts.log",
+      "sha256": "e43e6031a53e341a2f8859049e4090c02bf713242cac5e51aeece6c08e48e8e2"
+    },
+    "sage-permission-signing-contracts-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-signing-contracts-final.log",
+      "sha256": "074137d02b1d7ade2cb96ffc1a9f391254ecb1a691f7ba87f4df7095312a74e6"
+    },
+    "sage-permission-signing-contracts.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-signing-contracts.log",
+      "sha256": "debd07481818cb7243f7fa8ffbe3c757ea29c856d11f4e547c63fc96d8485ef7"
+    },
+    "sage-permission-whitespace-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-whitespace-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sage-permission-whitespace.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/logs/sage-permission-whitespace.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "checks": {
+    "helper_contracts": "passed, including separate-process history read and fresh revocation checks; no OS prompt",
+    "installed_signed_update_permission_persistence": "not exercised",
+    "native_contract_script": "passed",
+    "repository_and_whitespace": "passed",
+    "sdk_26_5_native_build": "passed, final current source",
+    "signing_contracts": "4 passed; actual rejected package invocation did not call build tool or replace owned existing app",
+    "latest_sdk_26_5_build": "passed current workspace source; not installed into the granted app",
+    "latest_native_control_contracts": "passed current workspace source",
+    "latest_repository_guard": "passed current workspace source"
+  },
+  "current_live_blocker": "Accessibility was granted once for the unchanged optimized app. Chrome tab verification failed, and the Notes fallback could not reach native dispatch because no local inference runtime is available. The current source is built but not installed; no stable signing identity is configured.",
+  "host": {
+    "hw.memsize": "8589934592",
+    "hw.model": "Mac15,3",
+    "machdep.cpu.brand_string": "Apple M3"
+  },
+  "live_browser_verified": false,
+  "one_second_completion_verified": false,
+  "recorded_at_utc": "2026-10-19T05:45:41Z",
+  "release_gates_remaining": 22,
+  "signing_credentials_created_imported_or_requested": false,
+  "source_manifest": {
+    "aggregate_encoding": "SHA256 of sorted compact JSON path-to-SHA256 map",
+    "aggregate_sha256": "ad5b3a6437053f461a159512e2a19db94bc04999a6b31ddcb35b4e4a6a8a7757",
+    "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/permission-first-use/source-manifest.json",
+    "sha256": "46210a699dd174884c6f39620ab812dc11af386fa7602a3dfb4324c7f810f776"
+  },
+  "unchanged_live_package": {
+    "binary_sha256": {
+      "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app/Contents/Helpers/sage-core": "d503f6cc51efbd38ec2d3b06b599b04f2920e4f7d6c52413e65e34dbe2310502",
+      "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app/Contents/MacOS/Sage": "a0ba4e17eec2854747a685c65b2a207e8dc6af6abeba52e503e5cb13ef408137"
+    },
+    "contains_current_source_changes": false,
+    "designated_requirement": "cdhash H\"7d69a70168b9bfb74bf126e4e4283c77e6bfe1e9\"",
+    "packaged_source_aggregate_sha256": "75b21062e215e298757446d08df716e3c6c563661c0ea522cacf5e1d1e0907a0",
+    "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/chrome-live/optimized/Sage Development.app"
+  },
+  "live_permission_grant": "approved for the unchanged optimized app; Accessibility reported allowed",
+  "live_chrome_task": "failed verification; no new selected YouTube tab, browser receipt or page-render evidence",
+  "live_notes_fallback": "not dispatched: local inference worker/model runtime unavailable; no note changed",
+  "current_workspace_source_digest": "561c43792668367e33aa76170cb436029a9e888d1116eb16383afcdc3f5bd693"
+}

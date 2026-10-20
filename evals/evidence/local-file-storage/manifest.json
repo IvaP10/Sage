@@ -1,0 +1,248 @@
+{
+  "artifacts": {
+    "check-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/check-rerun.log",
+      "sha256": "e88dcedb786c2afa3254886e4c78d47714e1800b8b8ddde94664aacf7f21a983"
+    },
+    "check.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/check.log",
+      "sha256": "e85bdc12cef25491f9b28ba6529cfa4dcbae3994ab758d044adacc52c8fa2342"
+    },
+    "clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/clippy.log",
+      "sha256": "f4aac8c7930be0e95f4fd0cffd21672a8c795d576fcb5090e94cc62e30e65e21"
+    },
+    "diff.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/diff.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "fmt-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/fmt-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "fmt.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/fmt.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "native-flow-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/native-flow-final.log",
+      "sha256": "6d18151f5382bdc917a72fc0be9e55dac9bb4d285b572f480460dda6e59d485b"
+    },
+    "native-flow.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/native-flow.log",
+      "sha256": "68c859215233e713f50585095c740541cc04d5a77b957a0d5e114f29612c4c76"
+    },
+    "native-tests-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/native-tests-final.log",
+      "sha256": "d289991aecdb53109916fde9bf63517cc6be331452443b8217d3baa30b00e3b9"
+    },
+    "native-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/native-tests.log",
+      "sha256": "080d519fd06cec39964f3122bf96dd0cd98cf1e81a84c7d837c61d05baf829f4"
+    },
+    "optional-clippy.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/optional-clippy.log",
+      "sha256": "7604f345281719e94c2aca41630e57288cbca5cc76e6deffa0500710b22931df"
+    },
+    "optional-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/optional-tests.log",
+      "sha256": "e0a780f96eb4905e037005647d5404456632c86d762f867a8342942a1381f9e2"
+    },
+    "package-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/package-final.log",
+      "sha256": "c1071c11a8f0816d2db8eb30bceba213f258b4bd4e11fba20a6ba8409e3a519a"
+    },
+    "package.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/package.log",
+      "sha256": "c0656ba9ae22beedaef443817cb79e8128ed5c70c8d074706d19588129e902b8"
+    },
+    "profile-metadata-only.json": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/profile-metadata-only.json",
+      "sha256": "ef2bb596cc49279e28427b2f20819bd52861c58168dbd400d66995cc9e7023b6"
+    },
+    "release-gates.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/release-gates.log",
+      "sha256": "0520658a621a07918b5c37a7a7173e2c7ad163ca605065646e28b3e22775dcfa"
+    },
+    "repository.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/repository.log",
+      "sha256": "4742114f05a617b640aa7841285fdfa873c48b7c71aff5fd6ac5355403e8b634"
+    },
+    "settings-after-cold-core.ax.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/settings-after-cold-core.ax.txt",
+      "sha256": "6e99169454bf5b966563d315909cab5bc12f9e5c9c8363cfe1ffb2f8cd5118e1"
+    },
+    "stalled-test-sample-command.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/stalled-test-sample-command.log",
+      "sha256": "c81a87985c67414ce15150b0cd59bcb57c7ff199e15eac101c9146e826c42406"
+    },
+    "stalled-test-sample.txt": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/stalled-test-sample.txt",
+      "sha256": "13f4c760cbb0bd8e314f6b2676b2e36dce404206d9f690612d868ebf4e6506fd"
+    },
+    "stress-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/stress-tests.log",
+      "sha256": "0d1631c8848a6c0ead98f1f416899993526732bf727198492588ebcfb38a3bce"
+    },
+    "swift-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/swift-final.log",
+      "sha256": "fc287b1c33befdf448ee1ed5fbabf4094d591d3a98dfd0afc560eaec6a391355"
+    },
+    "swift.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/swift.log",
+      "sha256": "3e7ac1ea0c2eb5a3340415943a5409c16b4815f4145c83ab605c304672582035"
+    },
+    "tests-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/tests-rerun.log",
+      "sha256": "38ab14a3717d00ff8a1bb091179c9a3d9c3b3dffa4c738c3f3a94c65d4102a41"
+    },
+    "tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/tests.log",
+      "sha256": "5eec5e63aa9fd4fe2013d399a5f475c5b532d7a1a054b93776460cbf2a252e68"
+    },
+    "workspace-tests-diagnostic.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/workspace-tests-diagnostic.log",
+      "sha256": "f022bcc987c802cfda0b69592f4e04842398133f47bdde1fa037ddfd8fc95f39"
+    },
+    "workspace-tests-final.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/workspace-tests-final.log",
+      "sha256": "798da5d8a5fd8e5be862114e44a235c30537d08ccf846a35a41b631ec1535e00"
+    },
+    "workspace-tests-rerun.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/workspace-tests-rerun.log",
+      "sha256": "8d046f332dc58f9f592fd6025038e17e6704953129db1a5ddd6632db18ce5f9d"
+    },
+    "workspace-tests.log": {
+      "path": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/workspace-tests.log",
+      "sha256": "85ea90a1894716b914e76a6f837c57279cfc3790e13fdac207e2e9dedc3a8014"
+    }
+  },
+  "base_commit": "4237122d3a9255b635dafe8241dbc8c67e862fc3",
+  "binary_sha256": {
+    "app": "e656349365c2e1192baecbbd485ca0ac95088da55527721a251bb304f534ebea",
+    "browser_worker": "661b4cdf0be6c2b7b8d2c36de384010e90df273c7d985b5f886971f4db91e870",
+    "core": "ea618deccc406f961b1d76bc66e95f6284ef4e1581160ff1811ce71114714180",
+    "document_worker": "185bd045f32b649a7d56a4f0d204bc8e56def9b889326180bc44fd95303526af",
+    "inference_worker": "f6042478befc1accc25f0192c171ebc51444aba673060be2de9331bd3091bd01"
+  },
+  "checks": {
+    "default_workspace": {
+      "failed": 0,
+      "ignored": 53,
+      "passed": 715
+    },
+    "local_store": {
+      "failed": 0,
+      "ignored": 0,
+      "passed": 7
+    },
+    "native_build_package_and_deep_strict_signature": "passed",
+    "native_contracts": "passed",
+    "optional_core": {
+      "failed": 0,
+      "ignored": 9,
+      "passed": 476
+    },
+    "repository_and_whitespace": "passed",
+    "strict_optional_core_all_target_clippy": "passed",
+    "strict_workspace_all_target_clippy": "passed",
+    "unfinished_release_gates": 22
+  },
+  "commands": {
+    "default_workspace": "./scripts/with-build-cache.sh cargo test --workspace --all-targets --locked --offline -- --test-threads=4",
+    "guards": [
+      "cargo fmt --all -- --check",
+      "git diff --check",
+      "./scripts/check-repository.sh",
+      "python3 scripts/check-v2-release.py"
+    ],
+    "native_contracts": "./scripts/test-native-control.sh",
+    "native_package": "CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only SAGE_MACOS_CONFIGURATION=debug SAGE_MACOS_PACKAGE_FORMAT=app SAGE_MACOS_SWIFT_BUILD_SYSTEM=native SAGE_MACOS_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ./scripts/package-macos.sh",
+    "optional_core": "./scripts/with-build-cache.sh cargo test -p sage-core --features qwen35-worker-generate,qwen35-evaluation --locked --offline -- --test-threads=4",
+    "packaged_flow": "./scripts/with-build-cache.sh cargo run -p sage-core --example native_package_check --locked --offline -- <private development profile> <owned fixtures>",
+    "strict_optional_clippy": "./scripts/with-build-cache.sh cargo clippy -p sage-core --all-targets --features qwen35-worker-generate,qwen35-evaluation --locked --offline -- -D warnings",
+    "strict_workspace_clippy": "./scripts/with-build-cache.sh cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
+  },
+  "native_acceptance": {
+    "cold_ui_and_core_restart_restored_fixture_history_automatically": true,
+    "connection_editor_opened_and_cancelled": true,
+    "editor_inspection_preceded_final_startup_change": true,
+    "final_settings_inspected": true,
+    "keychain_prompt_seen_after_replacement": false,
+    "later_computer_use_error": "noWindowsAvailable",
+    "old_os_credentials_read_migrated_or_deleted": false,
+    "os_permissions_or_credential_acls_changed": false,
+    "real_api_key_entered_or_provider_contacted": false,
+    "saved_settings_loaded": true
+  },
+  "package": "/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/packages/macos/arm64/development/Sage Development.app",
+  "packaged_flow": {
+    "desktop_ui_exercised": false,
+    "document": {
+      "elapsed_ms": 91,
+      "final_outcome": "extracted 1 located sections from a Word document (847 source bytes)\n\n[paragraph:1]\nSage packaged worker fixture.",
+      "request": "read file \"/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/fixtures/note.docx\"",
+      "status": "succeeded",
+      "summary": "read file \"/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/fixtures/note.docx\"",
+      "task_id": "e1d6cf90-e61c-4f81-bdae-c964ae26fdab",
+      "verified_actions": 1
+    },
+    "listing": {
+      "elapsed_ms": 74,
+      "final_outcome": "Listed entries 1\u20132 of 2 in /Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/fixtures\n\nhello.txt\nnote.docx",
+      "request": "list files in \"/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/fixtures\"",
+      "status": "succeeded",
+      "summary": "list files in \"/Users/ivanpadeliya/Library/Caches/Sage/build/4277986387/qa/local-file-storage/fixtures\"",
+      "task_id": "bbb7ff31-eac8-42ec-9c80-a2ee289f8097",
+      "verified_actions": 1
+    },
+    "transport": "authenticated development IPC"
+  },
+  "platform": "macOS arm64 only",
+  "recorded_at_utc": "2026-10-18T04:08:38.874626+00:00",
+  "signing": "ad hoc; not notarized",
+  "source_checkout_kib_including_git": 38196,
+  "source_digest": "f525837d37664285d65c1546672751cf05a9a8dadfb69ce3dea8fd6753cb5e64",
+  "source_sha256": {
+    "Cargo.lock": "630485542b3f308e14da7509e18b21ab1d116b17503ff4796db3d8e9d2d624e8",
+    "Cargo.toml": "c3c8c7f0b99ba79b1717f83f5b2a0ebb4e5df1a8c9c8a2ff65b3c60b2bb8055b",
+    "README.md": "e8d0a860feafd1e0eb79f6288b43c2e22bbdd696ef1432c8fb444554b4ae7640",
+    "apps/macos/Sources/SageMac/AppModel.swift": "d9f16969138ffc4affed9fe25513c6401d410d6cf3a0acf71e136793b40a69ac",
+    "apps/macos/Sources/SageMac/Generated/sage/ipc/v2/sage.pb.swift": "10778df53cc036170c760afa25e548ed0662d3e2a30f167a3d080001e808f8b4",
+    "apps/macos/Sources/SageMac/IPCSecretStore.swift": "0f08a231d89411ff5d9a20ed7d18211adcc85576841e46b7529f28c6e1b7df93",
+    "apps/macos/Sources/SageMac/MainView.swift": "e0a475e0a9eee9dd003d42e36982c7c74f863a13058d1c9b14fbdbd3a73c8499",
+    "apps/macos/Sources/SageMac/ModelConnectionsSettings.swift": "5570dd73345fb6032fc0b2259683c74c6937f60fa16be26696a20889322fddcd",
+    "apps/macos/Sources/SageMac/ProtectedHistoryAccess.swift": "054508685514728151ebae56bcb5a9af516dedaef826f962fbfd58295c7b3b6d",
+    "apps/macos/Sources/SageMac/SageCoreClient.swift": "6127b825749b24f6d2b0320332596321e6da99d90889b17ae41fdf10ed17762c",
+    "apps/macos/Sources/SageMac/SettingsView.swift": "5173b8e9fe9c1091748216b41171e663cb4374dc90d8f2d4abe2e9bcc94d20f8",
+    "crates/sage-browser-worker/src/main.rs": "1f11045189e6a09102c7d714bd2d06967aef5009adb2a2884cbea8814271663b",
+    "crates/sage-core/Cargo.toml": "e58e978de0db29895ff585dcc3a541159aa7b08f37141a1e69ac8ec4bdd8cd8a",
+    "crates/sage-core/src/config.rs": "b2aa13a4553eecd7c1d874b2c021466b944dcfee564992e971efc2fdae57b063",
+    "crates/sage-core/src/development_profile.rs": "b4a01d5f93ec0135fda47bc43b560f250da564b45061b85e305a7741b72bd6a6",
+    "crates/sage-core/src/engine.rs": "9783211d31440dbfc4c9396071ec359c3687246d92725ac7903690f73ae517a6",
+    "crates/sage-core/src/file_secret_store.rs": "7f5d4b33fcac0a2f724532cdc521fafba2bb88b5a0105ae3ae123c3c95fd78b9",
+    "crates/sage-core/src/ipc/server.rs": "988419654b9cf6e0d4e3128eca241b9339a23360db83501a5f839d6a1b512762",
+    "crates/sage-core/src/lib.rs": "415997a195a407ebebd7967590655690ae5de75ea3bae7e9d3e78070b73b855a",
+    "crates/sage-core/src/main.rs": "70354e9163e7b467d2113d3b6f098d3386c8ecfc6eca370f5db3b14e9cbc742a",
+    "crates/sage-core/src/secrets.rs": "8de33ed104862d686e289a8a0a9f105346d31dcb735896fa9ae303770b6e0ce4",
+    "crates/sage-core/src/storage.rs": "d43dfcbaf7a25cb1939f95d0b0e7b81d960334690c26cf84914af7c2b34ba7a1",
+    "crates/sage-protocol/build.rs": "ca586a61b6bad049abe500e77f9ca43886a674e9dac9eb3d2ec25f7162e63645",
+    "crates/sage-protocol/src/lib.rs": "070a12121459f44340df8c31d9f72aa84d51a5391edbb2a042c055d0d8a2cacd",
+    "docs/architecture.md": "b30638be66c8476755a40a8f4c8297be1247615811f48ecd440eedb842485545",
+    "docs/model_setup.md": "fea97821c7488c39b938ca7b760a2d4251845fbf10d9a2aebfdfccbf86f91472",
+    "docs/v3/implementation-ledger.md": "0ff9186e902b0366df52d18e73bd4075e0bcde7eb03d29330381597301a8841d",
+    "proto/sage/ipc/v2/sage.proto": "2166c3458e9cc0a65dcf3c6f212529382f6118d51d4bcd77b10ded85d0289f0b",
+    "scripts/check-repository.sh": "760f9a502c1f5a754116fdd9aebe686baa51776b1c1669bcddf0e679442daec7",
+    "scripts/runtime-paths-smoke.swift": "ec7ca8dd39d0cb349f4ce59bb5a89bb1e174d58c7dd45cc87931915d3e2fcdd5",
+    "scripts/test-native-control.sh": "a2ff54b70d834c753cd10be023e949609ba952547445a278c67cd09819d2467d"
+  },
+  "source_state": "dirty main; no commit, push or production profile change",
+  "storage_limits": [
+    "Local files contain actual keys; file/account permissions are the boundary.",
+    "Legacy encrypted history is preserved separately and not imported.",
+    "No pre-change checksum exists for the live older database.",
+    "Real account/service and permission-enabled native control remain unqualified.",
+    "Native toggle route is incomplete and not negotiated.",
+    "The full feature goal and 22 release gates remain open."
+  ]
+}

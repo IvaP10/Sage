@@ -11,6 +11,10 @@ use crate::execution::ExecutionReceipt;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Evidence {
+    BrowserInspection {
+        target: crate::browser_target::BrowserTarget,
+        snapshot_sha256: String,
+    },
     DirectoryPage {
         path: String,
         page_size: u32,
@@ -23,11 +27,29 @@ pub enum Evidence {
         target: crate::application_target::ApplicationTarget,
         process_id: u32,
     },
+    OpenedBrowserTab {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        requested_url: String,
+        observed_url: String,
+        binding_id: String,
+        new_tab: bool,
+        dispatch_ms: u64,
+        navigation_verified_ms: u64,
+    },
     ApplicationControlValue {
         target: crate::application_target::ApplicationTarget,
         process_id: u32,
         control_id: String,
         value: crate::domain::ApplicationControlValue,
+    },
+    ApplicationToggleValue {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        binding_id: String,
+        control_id: String,
+        selector: crate::domain::ElementSelector,
+        value: bool,
     },
     ApplicationTextValue {
         target: crate::application_target::ApplicationTarget,
@@ -178,6 +200,11 @@ impl Observer for DeterministicObserver {
         receipt: &ExecutionReceipt,
     ) -> CoreResult<Observation> {
         let evidence = match &proposal.expected_outcome {
+            ExpectedOutcome::BrowserInspected { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "Paired-page inspection requires the live browser observer".into(),
+                ));
+            }
             ExpectedOutcome::DirectoryPage {
                 path,
                 page_size,
@@ -270,7 +297,8 @@ impl Observer for DeterministicObserver {
                     complete: fresh.complete,
                 }]
             }
-            ExpectedOutcome::SignedApplication { .. } => {
+            ExpectedOutcome::SignedApplication { .. }
+            | ExpectedOutcome::OpenedBrowserTab { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed application observation is required".into(),
                 ));
@@ -278,6 +306,11 @@ impl Observer for DeterministicObserver {
             ExpectedOutcome::ApplicationControlValue { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed accessibility-control observation is required".into(),
+                ));
+            }
+            ExpectedOutcome::ApplicationToggleValue { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "A fresh bound native Boolean control observation is required".into(),
                 ));
             }
             ExpectedOutcome::ApplicationTextValue { .. } => {
@@ -740,6 +773,7 @@ fn summarize(evidence: &[Evidence]) -> String {
                 "Signed application {} at {}, process {}",
                 target.identifier, target.bundle_path, process_id
             ),
+            Evidence::OpenedBrowserTab { observed_url, .. } => format!("Verified a new browser tab at {observed_url}"),
             Evidence::ApplicationControlValue {
                 target,
                 control_id,
@@ -757,6 +791,12 @@ fn summarize(evidence: &[Evidence]) -> String {
                 selector.label.as_deref().unwrap_or("unlabeled"),
                 if *visible { "visible" } else { "hidden" },
                 target.identifier,
+            ),
+            Evidence::ApplicationToggleValue { target, selector, value, .. } => format!(
+                "Observed {} labeled {} as {} in {}; external commitments remain unverified",
+                selector.role.as_deref().unwrap_or("toggle"),
+                selector.label.as_deref().unwrap_or("unlabeled"),
+                if *value { "on" } else { "off" }, target.identifier,
             ),
             Evidence::ApplicationTextValue {
                 target,
@@ -826,6 +866,7 @@ fn summarize(evidence: &[Evidence]) -> String {
                 format!("application state: {application}, running={running}")
             }
             Evidence::BrowserState { url } => format!("browser URL: {url}"),
+            Evidence::BrowserInspection { target, .. } => format!("inspected paired document at {}", target.url),
             Evidence::BrowserControlValue {
                 target,
                 selector,

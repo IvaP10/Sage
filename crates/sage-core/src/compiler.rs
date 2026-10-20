@@ -30,6 +30,9 @@ pub struct ExecutorAvailability {
     pub learned_application_control: bool,
     pub native_text_entry: bool,
     pub native_activation: bool,
+    pub native_toggle: bool,
+    pub native_browser_tab: bool,
+    pub native_inspection: bool,
     pub browser_dom: bool,
 }
 
@@ -40,6 +43,9 @@ impl Default for ExecutorAvailability {
             learned_application_control: false,
             native_text_entry: false,
             native_activation: false,
+            native_toggle: false,
+            native_browser_tab: false,
+            native_inspection: false,
             browser_dom: true,
         }
     }
@@ -49,11 +55,24 @@ impl Default for ExecutorAvailability {
 pub struct ActionCompiler;
 
 impl ActionCompiler {
+    /// Availability-only review. No executable CompiledAction escapes this
+    /// check; runtime compilation still requires freshly materialized inputs.
+    pub(crate) fn validate_template(
+        &self,
+        mut proposal: ActionProposal,
+        availability: &ExecutorAvailability,
+    ) -> CoreResult<()> {
+        crate::plan_bindings::clear_materialized_content(&mut proposal)?;
+        proposal.metadata.remove(crate::plan_bindings::RECIPE_KEY);
+        self.compile(proposal, availability).map(|_| ())
+    }
+
     pub fn compile(
         &self,
         proposal: ActionProposal,
         availability: &ExecutorAvailability,
     ) -> CoreResult<CompiledAction> {
+        crate::plan_bindings::validate_materialized(&proposal)?;
         crate::features::validate(&proposal.action)?;
         if !crate::features::manifests()
             .iter()
@@ -80,6 +99,25 @@ impl ActionCompiler {
             ));
         }
         let mut candidates = Vec::new();
+        if matches!(proposal.action, Action::InspectApplication { .. })
+            && !availability.native_inspection
+        {
+            return Err(CoreError::ExecutorUnavailable("Application inspection needs a current Sage client with Accessibility allowed. Review setup.".into()));
+        }
+        if matches!(proposal.action, Action::OpenBrowserTab { .. })
+            && !availability.native_browser_tab
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "Browser opening is unavailable. Review setup to check Accessibility for this Sage build and reconnect the app.".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::SetApplicationToggle { .. })
+            && !availability.native_toggle
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native client has not negotiated toggle control".into(),
+            ));
+        }
         if matches!(proposal.action, Action::ActivateApplicationControl { .. })
             && !availability.native_activation
         {
@@ -89,6 +127,8 @@ impl ActionCompiler {
         }
         match &proposal.action {
             Action::NavigateUrl { .. }
+            | Action::InspectBrowserPage {}
+            | Action::SearchBrowserPage { .. }
             | Action::SetBrowserControl { .. }
             | Action::FillBrowserField { .. }
             | Action::SelectBrowserOption { .. }
@@ -125,11 +165,31 @@ impl ActionCompiler {
                     "scoped filesystem operation",
                 ));
             }
-            Action::OpenApplication { .. } if availability.accessibility => {
+            Action::OpenApplication { .. } | Action::InspectApplication { .. }
+                if availability.accessibility =>
+            {
                 candidates.push(candidate(
                     InteractionTier::Accessibility,
                     ExecutionDomain::Native,
                     "identified application",
+                ));
+            }
+            Action::OpenBrowserTab { .. }
+                if availability.accessibility && availability.native_browser_tab =>
+            {
+                candidates.push(candidate(
+                    InteractionTier::StructuredIntegration,
+                    ExecutionDomain::Native,
+                    "signed browser URL opening with independent new-tab verification",
+                ));
+            }
+            Action::SetApplicationToggle { .. }
+                if availability.accessibility && availability.native_toggle =>
+            {
+                candidates.push(candidate(
+                    InteractionTier::Accessibility,
+                    ExecutionDomain::Native,
+                    "prepared native checkbox or switch",
                 ));
             }
             Action::SetApplicationControl { .. }

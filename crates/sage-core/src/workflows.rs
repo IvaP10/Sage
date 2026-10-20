@@ -1,5 +1,10 @@
 //! Reusable graphs and durable triggers. Definitions contain no execution grants.
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -69,15 +74,31 @@ impl Skill {
     }
     pub fn preview(&self) -> CoreResult<String> {
         self.graph
-            .nodes
+            .validate(self.source_task_id)
+            .map_err(CoreError::InvalidAction)?;
+        let mut ordered = Vec::with_capacity(self.graph.nodes.len());
+        let mut shown = BTreeSet::new();
+        while ordered.len() < self.graph.nodes.len() {
+            for node in &self.graph.nodes {
+                if !shown.contains(&node.proposal.id) && node.depends_on.is_subset(&shown) {
+                    shown.insert(node.proposal.id);
+                    ordered.push(node);
+                }
+            }
+        }
+        let step_numbers = ordered
             .iter()
             .enumerate()
+            .map(|(index, node)| (node.proposal.id, index + 1))
+            .collect();
+        ordered
+            .into_iter()
+            .enumerate()
             .map(|(i, node)| {
-                Ok(format!(
-                    "{}. {}",
-                    i + 1,
-                    crate::policy::action_preview(&node.proposal.action)?
-                ))
+                let preview =
+                    crate::plan_bindings::template_preview(&node.proposal, &step_numbers)?
+                        .unwrap_or(crate::policy::action_preview(&node.proposal.action)?);
+                Ok(format!("{}. {}", i + 1, preview))
             })
             .collect::<CoreResult<Vec<_>>>()
             .map(|steps| steps.join("\n\n"))
@@ -131,6 +152,24 @@ impl LocalStore {
             Ok(())
         })
         ?;
+        self.with_connection(|db| {
+            db.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS schedule_folder_snapshots(
+                    schedule_id TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS schedule_folder_snapshot_delete
+                    AFTER DELETE ON schedules BEGIN
+                    DELETE FROM schedule_folder_snapshots WHERE schedule_id=old.id;
+                END;
+                INSERT OR IGNORE INTO schema_migrations VALUES(18,CURRENT_TIMESTAMP);
+                "#,
+            )?;
+            Ok(())
+        })?;
         self.with_connection(|db| {
             // Import earlier procedures as drafts. Stored traces never carry
             // authority forward across a protocol/security migration.
@@ -209,6 +248,146 @@ impl LocalStore {
         })
     }
 
+    fn folder_snapshot_path(&self, schedule_id: Uuid) -> CoreResult<Option<String>> {
+        self.with_connection(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT path FROM schedule_folder_snapshots WHERE schedule_id=?1",
+                    params![schedule_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub(crate) fn folder_snapshot_needs_baseline(&self, schedule: &Schedule) -> CoreResult<bool> {
+        if !schedule.enabled {
+            return Ok(false);
+        }
+        let Trigger::FolderChanged { path } = &schedule.trigger else {
+            return Ok(false);
+        };
+        let path = folder_path_text(path)?;
+        Ok(self.folder_snapshot_path(schedule.id)?.as_deref() != Some(path.as_str()))
+    }
+
+    /// Seed a baseline for older schedules, or report a change since the last
+    /// durable baseline. A new schedule is not fired just because it lacks a
+    /// pre-upgrade snapshot.
+    pub(crate) fn folder_snapshot_changed_or_seed(
+        &self,
+        schedule_id: Uuid,
+        path: &Path,
+        fingerprint: &str,
+    ) -> CoreResult<bool> {
+        let path_text = folder_path_text(path)?;
+        self.with_connection(|db| {
+            let tx = db.transaction()?;
+            let Some(schedule_json) = tx
+                .query_row(
+                    "SELECT content_json FROM schedules WHERE id=?1",
+                    params![schedule_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                tx.commit()?;
+                return Ok(false);
+            };
+            let schedule: Schedule = serde_json::from_str(&schedule_json)?;
+            if !schedule.enabled
+                || !matches!(&schedule.trigger, Trigger::FolderChanged { path: saved } if saved == path)
+            {
+                tx.commit()?;
+                return Ok(false);
+            }
+            let previous: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT path,fingerprint FROM schedule_folder_snapshots WHERE schedule_id=?1",
+                    params![schedule_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let changed = match previous {
+                Some((saved_path, saved_fingerprint)) if saved_path == path_text => {
+                    saved_fingerprint != fingerprint
+                }
+                _ => {
+                    tx.execute(
+                        "INSERT INTO schedule_folder_snapshots(schedule_id,path,fingerprint,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(schedule_id) DO UPDATE SET path=excluded.path,fingerprint=excluded.fingerprint,updated_at=excluded.updated_at",
+                        params![schedule_id.to_string(), path_text, fingerprint, Utc::now().to_rfc3339()],
+                    )?;
+                    false
+                }
+            };
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
+    /// Persist a folder event and its new metadata fingerprint atomically so a
+    /// process crash cannot lose the trigger between observation and journaling.
+    pub(crate) fn record_folder_trigger(
+        &self,
+        schedule_id: Uuid,
+        path: &Path,
+        fingerprint: &str,
+    ) -> CoreResult<bool> {
+        let path_text = folder_path_text(path)?;
+        self.with_connection(|db| {
+            let tx = db.transaction()?;
+            let Some(schedule_json) = tx
+                .query_row(
+                    "SELECT content_json FROM schedules WHERE id=?1",
+                    params![schedule_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                tx.commit()?;
+                return Ok(false);
+            };
+            let mut schedule: Schedule = serde_json::from_str(&schedule_json)?;
+            if !schedule.enabled
+                || schedule.remaining_runs == 0
+                || schedule.expires_at.is_none_or(|expiry| expiry <= Utc::now())
+                || !matches!(&schedule.trigger, Trigger::FolderChanged { path: saved } if saved == path)
+            {
+                tx.commit()?;
+                return Ok(false);
+            }
+            let previous: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT path,fingerprint FROM schedule_folder_snapshots WHERE schedule_id=?1",
+                    params![schedule_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if previous.as_ref().is_some_and(|(saved_path, saved_fingerprint)| {
+                saved_path == &path_text && saved_fingerprint == fingerprint
+            }) {
+                tx.commit()?;
+                return Ok(false);
+            }
+            schedule.trigger_pending = true;
+            tx.execute(
+                "UPDATE schedules SET content_json=?2,enabled=?3,next_run_at=?4 WHERE id=?1",
+                params![
+                    schedule_id.to_string(),
+                    serde_json::to_string(&schedule)?,
+                    schedule.enabled,
+                    schedule.next_run_at.to_rfc3339()
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO schedule_folder_snapshots(schedule_id,path,fingerprint,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(schedule_id) DO UPDATE SET path=excluded.path,fingerprint=excluded.fingerprint,updated_at=excluded.updated_at",
+                params![schedule_id.to_string(), path_text, fingerprint, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     fn load_definitions<T: serde::de::DeserializeOwned>(&self, table: &str) -> CoreResult<Vec<T>> {
         self.with_connection(|db| {
             // table names are private compile-time callers, never IPC input.
@@ -221,7 +400,8 @@ impl LocalStore {
     }
 
     pub fn capture_skill(&self, task: &Task, name: &str) -> CoreResult<Skill> {
-        if task.status != TaskStatus::Succeeded
+        if task.is_setup_check()
+            || task.status != TaskStatus::Succeeded
             || task.undo.is_some()
             || task.actions.is_empty()
             || task
@@ -233,7 +413,7 @@ impl LocalStore {
             ));
         }
         let name = safe_memory_text(name)?;
-        let graph = ActionGraph {
+        let mut graph = ActionGraph {
             goal: task.goal.clone().unwrap_or_else(|| name.clone()),
             nodes: task
                 .current_actions()
@@ -243,6 +423,9 @@ impl LocalStore {
                 })
                 .collect(),
         };
+        for node in &mut graph.nodes {
+            crate::plan_bindings::clear_materialized_content(&mut node.proposal)?;
+        }
         // Reject secrets in action payloads too; a skill is persistent reusable data.
         let serialized = serde_json::to_string(&graph)?;
         if serialized.len() > 1024 * 1024 || crate::knowledge::contains_sensitive(&serialized) {
@@ -382,6 +565,22 @@ impl LocalStore {
     }
 
     pub fn save_schedule(&self, schedule: &Schedule) -> CoreResult<()> {
+        let baseline = if self.folder_snapshot_needs_baseline(schedule)? {
+            match &schedule.trigger {
+                Trigger::FolderChanged { path } => Some(folder_tree_fingerprint(path)?),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.save_schedule_with_baseline(schedule, baseline.as_deref())
+    }
+
+    pub(crate) fn save_schedule_with_baseline(
+        &self,
+        schedule: &Schedule,
+        baseline: Option<&str>,
+    ) -> CoreResult<()> {
         if schedule.enabled
             && (schedule.expires_at.is_none_or(|expiry| {
                 expiry <= Utc::now() || expiry > Utc::now() + Duration::days(90)
@@ -407,7 +606,45 @@ impl LocalStore {
                 "Intervals must be between one minute and one year.".into(),
             ));
         }
-        self.with_connection(|db| {db.execute("INSERT INTO schedules VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json,enabled=excluded.enabled,next_run_at=excluded.next_run_at",params![schedule.id.to_string(),serde_json::to_string(schedule)?,schedule.enabled,schedule.next_run_at.to_rfc3339()])?;Ok(())})
+        let folder_path = match &schedule.trigger {
+            Trigger::FolderChanged { path } => Some(folder_path_text(path)?),
+            _ => None,
+        };
+        let baseline_needed = schedule.enabled && self.folder_snapshot_needs_baseline(schedule)?;
+        if baseline_needed && baseline.is_none() {
+            return Err(CoreError::Storage(
+                "A new folder trigger requires a captured baseline.".into(),
+            ));
+        }
+        if baseline.is_some_and(|fingerprint| {
+            fingerprint.len() != 64
+                || !fingerprint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        }) {
+            return Err(CoreError::InvalidAction(
+                "Invalid folder snapshot fingerprint.".into(),
+            ));
+        }
+        self.with_connection(|db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO schedules VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json,enabled=excluded.enabled,next_run_at=excluded.next_run_at",
+                params![schedule.id.to_string(),serde_json::to_string(schedule)?,schedule.enabled,schedule.next_run_at.to_rfc3339()],
+            )?;
+            if let Some(path) = folder_path {
+                if let Some(fingerprint) = baseline {
+                    tx.execute(
+                        "INSERT INTO schedule_folder_snapshots(schedule_id,path,fingerprint,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(schedule_id) DO UPDATE SET path=excluded.path,fingerprint=excluded.fingerprint,updated_at=excluded.updated_at",
+                        params![schedule.id.to_string(),path,fingerprint,Utc::now().to_rfc3339()],
+                    )?;
+                }
+            } else {
+                tx.execute("DELETE FROM schedule_folder_snapshots WHERE schedule_id=?1", params![schedule.id.to_string()])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Claim and advance in one transaction. An ambiguous crash never retries a firing.
@@ -492,10 +729,12 @@ pub fn instantiate(template: &ActionGraph, task: Uuid) -> CoreResult<ActionGraph
         .collect();
     let mut graph = template.clone();
     for node in &mut graph.nodes {
+        let bindings = crate::plan_bindings::rebind_template(&node.proposal, &ids)?;
+        crate::plan_bindings::clear_materialized_content(&mut node.proposal)?;
         node.proposal.id = ids[&node.proposal.id];
         node.proposal.task_id = task;
         node.proposal.provenance = Provenance::model(vec!["reusable_skill".into()]);
-        node.proposal.metadata.clear();
+        node.proposal.metadata = bindings;
         node.depends_on = node
             .depends_on
             .iter()
@@ -522,6 +761,90 @@ pub struct FolderMonitor {
     state: std::sync::Arc<std::sync::Mutex<WatchState>>,
     watchers: BTreeMap<std::path::PathBuf, notify::RecommendedWatcher>,
 }
+
+const MAX_FOLDER_SNAPSHOT_ENTRIES: usize = 100_000;
+const MAX_FOLDER_SNAPSHOT_DEPTH: usize = 48;
+
+fn folder_path_text(path: &Path) -> CoreResult<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        CoreError::InvalidAction("Background folder paths must be valid Unicode.".into())
+    })
+}
+
+fn folder_snapshot_failure() -> CoreError {
+    CoreError::Storage(
+        "The authorized folder could not be safely fingerprinted within the watcher bounds.".into(),
+    )
+}
+
+fn add_metadata(hasher: &mut Sha256, relative: &Path, metadata: &std::fs::Metadata) {
+    let name = relative.as_os_str().as_bytes();
+    hasher.update((name.len() as u64).to_le_bytes());
+    hasher.update(name);
+    hasher.update(metadata.dev().to_le_bytes());
+    hasher.update(metadata.ino().to_le_bytes());
+    hasher.update(metadata.mode().to_le_bytes());
+    hasher.update(metadata.nlink().to_le_bytes());
+    hasher.update(metadata.len().to_le_bytes());
+    hasher.update(metadata.mtime().to_le_bytes());
+    hasher.update(metadata.mtime_nsec().to_le_bytes());
+    hasher.update(metadata.ctime().to_le_bytes());
+    hasher.update(metadata.ctime_nsec().to_le_bytes());
+}
+
+fn folder_tree_fingerprint_with_limit(root: &Path, maximum_entries: usize) -> CoreResult<String> {
+    let root_metadata = std::fs::symlink_metadata(root).map_err(|_| folder_snapshot_failure())?;
+    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+        return Err(folder_snapshot_failure());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"sage-folder-snapshot-v1");
+    add_metadata(&mut hasher, Path::new(""), &root_metadata);
+    let mut pending = vec![(root.to_path_buf(), PathBuf::new(), 0usize)];
+    let mut entries_seen = 0usize;
+    while let Some((directory, relative_directory, depth)) = pending.pop() {
+        let mut entries = std::fs::read_dir(&directory)
+            .map_err(|_| folder_snapshot_failure())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| folder_snapshot_failure())?;
+        entries.sort_by(|left, right| {
+            left.file_name()
+                .as_bytes()
+                .cmp(right.file_name().as_bytes())
+        });
+        let mut child_directories = Vec::new();
+        for entry in entries {
+            entries_seen = entries_seen.saturating_add(1);
+            if entries_seen > maximum_entries {
+                return Err(folder_snapshot_failure());
+            }
+            let name = entry.file_name();
+            let relative = relative_directory.join(&name);
+            let metadata =
+                std::fs::symlink_metadata(entry.path()).map_err(|_| folder_snapshot_failure())?;
+            add_metadata(&mut hasher, &relative, &metadata);
+            if metadata.is_dir() {
+                if depth >= MAX_FOLDER_SNAPSHOT_DEPTH {
+                    return Err(folder_snapshot_failure());
+                }
+                child_directories.push((entry.path(), relative, depth + 1));
+            }
+        }
+        pending.extend(child_directories.into_iter().rev());
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub(crate) fn folder_tree_fingerprint(root: &Path) -> CoreResult<String> {
+    folder_tree_fingerprint_with_limit(root, MAX_FOLDER_SNAPSHOT_ENTRIES)
+}
+
+pub(crate) async fn folder_tree_fingerprint_async(root: PathBuf) -> CoreResult<String> {
+    tokio::task::spawn_blocking(move || folder_tree_fingerprint(&root))
+        .await
+        .map_err(|_| CoreError::Storage("Folder snapshot worker failed.".into()))?
+}
+
 impl FolderMonitor {
     pub fn new(sender: tokio::sync::mpsc::Sender<()>) -> Self {
         Self {
@@ -545,8 +868,9 @@ impl FolderMonitor {
             std::mem::take(&mut state.errors),
         ))
     }
-    pub fn sync(&mut self, schedules: &[Schedule]) {
+    pub fn sync(&mut self, schedules: &[Schedule]) -> BTreeSet<PathBuf> {
         use notify::Watcher;
+        let mut newly_watched = BTreeSet::new();
         let paths: BTreeSet<_> = schedules
             .iter()
             .filter(|s| {
@@ -594,11 +918,12 @@ impl FolderMonitor {
                     }
                 })
                 .and_then(|mut watcher| {
-                    watcher.watch(&path, notify::RecursiveMode::NonRecursive)?;
+                    watcher.watch(&path, notify::RecursiveMode::Recursive)?;
                     Ok(watcher)
                 });
             match watcher {
                 Ok(watcher) => {
+                    newly_watched.insert(path.clone());
                     self.watchers.insert(path, watcher);
                 }
                 Err(_) => {
@@ -611,6 +936,7 @@ impl FolderMonitor {
                 }
             }
         }
+        newly_watched
     }
 }
 
@@ -646,13 +972,14 @@ mod v2_tests {
         .unwrap();
         store.migrate_workflows().unwrap();
         let now = Utc::now();
+        let watched = tempfile::tempdir().unwrap();
         let mut expected = BTreeSet::new();
         for index in 0..273 {
             let mut value = schedule();
             value.next_run_at = now - Duration::seconds(10);
             if index == 0 {
                 value.trigger = Trigger::FolderChanged {
-                    path: std::env::temp_dir(),
+                    path: watched.path().to_path_buf(),
                 };
             }
             expected.insert(value.id);
@@ -732,5 +1059,110 @@ mod v2_tests {
         assert!(!value.trigger_pending);
         assert_eq!(value.remaining_runs, 0);
         assert!(store.claim_schedule(&mut value).unwrap().is_none());
+    }
+
+    #[test]
+    fn folder_snapshot_tracks_nested_changes_and_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("report.txt");
+        std::fs::write(&file, b"first version").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("private.txt");
+        std::fs::write(&outside_file, b"outside one").unwrap();
+        symlink(outside.path(), root.path().join("external-link")).unwrap();
+
+        let initial = folder_tree_fingerprint(root.path()).unwrap();
+        assert_eq!(initial, folder_tree_fingerprint(root.path()).unwrap());
+        std::fs::write(&file, b"a longer edited version").unwrap();
+        let edited = folder_tree_fingerprint(root.path()).unwrap();
+        assert_ne!(initial, edited, "nested file edits must be observed");
+
+        std::fs::write(&outside_file, b"outside two with different size").unwrap();
+        assert_eq!(edited, folder_tree_fingerprint(root.path()).unwrap());
+    }
+
+    #[test]
+    fn folder_snapshot_enforces_entry_and_depth_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("one"), b"1").unwrap();
+        std::fs::write(root.path().join("two"), b"2").unwrap();
+        assert!(folder_tree_fingerprint_with_limit(root.path(), 1).is_err());
+        assert_eq!(
+            folder_tree_fingerprint_with_limit(root.path(), 2)
+                .unwrap()
+                .len(),
+            64
+        );
+
+        let deep_root = tempfile::tempdir().unwrap();
+        let mut current = deep_root.path().to_path_buf();
+        for _ in 0..=MAX_FOLDER_SNAPSHOT_DEPTH {
+            current.push("d");
+            std::fs::create_dir(&current).unwrap();
+        }
+        assert!(folder_tree_fingerprint(deep_root.path()).is_err());
+    }
+
+    #[test]
+    fn folder_trigger_change_and_fingerprint_commit_atomically() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("report.txt");
+        std::fs::write(&file, b"before").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let database_path = dir.path().join("test.db");
+        let key = crate::secrets::SecretBytes::new(vec![19; 32]);
+        let store = LocalStore::open_encrypted(&database_path, &key).unwrap();
+        store.migrate_workflows().unwrap();
+        let mut value = schedule();
+        value.trigger = Trigger::FolderChanged {
+            path: root.path().to_path_buf(),
+        };
+        store.save_schedule(&value).unwrap();
+        let initial = folder_tree_fingerprint(root.path()).unwrap();
+        assert!(
+            !store
+                .folder_snapshot_changed_or_seed(value.id, root.path(), &initial)
+                .unwrap()
+        );
+        value.name = "Renamed without resetting the snapshot".into();
+        store.save_schedule(&value).unwrap();
+        drop(store);
+
+        std::fs::write(&file, b"after with changed length").unwrap();
+        let changed = folder_tree_fingerprint(root.path()).unwrap();
+        let reopened = LocalStore::open_encrypted(&database_path, &key).unwrap();
+        reopened.migrate_workflows().unwrap();
+        assert!(
+            reopened
+                .folder_snapshot_changed_or_seed(value.id, root.path(), &changed)
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .record_folder_trigger(value.id, root.path(), &changed)
+                .unwrap()
+        );
+        drop(reopened);
+
+        let recovered = LocalStore::open_encrypted(&database_path, &key).unwrap();
+        recovered.migrate_workflows().unwrap();
+        let saved = recovered.schedule(value.id).unwrap().unwrap();
+        assert!(saved.trigger_pending);
+        assert!(
+            !recovered
+                .folder_snapshot_changed_or_seed(value.id, root.path(), &changed)
+                .unwrap()
+        );
+        assert!(
+            !recovered
+                .record_folder_trigger(value.id, root.path(), &changed)
+                .unwrap()
+        );
+        recovered.delete_definition("schedule", value.id).unwrap();
+        assert!(recovered.folder_snapshot_path(value.id).unwrap().is_none());
     }
 }

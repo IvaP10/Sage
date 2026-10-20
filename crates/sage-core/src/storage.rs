@@ -130,20 +130,16 @@ impl LocalStore {
             Some(key) => key,
             None => {
                 if self.path.exists() && !crate::vault::is_plaintext(&self.path)? {
-                    return Err(CoreError::Storage("The encrypted database key is unavailable. Restore its OS credential before opening history.".into()));
+                    return Err(CoreError::Storage("The encrypted database key is unavailable. Restore its local credential file before opening history.".into()));
                 }
-                let mut bytes = vec![0; 32];
-                getrandom::fill(&mut bytes)
-                    .map_err(|_| CoreError::SecretStore("Randomness unavailable".into()))?;
-                let key = crate::secrets::SecretBytes::new(bytes);
-                secrets.set("database-v2", &key)?;
-                key
+                secrets.get_or_create("database-v2", 32)?
             }
         };
         let replacement = Self::open_encrypted(&self.path, &key)?;
         replacement.migrate_knowledge()?;
         replacement.migrate_workflows()?;
         replacement.migrate_world_model()?;
+        replacement.migrate_model_configuration()?;
         replacement.checkpoint_audit(secrets)?;
         replacement.retire_expired_artifacts()?;
         // A verification cursor belongs to one connection and its hooks. Never
@@ -217,6 +213,13 @@ impl LocalStore {
                     payload_digest TEXT NOT NULL,
                     task_id TEXT NOT NULL,
                     accepted_at TEXT NOT NULL,
+                    PRIMARY KEY(principal, request_id)
+                );
+                CREATE TABLE IF NOT EXISTS cancelled_setup_submissions (
+                    principal TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    cancelled_at TEXT NOT NULL,
                     PRIMARY KEY(principal, request_id)
                 );
                 CREATE TABLE IF NOT EXISTS control_scopes (
@@ -1794,6 +1797,10 @@ impl LocalStore {
         };
         let (revision,parent_revision) = self.with_connection(|connection| {
             let transaction = connection.transaction()?;
+            if task.is_setup_check() && let Some(command) = command {
+                let cancelled: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM cancelled_setup_submissions WHERE principal='local-user' AND request_id=?1)", [command.id.to_string()], |row| row.get(0))?;
+                if cancelled { return Err(CoreError::Cancelled.into()); }
+            }
             transaction.execute("INSERT OR IGNORE INTO control_scopes(id,stopped_at) VALUES(?1,NULL)", [task.control_scope().to_string()])?;
             let stopped: bool = transaction.query_row("SELECT stopped_at IS NOT NULL FROM control_scopes WHERE id=?1", [task.control_scope().to_string()], |row| row.get(0))?;
             if stopped { return Err(CoreError::Cancelled.into()); }

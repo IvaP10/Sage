@@ -15,6 +15,7 @@ async function browser() {
   let document = "initial-document", mutations = 0, referenceReads = 0, discoveryReads = 0, textChanges = 0, fieldValue = "", selectedOption = "", selectChanges = 0, linkClicks = 0, activeTabId = 7, nextIdentity, nextReference, nextDiscovery, nextUpdate;
   const domOperations = [];
   let activationAnchor, activationClicks = 0, activationVisible = false;
+  let searchDestination = "https://example.com/search?q=rust+tutorials";
   const referencePayloads = [];
   const replies = [];
   const waiters = new Map();
@@ -65,6 +66,10 @@ async function browser() {
       if (request.args?.[1] === "resolve_link") {
         return [{ frameId: 0, documentId: document, result: { url: "https://example.com/deadlines" } }];
       }
+      if (request.args?.[1] === "resolve_search") {
+        domOperations.push("resolve_search");
+        return [{ frameId: 0, documentId: document, result: { url: searchDestination, query_key: "q" } }];
+      }
       if (request.args?.[1] === "prepare_activation") {
         domOperations.push("prepare_activation");
         activationAnchor = { token: randomUUID(), expires_at_unix_ms: Date.now() + 120_000, before_visible: !request.args[2].action.expected_visible };
@@ -99,7 +104,7 @@ async function browser() {
       return [{ frameId: 0, documentId: document, result: { url: tab.url, origin: new URL(tab.url).origin } }];
     } },
   };
-  vm.runInNewContext(source, { chrome, URL, Date, setTimeout, clearTimeout });
+  vm.runInNewContext(source, { chrome, URL, Date, TextEncoder, setTimeout, clearTimeout });
   await listeners.clicked(tab);
   function waitFor(id, operation = "result") {
     return new Promise((resolve, reject) => {
@@ -123,6 +128,7 @@ async function browser() {
     get mutations() { return mutations; }, get referenceReads() { return referenceReads; }, get discoveryReads() { return discoveryReads; }, get textChanges() { return textChanges; }, get selectChanges() { return selectChanges; }, get linkClicks() { return linkClicks; }, get domOperations() { return domOperations; }, referencePayloads, replies, start,
     get activationClicks() { return activationClicks; },
     setActiveTab(id) { activeTabId = id; },
+    setSearchDestination(url) { searchDestination = url; },
     holdIdentity() { return barrier(value => { nextIdentity = value; }); },
     holdReference() { return barrier(value => { nextReference = value; }); },
     holdDiscovery() { return barrier(value => { nextDiscovery = value; }); },
@@ -147,6 +153,139 @@ function digest(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 const action = { type: "navigate_url", url: "https://example.com/next", new_tab: false };
+
+test("on-demand page inspection reads the active document with an observe-only single-use grant", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const payload = { action: { type: "inspect_browser_page" }, browser_target: target,
+    capability: { ...grant("page-read"), operations: ["observe"] } };
+  const observed = await b.request("execute", payload);
+  assert.equal(observed.success, true, observed.error);
+  assert.equal(observed.effect_state, "not_dispatched");
+  assert.equal(observed.data.observation.page_text, "visible page");
+  assert.equal(observed.data.observation.visible_controls[0].label, "Save");
+  assert.equal(b.referenceReads, 1);
+  assert.equal(b.discoveryReads, 1);
+  assert.equal(b.mutations, 0);
+  assert.equal((await b.request("execute", payload)).success, false);
+  assert.equal(b.referenceReads, 1);
+  const overbroad = await b.request("execute", { ...payload, capability: textGrant("overbroad-read") });
+  assert.equal(overbroad.success, false);
+  b.setActiveTab(8);
+  assert.equal((await b.request("execute", { ...payload, capability: { ...grant("inactive-read"), operations: ["observe"] } })).success, false);
+  assert.equal(b.referenceReads, 1);
+});
+
+test("a foreground change during page inspection discards the entire snapshot", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const barrier = b.holdReference();
+  const running = b.start("execute", { action: { type: "inspect_browser_page" }, browser_target: target,
+    capability: { ...grant("changed-page-read"), operations: ["observe"] } });
+  await barrier.ready;
+  b.setActiveTab(8);
+  barrier.release();
+  const result = await running.response;
+  assert.equal(result.success, false);
+  assert.equal(result.effect_state, "not_dispatched");
+  assert.equal(result.data?.observation, undefined);
+  assert.equal(b.mutations, 0);
+});
+
+test("paired search prepares an exact destination, navigates once and verifies a new document", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const search = { type: "search_browser_page", selector: { role: "searchbox", label: "Search" }, query: "rust tutorials" };
+  const prepared = await b.request("prepare_search", { browser_target: target, ...search });
+  assert.equal(prepared.success, true, prepared.error);
+  assert.equal(b.mutations, 0);
+  const payload = { browser_target: target, browser_search_url: prepared.data.url, action: search, capability: textGrant("search-once") };
+  const result = await b.request("execute", payload);
+  assert.equal(result.success, true, result.error);
+  assert.equal(result.effect_state, "dispatched");
+  assert.equal(result.data.browser_target.url, prepared.data.url);
+  assert.notEqual(result.data.browser_target.document_id, target.document_id);
+  assert.equal(b.mutations, 1);
+  assert.deepEqual(b.domOperations, ["resolve_search", "resolve_search"]);
+  assert.equal((await b.request("execute", payload)).success, false);
+  assert.equal(b.mutations, 1);
+});
+
+test("changed search forms, origins, inactive tabs and Stop all prevent search dispatch", async () => {
+  for (const change of [
+    b => b.setSearchDestination("https://example.com/changed?q=rust+tutorials"),
+    b => b.setActiveTab(8),
+    () => {},
+    () => {},
+  ].entries()) {
+    const [index, mutate] = change;
+    const b = await browser();
+    const target = (await b.request("binding")).data;
+    const search = { type: "search_browser_page", selector: { role: "searchbox", label: "Search" }, query: "rust tutorials" };
+    const prepared = await b.request("prepare_search", { browser_target: target, ...search });
+    mutate(b);
+    const payload = { browser_target: target, browser_search_url: index === 2 ? "https://other.example/search?q=rust+tutorials" : prepared.data.url,
+      action: search, capability: textGrant(`search-denied-${index}`) };
+    let result;
+    if (index === 3) {
+      const barrier = b.holdIdentity();
+      const running = b.start("execute", payload);
+      await barrier.ready;
+      await b.cancel(running.id);
+      barrier.release();
+      result = await running.response;
+    } else result = await b.request("execute", payload);
+    assert.equal(result.success, false);
+    assert.equal(result.effect_state, "not_dispatched");
+    assert.equal(b.mutations, 0);
+  }
+});
+
+test("GET search resolution encodes only the explicit query and never reads or changes field contents", async () => {
+  const query = "café & C++ 🙂";
+  const prepared = await runPageField({ role: "combobox", label: "Search", name: "q", value: "private draft",
+    form: { method: "get", target: "_self", action: "/results?mode=video" } }, "resolve_search",
+    { selector: { role: "combobox", label: "Search" }, query });
+  assert.equal(prepared.result.error, undefined, prepared.result.error);
+  const destination = new URL(prepared.result.url);
+  assert.equal(destination.origin, "https://example.com");
+  assert.equal(destination.pathname, "/results");
+  assert.equal(destination.searchParams.get("q"), query);
+  assert.deepEqual([...destination.searchParams.keys()], ["mode", "q"]);
+  assert.equal(prepared.valueReads, 0);
+  assert.equal(prepared.value, "private draft");
+  assert.equal(prepared.events.length, 0);
+});
+
+test("GET search refuses unsafe or ambiguous fields and unsupported form submissions", async () => {
+  const form = { method: "get", action: "https://example.com/search" };
+  for (const variant of [
+    { form: undefined }, { form: { ...form, method: "post" } },
+    { form: { ...form, target: "_blank" } }, { form: { ...form, action: "https://other.example/search" } },
+    { form: { ...form, action: "https://name:secret@example.com/search" } },
+    { form: { ...form, action: "https://example.com/search#fragment" } },
+    { name: "" }, { type: "password" }, { type: "number" },
+    { autocomplete: "one-time-code" }, { label: "API key" }, { visible: false }, { duplicates: 2 },
+  ]) {
+    const rejected = await runPageField({ form, name: "q", label: "Search", ...variant }, "resolve_search",
+      { selector: { role: "textbox", label: variant.label || "Search" }, query: "rust tutorials" });
+    assert.ok(rejected.result.error, JSON.stringify(variant));
+    assert.equal(rejected.valueReads, 0);
+    assert.equal(rejected.events.length, 0);
+  }
+});
+
+test("editable combobox text entry succeeds while a native select cannot be treated as a text field", async () => {
+  const result = await runPageField({ role: "combobox", label: "Search" }, "set_text",
+    { selector: { role: "combobox", label: "Search" }, text: "rust tutorials" });
+  assert.equal(result.result.error, undefined, result.result.error);
+  assert.equal(result.result.value_sha256, digest("rust tutorials"));
+  assert.equal(result.value, "rust tutorials");
+  const select = await runPageField({ tag: "SELECT", role: "combobox", label: "Country" }, "set_text",
+    { selector: { role: "combobox", label: "Country" }, text: "Canada" });
+  assert.ok(select.result.error);
+  assert.equal(select.events.length, 0);
+});
 
 function runPageReference(elements, selectedText = "selected") {
   const privateElements = elements.filter(element => element.private);
@@ -315,13 +454,14 @@ async function runPageDiscovery(elements) {
   return { result: await context.__pageOperation("https://example.com", "discover", {}), element };
 }
 
-async function runPageField({ type = "text", autocomplete, label = "Message", value = "", visible = true, duplicates = 1 } = {}, operation = "set_text", payload = { selector: { role: "textbox", label }, text: "Hello from Sage" }) {
+async function runPageField({ type = "text", role, tag = "INPUT", form, name, autocomplete, label = "Message", value = "", visible = true, duplicates = 1 } = {}, operation = "set_text", payload = { selector: { role: "textbox", label }, text: "Hello from Sage" }) {
   let currentValue = value;
+  let valueReads = 0;
   const events = [];
-  const attributes = { type, "aria-label": label, ...(autocomplete ? { autocomplete } : {}) };
+  const attributes = { type, "aria-label": label, ...(role ? { role } : {}), ...(name ? { name } : {}), ...(autocomplete ? { autocomplete } : {}) };
   const element = {
-    tagName: "INPUT", disabled: false, readOnly: false, isContentEditable: false, childElementCount: 0,
-    get value() { return currentValue; },
+    tagName: tag, form, disabled: false, readOnly: false, isContentEditable: false, childElementCount: 0,
+    get value() { valueReads++; return currentValue; },
     getAttribute(name) { return Object.hasOwn(attributes, name) ? attributes[name] : null; },
     matches(selector) {
       const actualType = String(attributes.type || "").toLowerCase();
@@ -353,11 +493,11 @@ async function runPageField({ type = "text", autocomplete, label = "Message", va
     chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
     document: { querySelectorAll() { return Array.from({ length: duplicates }, () => element); } },
     location: { origin: "https://example.com", href: "https://example.com/app" },
-    HTMLInputElement, HTMLTextAreaElement, InputEvent, Event, TextEncoder, Uint8Array, crypto: webcrypto,
+    HTMLInputElement, HTMLTextAreaElement, InputEvent, Event, URL, TextEncoder, Uint8Array, crypto: webcrypto,
   };
   vm.runInNewContext(`${source}; globalThis.__pageOperation = pageOperation;`, context);
   const result = await context.__pageOperation("https://example.com", operation, payload);
-  return { result, element, events, value: currentValue };
+  return { result, element, events, value: currentValue, valueReads };
 }
 
 async function runPageSelect({ label = "Country", options = [

@@ -1,0 +1,35 @@
+Goal builder typed metadata smoke checks passed
+Passed: 1,000 ordered concurrent frames, reordered acknowledgements, bounded writes, and stable bounded submission retries.
+Passed: active cancellation, Stop before admission, bounded workers, and cancellation of all workers on disconnect.
+Presentation refresh: bursts, in-flight invalidation, disconnect, timeout, recovery passed
+Native activation selector, serialization, identity, expiry and one-use permit checks passed.
+This runner's Accessibility permission: false. No UI effect was dispatched.
+The production native actor refused preparation without Accessibility permission.
+/Users/ivanpadeliya/Desktop/Sage/apps/macos/Sources/SageMac/AccessibilityDictationTarget.swift:188:23: warning: 'unsafeBitCast' from 'AnyObject' to 'AXUIElement' can be replaced with 'unsafeDowncast'
+186 |             throw AccessibilityDictationError.noFocusedControl
+187 |         }
+188 |         let element = unsafeBitCast(rawElement, to: AXUIElement.self)
+    |                       `- warning: 'unsafeBitCast' from 'AnyObject' to 'AXUIElement' can be replaced with 'unsafeDowncast'
+189 |         _ = AXUIElementSetMessagingTimeout(element, 1.0)
+190 |         var processID: pid_t = 0
+
+/Users/ivanpadeliya/Desktop/Sage/apps/macos/Sources/SageMac/AccessibilityDictationTarget.swift:217:21: warning: 'unsafeBitCast' from 'AnyObject' to 'AXValue' can be replaced with 'unsafeDowncast'
+215 |             throw AccessibilityDictationError.unsupportedControl
+216 |         }
+217 |         let value = unsafeBitCast(rawValue, to: AXValue.self)
+    |                     `- warning: 'unsafeBitCast' from 'AnyObject' to 'AXValue' can be replaced with 'unsafeDowncast'
+218 |         var range = CFRange()
+219 |         guard AXValueGetValue(value, .cfRange, &range) else {
+Dictation field placement, display coordinates, secure roles, exclusions, target identity and expiry passed.
+10,000 geometry checks: 0.004791166 seconds, 3853 visible placements. This excludes native AX and speech latency.
+Untrusted inspection refused without requesting permission or reading field content.
+/Users/ivanpadeliya/Desktop/Sage/apps/macos/Sources/SageMac/VoiceInputController.swift:553:15: warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+551 |         deliver: @escaping @MainActor @Sendable (VoiceAudioBuffer) -> Void
+552 |     ) {
+553 |         input.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, _ in
+    |               `- warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+554 |             guard let snapshot = VoiceAudioBuffer(copying: buffer) else { return }
+555 |             Task { @MainActor in deliver(snapshot) }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+Canceled dictation startup stayed idle without requesting microphone or speech access.

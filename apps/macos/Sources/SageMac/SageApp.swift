@@ -9,10 +9,33 @@ struct SageApp: App {
     @State private var model = AppModel()
     @Environment(\.openWindow) private var openWindow
 
+    private var taskCommands: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New chat") {
+                model.newTask()
+                openWindow(id: "main")
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+            .keyboardShortcut("n", modifiers: [.command])
+            Divider()
+            Button("Plan a task…", action: model.openGoalBuilder)
+                .disabled(model.connectionState != .connected || model.worldModelBusy || model.learningSessionID != nil || model.pendingDecision != nil)
+            Button("Copy file…", action: model.openFileStreamCopy)
+                .disabled(model.connectionState != .connected || model.worldModelBusy || model.learningSessionID != nil || model.pendingDecision != nil)
+            Divider()
+            Button("Voice input") {
+                model.toggleVoiceInput()
+            }
+            Button("Open companion") {
+                appDelegate.toggleCompanion()
+            }
+        }
+    }
+
     var body: some Scene {
-        WindowGroup("Sage", id: "main") {
+        Window("Sage", id: "main") {
             MainView(model: model)
-                .frame(minWidth: 920, minHeight: 640)
+                .frame(minWidth: 760, minHeight: 560)
                 .preferredColorScheme(.dark)
                 .tint(SageTheme.accent)
                 .task {
@@ -26,6 +49,7 @@ struct SageApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1_120, height: 760)
+        .commands { taskCommands }
 
         Window("Pair Sage devices", id: "peer-pairing") {
             PeerPairingWindow(model: model)
@@ -35,163 +59,36 @@ struct SageApp: App {
                 .task { await model.start() }
         }
         .defaultSize(width: 620, height: 700)
-        .commands {
-            CommandGroup(after: .newItem) {
-                Button("New chat") {
-                    model.newTask()
-                }
-                .keyboardShortcut("n", modifiers: [.command])
-                Button("Voice input") {
-                    model.toggleVoiceInput()
-                }
-                Button("Open companion") {
-                    appDelegate.toggleCompanion()
-                }
-            }
-        }
+        .commands { taskCommands }
 
         MenuBarExtra {
-            Button("Open companion") {
-                appDelegate.toggleCompanion()
-            }
-            Button("Open Sage") {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-            }
-            Button("New chat") {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                model.newTask()
-            }
-            Button(model.worldModelBusy ? "Discovering current app…" : "Discover current app") {
-                model.discoverCurrentApplication()
-            }
-            .disabled(model.worldModelBusy || model.learningSessionID != nil)
-            Button("Browser discovery (awaiting live acceptance)") {
-                model.discoverPairedBrowser()
-            }
-            .disabled(true)
-            .help("Browser discovery stays unavailable until the exact paired-tab flow passes live Chrome acceptance.")
-            Button(model.worldModelBusy ? "Discovering local renderers…" : "Discover local media renderers") {
-                model.discoverLocalMediaRenderers()
-            }
-            .disabled(model.worldModelBusy || model.learningSessionID != nil)
-            .help("A passive private-LAN scan reads UPnP descriptions only. Devices remain untrusted and receive no control commands.")
-            Button(model.peerDiscoveryBusy ? "Searching for Sage devices…" : "Discover Sage devices") {
-                model.discoverSagePeers()
-            }
-            .disabled(model.worldModelBusy || !model.sagePeerDiscoveryAvailable)
-            .help("Reads signed one-hop LAN announcements. Discovery does not trust or authorize a device.")
-            Button("Pair Sage devices…") {
-                openWindow(id: "peer-pairing")
-                NSApplication.shared.activate(ignoringOtherApps: true)
-            }
-            .disabled(!model.sagePeerPairingAvailable)
-            if !model.sagePeerCandidates.isEmpty {
-                Section("Unpaired Sage devices") {
-                    Text("A signed announcement proves possession of a device key only. These candidates are not trusted and have no access.")
-                    ForEach(model.sagePeerCandidates) { candidate in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Peer \(candidate.shortID)…")
-                            Text(candidate.pairingAddress)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("Discovery expires \(Date(timeIntervalSince1970: Double(candidate.expiresAtUnixMs) / 1_000), style: .relative)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+            SageMenuBarPanel(
+                model: model,
+                openSage: {
+                    openWindow(id: "main")
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                },
+                openNewChat: {
+                    model.newTask()
+                    openWindow(id: "main")
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                },
+                openCompanion: { appDelegate.toggleCompanion() },
+                openSettings: {
+                    model.settingsVisible = true
+                    openWindow(id: "main")
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                },
+                openPairing: {
+                    openWindow(id: "peer-pairing")
+                    NSApplication.shared.activate(ignoringOtherApps: true)
                 }
-            }
-            if !model.upnpRendererCandidates.isEmpty {
-                Section("Unpaired renderer candidates") {
-                    Text("Passive discovery only. These devices are not trusted and cannot be controlled.")
-                    ForEach(model.upnpRendererCandidates) { candidate in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(candidate.friendlyName)
-                            Text("\(candidate.manufacturer ?? "Unknown maker") · \(candidate.modelName ?? candidate.deviceType) · \(candidate.source)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if let state = model.upnpRendererTransportStates[candidate.id] {
-                                Text("Reported playback: \(state)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let formats = model.upnpRendererProtocolSummaries[candidate.id] {
-                                Text("Advertised receiver formats: \(formats)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Button("Read playback state") {
-                                model.observeRendererTransport(candidate)
-                            }
-                            .disabled(model.worldModelBusy || model.learningSessionID != nil)
-                            .help("Revalidates the discovered renderer and requests read-only AVTransport state. The response remains untrusted.")
-                            if candidate.connectionManagerServiceType != nil {
-                                Button("Read receiver formats") {
-                                    model.observeRendererProtocolInfo(candidate)
-                                }
-                                .disabled(model.worldModelBusy || model.learningSessionID != nil)
-                                .help("Revalidates the renderer and reads its advertised ConnectionManager formats. This does not pair, stream, or control playback.")
-                            }
-                        }
-                    }
-                }
-            }
-            if !model.controllerDrafts.isEmpty {
-                Section("Controller drafts") {
-                    Text("Review only checks the saved steps against the current app. Run once starts a task with fresh approval for each effect.")
-                    ForEach(model.controllerDrafts) { draft in
-                        Button("\(draft.systemLabel) · \(draft.stepCount) steps · \(draft.status)") {
-                            openWindow(id: "main")
-                            NSApplication.shared.activate(ignoringOtherApps: true)
-                            model.inspectControllerDraft(draft)
-                        }
-                        .disabled(model.worldModelBusy || model.pendingDecision != nil)
-                    }
-                }
-            }
-            if !model.learningCandidates.isEmpty, model.learningSessionID == nil {
-                Section("Learning inbox") {
-                    Text("Sage found controls that may support a reversible test in \(model.learningCandidates[0].systemLabel). Nothing has been activated.")
-                    Text("Approval covers only the named control, for up to 20 probes or 10 minutes. Each probe must restore and verify its original value.")
-                    ForEach(model.learningCandidates) { candidate in
-                        Button("Approve reversible test: \(candidate.label)") {
-                            model.approveLearningCandidate(candidate)
-                        }
-                        .disabled(model.worldModelBusy)
-                    }
-                }
-            }
-            if let candidate = model.learningApprovedCandidate,
-               model.learningSessionID != nil {
-                Section("Approved learning session") {
-                    Text("\(candidate.systemLabel) • \(candidate.label) (\(candidate.role))")
-                    if let expiresAt = model.learningExpiresAt {
-                        Text("Expires \(expiresAt, style: .relative). Stop, lock, or adapter disconnect ends this session.")
-                    } else {
-                        Text("This approval is limited to the named control and will expire within 10 minutes. Stop, lock, or adapter disconnect ends it.")
-                    }
-                    Button(model.worldModelBusy ? "Probe settling…" : "Run one reversible test") {
-                        model.runApprovedLearningProbe()
-                    }
-                    .disabled(model.worldModelBusy)
-                    Button("Stop and revoke learning approval") {
-                        model.stopLearningSession()
-                    }
-                    .disabled(model.worldModelBusy)
-                }
-            }
-            if !model.worldModelStatus.isEmpty {
-                Text(model.worldModelStatus)
-                    .lineLimit(3)
-            }
-            Divider()
-            Button("Quit Sage") {
-                NSApplication.shared.terminate(nil)
-            }
+            )
         } label: {
             SageMenuBarIcon(hasLearningRequests: !model.learningCandidates.isEmpty && model.learningSessionID == nil)
                 .accessibilityLabel(model.learningCandidates.isEmpty ? "Sage" : "Sage, \(model.learningCandidates.count) learning requests")
         }
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -371,9 +268,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let globalShortcutController = GlobalShortcutController()
     private let globalDictationShortcutController = GlobalShortcutController(signature: 0x53444943)
     private var companionOverlayController: CompanionOverlayController?
+    private var dictationFieldControl: DictationFieldControl?
+    private var browserIdentityWarmup: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
+        if let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") {
+            browserIdentityWarmup = SignedApplicationIdentity.prewarm(chrome)
+        }
     }
 
     func configureCompanion(model: AppModel, openMainWindow: @escaping @MainActor () -> Void) {
@@ -392,6 +294,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         registerCompanionShortcut(preference: model.companionShortcutPreference)
         registerDictationShortcut(preference: model.dictationShortcutPreference)
+        if dictationFieldControl == nil {
+            dictationFieldControl = DictationFieldControl(model: model)
+        }
+        model.onDictationFieldControlPreferenceChange = { [weak self] enabled in
+            self?.dictationFieldControl?.setEnabled(enabled)
+        }
+        dictationFieldControl?.setEnabled(model.dictationFieldControlEnabled)
     }
 
     func toggleCompanion() {
@@ -420,9 +329,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        browserIdentityWarmup?.cancel()
         globalShortcutController.uninstall()
         globalDictationShortcutController.uninstall()
         companionOverlayController?.hide()
+        dictationFieldControl?.stop()
         model?.stop()
     }
 }
