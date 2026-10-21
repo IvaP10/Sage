@@ -371,9 +371,10 @@ fn target_resource(action: &Action) -> String {
             format!("{} vs {}", first.display(), second.display())
         }
         Action::DownloadFile { destination, .. } => destination.to_string_lossy().into_owned(),
+        Action::OpenBrowserTab { url, .. } => url.clone(),
         Action::OpenApplication { application }
+        | Action::OpenUserFolder { application, .. }
         | Action::InspectApplication { application }
-        | Action::OpenBrowserTab { application, .. }
         | Action::SetApplicationControl { application, .. }
         | Action::ActivateApplicationControl { application, .. }
         | Action::SetApplicationToggle { application, .. }
@@ -390,7 +391,8 @@ fn target_resource(action: &Action) -> String {
         | Action::SelectBrowserOption { .. }
         | Action::FollowBrowserLink { .. }
         | Action::ActivateBrowserControl { .. }
-        | Action::ScrollBrowserPage { .. } => "paired browser".into(),
+        | Action::ScrollBrowserPage { .. }
+        | Action::BrowserTabControl { .. } => "paired browser".into(),
         Action::SubmitForm { origin, form_id } => format!("{origin}#{form_id}"),
         Action::RunCommand { program, .. } => program.clone(),
         Action::InstallApplication { source } => source.clone(),

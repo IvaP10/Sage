@@ -2911,38 +2911,6 @@ struct RunSubmission {
     folder_check: bool,
 }
 
-/// A complete one-step browser-opening sentence is itself the user's exact
-/// authorization for that URL. Keep this exception tied to the Core-compiled
-/// intent and its live action binding; model proposals and saved routines must
-/// still pass through the normal approval flow.
-fn direct_user_browser_request(task: &Task, action_id: Uuid, proposal: &ActionProposal) -> bool {
-    if !matches!(&proposal.action, Action::OpenBrowserTab { .. })
-        || proposal.provenance.source != crate::domain::ProvenanceSource::User
-        || !proposal.provenance.carries_user_authority()
-        || proposal.metadata.get("intent_compiler").map(String::as_str) != Some("1")
-    {
-        return false;
-    }
-
-    let Some(binding) = task
-        .intent
-        .as_ref()
-        .and_then(|intent| intent.steps.iter().find(|step| step.action_id == action_id))
-    else {
-        return false;
-    };
-    if binding.action != proposal.action {
-        return false;
-    }
-
-    let scopes = task
-        .contract
-        .as_ref()
-        .map_or(&[][..], |contract| contract.resources.as_slice());
-    crate::intent::compile(&task.request, scopes)
-        .is_some_and(|intent| intent.steps.len() == 1 && intent.steps[0].action == proposal.action)
-}
-
 pub struct SageCore {
     config: CoreConfig,
     model: Arc<crate::model_configuration::ModelConfiguration>,
@@ -3845,6 +3813,10 @@ impl SageCore {
         tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_at));
         StateSnapshot {
             tasks,
+            browser_tab_opening_connected: self
+                .adapters
+                .supports_feature("browser", "browser_tab_opening_v2")
+                .await,
             core_version: env!("CARGO_PKG_VERSION").into(),
             storage_locked: self.store.is_locked(),
             pending_approvals: self
@@ -4049,7 +4021,9 @@ impl SageCore {
         }
         let action = intent.steps[0].action.clone();
         match &action {
-            Action::OpenApplication { .. } if !cfg!(target_os = "macos") => {
+            Action::OpenApplication { .. } | Action::OpenUserFolder { .. }
+                if !cfg!(target_os = "macos") =>
+            {
                 return Err(CoreError::ExecutorUnavailable(
                     "Starting app steps during speech is currently available on macOS only".into(),
                 ));
@@ -4839,9 +4813,34 @@ impl SageCore {
             // A local grammar removes the model round trip, not the broker's
             // policy, scoped file checks, prepared-target checks or verification.
             // The exact direct browser-open request is its own one-shot approval.
-            let (graph, binding) = intent.bind(task.id, request.clone());
+            let (mut graph, binding) = intent.bind(task.id, request.clone());
+            if streamed_prefix.is_some() {
+                // A partial voice transcript is not the completed user
+                // request. Keep the app-launch approval until speech finalizes.
+                for node in &mut graph.nodes {
+                    node.proposal
+                        .metadata
+                        .insert("streamed_prefix".into(), "1".into());
+                }
+            }
             task.install_plan(graph).map_err(CoreError::InvalidAction)?;
             task.intent = Some(binding);
+        } else if task.model_connection_check.is_none()
+            && continuation.is_none()
+            && background_expiry.is_none()
+            && streamed_prefix.is_none()
+            && let Some(intent) = crate::intent::native_playback_request(&request)
+        {
+            // Open the requested native app, but retain the missing playback
+            // capability as an explicit incomplete outcome. Never ask a model
+            // to replace a native app request with a website.
+            let mut graph = intent.graph(task.id, request.clone());
+            for node in &mut graph.nodes {
+                node.proposal
+                    .metadata
+                    .insert("unsupported_native_playback".into(), "1".into());
+            }
+            task.install_plan(graph).map_err(CoreError::InvalidAction)?;
         } else if task.model_connection_check.is_none()
             && continuation.is_none()
             && background_expiry.is_none()
@@ -5491,6 +5490,16 @@ impl SageCore {
                 return self.finish_answer(task_id, answer).await;
             }
         }
+        if !initial.is_setup_check()
+            && initial.model_connection_check.is_none()
+            && !initial.workflow_run
+            && initial.continuation_of.is_none()
+            && initial.actions.is_empty()
+            && initial.tool_results.is_empty()
+            && let Some(answer) = crate::direct_answers::answer(&initial.request)
+        {
+            return self.finish_answer(task_id, answer).await;
+        }
         let mut repairs = 0;
         loop {
             self.wait_until_runnable(task_id).await?;
@@ -5559,6 +5568,16 @@ impl SageCore {
                 self.wait_until_runnable(task_id).await?;
                 let current = self.get_task(task_id).await?;
                 if workflow && current.is_complete() {
+                    if current.actions.values().any(|state| {
+                        state
+                            .proposal
+                            .metadata
+                            .contains_key("unsupported_native_playback")
+                    }) {
+                        return self.finalize_task(task_id, crate::finalization::Finish::Incomplete(
+                            "The requested music app is open. Sage cannot start a specific track in the native app yet. Sage did not start or verify the requested track.".into(),
+                        )).await.map(|_| ());
+                    }
                     if !self.procedure_completion_satisfied(&current)? {
                         return Err(CoreError::ExecutorUnavailable(
                             "The goal procedure stopped before every required step had fresh verified completion; review the current system and submit a new goal to continue".into(),
@@ -5903,6 +5922,43 @@ impl SageCore {
 
     async fn finish_answer(&self, task_id: Uuid, answer: String) -> CoreResult<()> {
         self.wait_until_runnable(task_id).await?;
+        let task = self.get_task(task_id).await?;
+        let repeated_request =
+            crate::model::reject_action_request_echo(&task.request, &answer).is_err();
+        let safe_deferral = crate::model::normalize_safe_action_deferral(&answer);
+        if task.actions.is_empty()
+            && (repeated_request
+                || (task.continuation_of.is_none()
+                    && crate::intent::request_requires_execution(&task.request)
+                    && safe_deferral.is_none()))
+        {
+            let explanation = if repeated_request {
+                "No operation was completed. The model repeated the request instead of providing an answer or executable plan."
+            } else {
+                "The request required an operation, but the model produced no executable action plan. No operation was completed."
+            };
+            return self
+                .finalize_task(
+                    task_id,
+                    crate::finalization::Finish::Failure(explanation.into()),
+                )
+                .await
+                .map(|_| ());
+        }
+        if let Some(safe_deferral) = safe_deferral
+            && task.actions.is_empty()
+            && task.continuation_of.is_none()
+        {
+            return self
+                .finalize_task(task_id, crate::finalization::Finish::Failure(safe_deferral))
+                .await
+                .map(|_| ());
+        }
+        let answer = if repeated_request {
+            crate::domain::ExecutionFacts::for_task(&task).summary()
+        } else {
+            answer
+        };
         self.finalize_task(task_id, crate::finalization::Finish::Answer(answer))
             .await
             .map(|_| ())
@@ -6247,9 +6303,43 @@ impl SageCore {
         let mut proposal =
             crate::execution::io::bounded_read(move |_| resolver.prepare_proposal(&raw)).await?;
         self.enforce_interaction_mode(&proposal.action)?;
-        self.compiler
-            .compile(proposal.clone(), &self.current_availability().await)?;
-        if proposal.action.domain() == crate::domain::ExecutionDomain::Browser {
+        if let Action::OpenBrowserTab { application, .. } = &proposal.action
+            && task.dependencies.get(&action_id).is_some_and(|dependencies| {
+                dependencies.iter().any(|id| {
+                    task.actions.get(id).is_some_and(|state| {
+                        state.status == ActionStatus::Succeeded
+                            && matches!(&state.proposal.action, Action::OpenApplication { application: launched } if launched == application)
+                    })
+                })
+            })
+        {
+            // The MV3 companion's reconnect alarm can take 30 seconds after
+            // Sage restarts. Wait for that connection before the first URL
+            // dispatch; never retry an action or switch executors.
+            if !self
+                .adapters
+                .supports_feature("browser", "browser_tab_opening_v2")
+                .await
+            {
+                self.update_action(task_id, action_id, |state| {
+                    state.summary = Some("Waiting for the Chrome companion to reconnect".into());
+                    Ok(())
+                })
+                .await?;
+                self.adapters
+                    .wait_for_feature(
+                        "browser",
+                        "browser_tab_opening_v2",
+                        std::time::Duration::from_secs(35),
+                    )
+                    .await;
+            }
+        }
+        let availability = self.current_availability().await;
+        self.compiler.compile(proposal.clone(), &availability)?;
+        if proposal.action.domain() == crate::domain::ExecutionDomain::Browser
+            && !matches!(proposal.action, Action::OpenBrowserTab { .. })
+        {
             let target: crate::browser_target::BrowserTarget = serde_json::from_value(
                 self.adapters
                     .request("browser", "binding", json!({}))
@@ -6266,6 +6356,7 @@ impl SageCore {
                     | Action::FollowBrowserLink { .. }
                     | Action::ActivateBrowserControl { .. }
                     | Action::ScrollBrowserPage { .. }
+                    | Action::BrowserTabControl { .. }
             ) {
                 proposal.target_resource = target.origin.clone();
             }
@@ -6390,28 +6481,83 @@ impl SageCore {
                     .metadata
                     .insert("browser_scroll_start_y".into(), start_y.to_string());
             }
+            if let Action::BrowserTabControl { operation } = &proposal.action {
+                let prepared = self
+                    .adapters
+                    .request(
+                        "browser",
+                        "prepare_tab_control",
+                        json!({"browser_target":target,"operation":operation}),
+                    )
+                    .await?;
+                let prepared_target: crate::browser_target::BrowserTarget =
+                    serde_json::from_value(prepared["browser_target"].clone())?;
+                let before: crate::domain::BrowserTabState =
+                    serde_json::from_value(prepared["state"].clone())?;
+                let after = operation.expected_state(&before).ok_or_else(|| {
+                    CoreError::InvalidAction(
+                        "Current browser tab state cannot safely perform this control".into(),
+                    )
+                })?;
+                if prepared_target != target {
+                    return Err(CoreError::CapabilityRejected(
+                        "Paired tab changed during tab-control preparation".into(),
+                    ));
+                }
+                proposal.metadata.insert(
+                    "browser_tab_control_before".into(),
+                    serde_json::to_string(&before)?,
+                );
+                proposal.metadata.insert(
+                    "browser_tab_control_after".into(),
+                    serde_json::to_string(&after)?,
+                );
+            }
         }
-        if let Action::OpenBrowserTab { application, url } = &proposal.action {
-            let session = self.adapters.session_id("native").await.ok_or_else(|| {
-                CoreError::ExecutorUnavailable("The native browser adapter disconnected".into())
+        if let Action::OpenBrowserTab {
+            application,
+            url,
+            new_window,
+        } = proposal.action.clone()
+        {
+            let native_session = self.adapters.session_id("native").await.ok_or_else(|| {
+                CoreError::ExecutorUnavailable("The native Sage client disconnected".into())
             })?;
-            let target = self.prepared_application(application).await?;
-            if self.adapters.session_id("native").await.as_ref() != Some(&session) {
+            let target = self.prepared_application(&application).await?;
+            if self.adapters.session_id("native").await.as_ref() != Some(&native_session) {
                 return Err(CoreError::ExecutorUnavailable(
-                    "The native browser session changed during preparation".into(),
+                    "The native Sage client changed during browser preparation".into(),
+                ));
+            }
+            let browser_session = self.adapters.session_id("browser").await.ok_or_else(|| {
+                CoreError::ExecutorUnavailable(
+                    "Connect the Sage Chrome companion before opening a browser tab. No URL was sent.".into(),
+                )
+            })?;
+            if !self
+                .adapters
+                .supports_feature("browser", "browser_tab_opening_v2")
+                .await
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The connected Sage Chrome companion lacks verified new-tab support. No URL was sent.".into(),
                 ));
             }
             proposal.action = Action::OpenBrowserTab {
                 application: target.identifier.clone(),
                 url: url.clone(),
+                new_window,
             };
-            proposal.target_resource = target.identifier.clone();
+            proposal.target_resource = crate::browser_launch::resource_origin(&url)?;
             proposal
                 .metadata
                 .insert("application_target".into(), serde_json::to_string(&target)?);
             proposal
                 .metadata
-                .insert("application_browser_session".into(), session);
+                .insert("browser_open_native_session".into(), native_session);
+            proposal
+                .metadata
+                .insert("browser_open_session".into(), browser_session);
         } else if let Action::OpenApplication { application }
         | Action::InspectApplication { application } = &proposal.action
         {
@@ -6428,6 +6574,20 @@ impl SageCore {
             };
             proposal.target_resource = target.identifier.clone();
             // Always replace model-supplied metadata with the native observation.
+            proposal
+                .metadata
+                .insert("application_target".into(), serde_json::to_string(&target)?);
+        } else if let Action::OpenUserFolder {
+            application,
+            folder,
+        } = &proposal.action
+        {
+            let target = self.prepared_application(application).await?;
+            proposal.action = Action::OpenUserFolder {
+                application: target.identifier.clone(),
+                folder: *folder,
+            };
+            proposal.target_resource = target.identifier.clone();
             proposal
                 .metadata
                 .insert("application_target".into(), serde_json::to_string(&target)?);
@@ -6468,11 +6628,15 @@ impl SageCore {
                 is_recovery_attempt: task.recovery_attempt,
             },
         )?;
-        let direct_browser_request = direct_user_browser_request(&task, action_id, &proposal);
-        let scoped = task
-            .contract
-            .as_ref()
-            .is_some_and(|scope| scope.covers(&proposal.action));
+        // Routine opening is task scope, including a model-proposed opening.
+        // The signed target, bounded destination, one-use grant and independent
+        // readback below remain mandatory. Partial voice input is not scope.
+        let scoped = (crate::policy::routine_opening(&proposal.action)
+            && !proposal.metadata.contains_key("streamed_prefix"))
+            || task
+                .contract
+                .as_ref()
+                .is_some_and(|scope| scope.covers(&proposal.action));
         let mut approved = false;
         match decision {
             PolicyDecision::Deny { reason, .. } => {
@@ -6490,18 +6654,7 @@ impl SageCore {
                 explanation,
                 digest,
             } => {
-                if direct_browser_request {
-                    // This one-step local intent is the user's exact request
-                    // for this URL in this signed browser. Reuse that explicit
-                    // authority instead of showing a redundant second Sage
-                    // approval; the OS grant, prepared identity and fresh tab
-                    // verification remain mandatory below.
-                    approved = true;
-                } else if crate::policy::requires_explicit_user_approval(
-                    &proposal.action,
-                    scoped,
-                    risk,
-                ) {
+                if crate::policy::requires_explicit_user_approval(&proposal.action, scoped, risk) {
                     let explanation = format!("{explanation}\n\n{}", prepared.preview);
                     self.await_approval(&proposal, risk, explanation, digest)
                         .await?;
@@ -6559,7 +6712,41 @@ impl SageCore {
         let mut refreshed =
             crate::execution::io::bounded_read(move |_| resolver.prepare_proposal(&proposed))
                 .await?;
-        if refreshed.action.domain() == crate::domain::ExecutionDomain::Browser {
+        if matches!(refreshed.action, Action::OpenBrowserTab { .. }) {
+            if proposal.metadata.get("browser_open_session")
+                != self.adapters.session_id("browser").await.as_ref()
+                || proposal.metadata.get("browser_open_native_session")
+                    != self.adapters.session_id("native").await.as_ref()
+            {
+                return Err(CoreError::ApprovalRejected(
+                    "The Sage browser or native client changed while awaiting approval".into(),
+                ));
+            }
+            if let Action::OpenBrowserTab {
+                application, url, ..
+            } = &refreshed.action
+            {
+                let target =
+                    crate::application_target::ApplicationTarget::from_proposal(&proposal)?;
+                if target.identifier != *application {
+                    return Err(CoreError::ApprovalRejected(
+                        "The signed Chrome identity changed while awaiting approval".into(),
+                    ));
+                }
+                refreshed.target_resource = crate::browser_launch::resource_origin(url)?;
+                refreshed
+                    .metadata
+                    .insert("application_target".into(), serde_json::to_string(&target)?);
+                refreshed.metadata.insert(
+                    "browser_open_native_session".into(),
+                    proposal.metadata["browser_open_native_session"].clone(),
+                );
+                refreshed.metadata.insert(
+                    "browser_open_session".into(),
+                    proposal.metadata["browser_open_session"].clone(),
+                );
+            }
+        } else if refreshed.action.domain() == crate::domain::ExecutionDomain::Browser {
             let expected: crate::browser_target::BrowserTarget =
                 serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
                     || CoreError::ApprovalRejected("Approved browser identity is missing".into()),
@@ -6581,14 +6768,6 @@ impl SageCore {
             // approved origin before comparing the complete proposal.
             if !matches!(refreshed.action, Action::NavigateUrl { .. }) {
                 refreshed.target_resource = current.origin;
-            }
-        } else if matches!(refreshed.action, Action::OpenBrowserTab { .. }) {
-            if proposal.metadata.get("application_browser_session")
-                != self.adapters.session_id("native").await.as_ref()
-            {
-                return Err(CoreError::ApprovalRejected(
-                    "The native browser session changed while awaiting approval".into(),
-                ));
             }
         } else if matches!(refreshed.action, Action::SetApplicationControl { .. }) {
             self.prepare_application_control(&mut refreshed, Some(&proposal))
@@ -10327,7 +10506,7 @@ impl SageCore {
         self.workflow_snapshot()
     }
 
-    async fn current_availability(&self) -> ExecutorAvailability {
+    pub(crate) async fn current_availability(&self) -> ExecutorAvailability {
         let mut availability = self.availability.clone();
         availability.accessibility = self.adapters.available("native").await;
         // A connected IPC socket never proves Accessibility permission.
@@ -10364,11 +10543,11 @@ impl SageCore {
             .supports_feature("native", "application_toggle_v1")
             .await
             && permission;
-        availability.native_browser_tab = self
-            .adapters
-            .supports_feature("native", "browser_tab_opening_v1")
-            .await
-            && permission;
+        availability.browser_tab_opening = self.adapters.available("browser").await
+            && self
+                .adapters
+                .supports_feature("browser", "browser_tab_opening_v2")
+                .await;
         availability.native_inspection = permission
             && self
                 .adapters
@@ -10385,12 +10564,10 @@ impl SageCore {
             .into_iter()
             .filter(|tool| interaction_mode.permits_tool(&tool.name))
             .filter(|tool| match tool.executor.as_str() {
+                "browser" if tool.name == "open_browser_tab" => availability.browser_tab_opening,
                 "browser" => availability.browser_dom,
                 "native" if tool.name == "open_application" => availability.accessibility,
                 "native" if tool.name == "inspect_application" => availability.native_inspection,
-                "native" if tool.name == "open_browser_tab" => {
-                    availability.accessibility && availability.native_browser_tab
-                }
                 "native" if tool.name == "set_application_control" => {
                     availability.accessibility && availability.learned_application_control
                 }
@@ -11085,7 +11262,7 @@ mod setup_tests;
 mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn native_tool_discovery_tracks_live_permission_and_revocation() {
+    async fn native_tool_discovery_tracks_permission_and_browser_companion_independently() {
         use sage_protocol::sage::ipc::v2 as wire;
         let root = tempdir().unwrap();
         let core = SageCore::new(
@@ -11106,7 +11283,7 @@ mod tests {
                 },
                 &[
                     "application_inspection_v1".into(),
-                    "browser_tab_opening_v1".into(),
+                    "browser_tab_opening_v2".into(),
                 ],
             )
             .await
@@ -11117,10 +11294,17 @@ mod tests {
                 .iter()
                 .any(|tool| tool.name == "open_application")
         );
-        assert!(!legacy_tools.iter().any(|tool| matches!(
-            tool.name.as_str(),
-            "inspect_application" | "open_browser_tab"
-        )));
+        assert!(
+            !legacy_tools
+                .iter()
+                .any(|tool| tool.name == "open_browser_tab"),
+            "a native feature claim cannot replace a connected browser companion"
+        );
+        assert!(
+            !legacy_tools
+                .iter()
+                .any(|tool| tool.name == "inspect_application")
+        );
         assert!(legacy_rx.try_recv().is_err());
         core.adapters.disconnect("legacy").await;
         let session = Uuid::new_v4().to_string();
@@ -11138,8 +11322,24 @@ mod tests {
                 &[
                     "native_readiness_v1".into(),
                     "application_inspection_v1".into(),
-                    "browser_tab_opening_v1".into(),
+                    "browser_tab_opening_v2".into(),
                 ],
+            )
+            .await
+            .unwrap();
+        let browser_session = Uuid::new_v4().to_string();
+        let (browser_requests, _browser_rx) = tokio::sync::mpsc::channel(8);
+        core.adapters
+            .register(
+                "browser",
+                &browser_session,
+                wire::ClientKind::Browser as i32,
+                crate::execution::bridge::AdapterEndpoint {
+                    requests: browser_requests,
+                    cancellations: None,
+                    terminate: tokio::sync::watch::channel(false).0,
+                },
+                &["browser_tab_opening_v2".into()],
             )
             .await
             .unwrap();
@@ -11169,9 +11369,9 @@ mod tests {
                 tools.iter().any(|tool| tool.name == "inspect_application"),
                 allowed
             );
-            assert_eq!(
+            assert!(
                 tools.iter().any(|tool| tool.name == "open_browser_tab"),
-                allowed
+                "new-tab opening is supplied by the connected companion and does not require Accessibility"
             );
         }
         worker.await.unwrap();
@@ -11194,40 +11394,148 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn only_the_exact_literal_browser_request_supplies_its_own_approval() {
-        let request = "open a new tab in Chrome and open youtube.com".to_string();
-        let mut task = Task::new(request.clone());
-        let compiled = crate::intent::compile(&request, &[]).unwrap();
-        let (graph, binding) = compiled.bind(task.id, request);
-        let action_id = graph.nodes[0].proposal.id;
-        let proposal = graph.nodes[0].proposal.clone();
-        task.install_plan(graph).unwrap();
-        task.intent = Some(binding);
+    #[tokio::test]
+    async fn echoed_action_request_is_finalized_as_a_clear_failure() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let mut task = Task::new("open Chrome and search YouTube");
+        let task_id = task.id;
+        core.store.save_task(&mut task).unwrap();
+        core.tasks.write().await.insert(task_id, task);
 
-        assert!(direct_user_browser_request(&task, action_id, &proposal));
+        core.finish_answer(task_id, "Open Chrome and search YouTube!".into())
+            .await
+            .unwrap();
+        let task = core.get_task(task_id).await.unwrap();
+        assert_eq!(
+            task.status,
+            crate::domain::TaskStatus::Failed,
+            "an echoed command must close as a failure when it has no action plan"
+        );
+        assert!(
+            task.final_outcome
+                .as_deref()
+                .unwrap()
+                .contains("No operation was completed")
+        );
+        assert!(!task.final_outcome.as_deref().unwrap().contains("Chrome"));
+    }
 
-        let mut model_proposal = proposal.clone();
-        model_proposal.provenance = Provenance::model(Vec::new());
-        assert!(!direct_user_browser_request(
-            &task,
-            action_id,
-            &model_proposal
-        ));
+    #[tokio::test]
+    async fn effectful_request_cannot_be_reported_as_done_without_an_action_plan() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let mut task = Task::new("Open Chrome and search YouTube");
+        let task_id = task.id;
+        core.store.save_task(&mut task).unwrap();
+        core.tasks.write().await.insert(task_id, task);
 
-        let mut changed_url = proposal.clone();
-        if let Action::OpenBrowserTab { url, .. } = &mut changed_url.action {
-            *url = "https://example.com/".into();
+        core.finish_answer(task_id, "I opened Chrome and searched YouTube.".into())
+            .await
+            .unwrap();
+
+        let task = core.get_task(task_id).await.unwrap();
+        assert_eq!(task.status, crate::domain::TaskStatus::Failed);
+        let outcome = task.final_outcome.as_deref().unwrap();
+        assert!(outcome.contains("no executable action plan"));
+        assert!(!outcome.contains("I opened Chrome"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_effectful_request_keeps_a_safe_deferral_as_a_failure() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let mut task = Task::new("Remind me tomorrow at 5 PM to submit my assignment");
+        let task_id = task.id;
+        core.store.save_task(&mut task).unwrap();
+        core.tasks.write().await.insert(task_id, task);
+
+        core.finish_answer(
+            task_id,
+            "Unable to complete: no reminder tool is available. No action was taken.".into(),
+        )
+        .await
+        .unwrap();
+
+        let task = core.get_task(task_id).await.unwrap();
+        assert_eq!(task.status, crate::domain::TaskStatus::Failed);
+        assert_eq!(
+            task.final_outcome.as_deref(),
+            Some("Unable to complete: no reminder tool is available. No action was taken.")
+        );
+        assert!(task.actions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cognitive_requests_can_still_be_answered_without_execution() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let mut task = Task::new("Compare batteries and fuel cells");
+        let task_id = task.id;
+        core.store.save_task(&mut task).unwrap();
+        core.tasks.write().await.insert(task_id, task);
+
+        core.finish_answer(
+            task_id,
+            "Batteries store energy directly; fuel cells generate it from fuel.".into(),
+        )
+        .await
+        .unwrap();
+
+        let task = core.get_task(task_id).await.unwrap();
+        assert_eq!(task.status, crate::domain::TaskStatus::Answered);
+        assert!(
+            task.final_outcome
+                .as_deref()
+                .unwrap()
+                .contains("Batteries store energy")
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_clock_and_arithmetic_answers_bypass_an_unconfigured_model() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        for (request, expected) in [
+            ("What's today's date?", "Today is "),
+            ("What time is it right now?", "UTC offset "),
+            ("What's 27 times 14?", "The result is 378."),
+        ] {
+            let task_id = core
+                .submit_scoped(request.into(), None, false, None, Vec::new())
+                .await
+                .unwrap();
+            let task = completed(&core, task_id).await;
+            assert_eq!(task.status, TaskStatus::Answered, "{request}");
+            assert!(
+                task.final_outcome
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(expected),
+                "{request}: {:?}",
+                task.final_outcome
+            );
         }
-        assert!(!direct_user_browser_request(&task, action_id, &changed_url));
-
-        let mut missing_marker = proposal;
-        missing_marker.metadata.remove("intent_compiler");
-        assert!(!direct_user_browser_request(
-            &task,
-            action_id,
-            &missing_marker
-        ));
     }
 
     #[tokio::test]
@@ -14155,7 +14463,7 @@ mod tests {
         let request = format!("read \"{}\"", path.display());
         let id = core
             .submit_scoped(
-                request.clone(),
+                "Read local.txt".into(),
                 None,
                 false,
                 None,
@@ -14716,6 +15024,92 @@ mod tests {
 
     fn dependency_read(path: &std::path::Path, dependencies: &[usize]) -> serde_json::Value {
         json!({"kind":"read_file","payload":{"path":path,"max_bytes":1024},"depends_on":dependencies})
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn model_proposed_routine_opening_keeps_native_grants_without_an_approval() {
+        use sage_protocol::sage::ipc::v2 as wire;
+        let data = tempdir().unwrap();
+        let provider = DependencyPlanFixture::new(vec![dependency_draft(vec![json!({
+            "kind":"open_application", "payload":{"application":"com.apple.Music"}, "depends_on":[]
+        })])]);
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            provider.clone(),
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+        let session = Uuid::new_v4().to_string();
+        let (mut requests, _cancellations) =
+            crate::preparation::tests::native(&core, &session).await;
+        let mut music = crate::preparation::tests::target();
+        music.identifier = "com.apple.Music".into();
+        music.bundle_path = "/System/Applications/Music.app".into();
+        let worker_core = core.clone();
+        let worker = tokio::spawn(async move {
+            let mut dispatches = 0;
+            let mut observations = 0;
+            while let Some(request) = requests.recv().await {
+                if request.operation == "permission_state" {
+                    worker_core
+                        .adapters
+                        .complete(
+                            &session,
+                            wire::AdapterResult {
+                                request_id: request.request_id,
+                                success: true,
+                                json: json!({"accessibility_allowed":false}).to_string(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                match request.operation.as_str() {
+                    "application_identity" => assert!(request.grant.is_none()),
+                    "execute" => {
+                        dispatches += 1;
+                        assert_eq!(request.application_target, Some(music.to_wire()));
+                        assert!(request.grant.is_some());
+                    }
+                    "observe_application" => {
+                        observations += 1;
+                        assert!(request.grant.is_none());
+                    }
+                    operation => panic!("unexpected native operation: {operation}"),
+                }
+                let process = if request.operation == "application_identity" {
+                    0
+                } else {
+                    123
+                };
+                crate::preparation::tests::reply(
+                    &worker_core,
+                    &session,
+                    &request,
+                    music.clone(),
+                    process,
+                )
+                .await;
+                if observations == 1 {
+                    break;
+                }
+            }
+            (dispatches, observations)
+        });
+        let id = core
+            .submit_task("Please start my music player")
+            .await
+            .unwrap();
+        let task = completed(&core, id).await;
+        assert_eq!(task.status, TaskStatus::Succeeded, "{task:?}");
+        assert!(task.intent.is_none());
+        assert_eq!(task.completed_count(), 1);
+        assert_eq!(worker.await.unwrap(), (1, 1));
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
+        assert_eq!(provider.calls(), 2);
     }
 
     #[tokio::test]
@@ -18079,6 +18473,51 @@ mod tests {
         assert_eq!(
             task.final_outcome.as_deref(),
             Some("A triangle has three sides.")
+        );
+    }
+
+    struct EchoRequestProvider;
+    #[async_trait]
+    impl crate::model::ModelProvider for EchoRequestProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: "fixture-echo".into(),
+                display_name: "Echo fixture".into(),
+                local: true,
+                roles: vec![crate::model::ModelRole::Reasoning],
+            }
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            Ok(ModelTurn::Answer(context.planning.user_request))
+        }
+    }
+
+    #[tokio::test]
+    async fn echoed_uncompiled_action_request_fails_without_marking_it_completed() {
+        let data = tempdir().unwrap();
+        let request = "Could you launch Chrome to look up YouTube and summarize what you found?";
+        assert!(crate::intent::compile(request, &[]).is_none());
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(EchoRequestProvider),
+        )
+        .unwrap();
+
+        let task_id = core.submit_task(request).await.unwrap();
+        let task = completed(&core, task_id).await;
+
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(task.actions.is_empty());
+        assert!(
+            task.final_outcome
+                .as_deref()
+                .is_some_and(|outcome| outcome.contains("No operation was completed"))
         );
     }
 

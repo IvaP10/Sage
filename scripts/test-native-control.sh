@@ -78,10 +78,9 @@ swiftc -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/SageClientError.swift" \
   "$repository_root/scripts/signed-process-identity-smoke.swift" -o "$scratch/signed-process-identity"
 "$scratch/signed-process-identity"
-swiftc -swift-version 6 -parse-as-library \
-  "$repository_root/apps/macos/Sources/SageMac/BrowserTabOpening.swift" \
-  "$repository_root/scripts/browser-tab-smoke.swift" -o "$scratch/browser-tab"
-"$scratch/browser-tab"
+# New tabs are owned and verified by the Chrome companion. The former native
+# Accessibility tab-opening implementation no longer exists.
+node --test "$repository_root/integrations/browser/background.test.mjs"
 swiftc -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/NotificationPresentation.swift" \
   "$repository_root/scripts/notification-presentation-smoke.swift" -o "$scratch/notification-presentation"

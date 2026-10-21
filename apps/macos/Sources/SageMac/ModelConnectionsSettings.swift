@@ -192,7 +192,7 @@ struct ModelConnectionEditor: View {
             }
             Toggle("Use for model answers", isOn: $useForAnswers)
                 .font(.system(size: 12.5))
-            Text("Use /api/chat for on-device Ollama: thinking is off, context is limited to 8,192 tokens, and the model unloads after two idle minutes. Use /chat/completions or /responses explicitly for those protocols. Hosted requests require approval before data is sent.")
+            Text("Use /api/chat for on-device Ollama. Sage limits context and response length and unloads the model after two idle minutes. Use /chat/completions or /responses explicitly for those protocols. Hosted requests require approval before data is sent.")
                 .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
             if !model.modelConfigurationStatus.isEmpty {

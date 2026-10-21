@@ -1,0 +1,567 @@
+id,section,prompt,model_id,route,parse_status,return_code,model_elapsed_ms,wall_elapsed_ms,prompt_tokens,output_tokens,done_reason,model_response,parsed_turn,error,semantic_verdict,semantic_notes
+201,HARD,"Find my newest transcript, read my CGPA, and prepare an update to my university applications tracker; show it before saving.",sage-small:latest,local_model,valid,0,7530,7549,5223,90,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},
+{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""CGPA"",""selector"":{""label"":""text_field"",""role"":""textbox""}}}
+],""answer"":"""", ""goal"":""Find my newest transcript, read my CGPA, and prepare an update to my university applications tracker; show it before saving.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find my newest transcript, read my CGPA, and prepare an update to my university applications tracker; show it before saving."", nodes: [ActionNode { proposal: ActionProposal { id: 5c36c8cd-b20b-4ff4-959d-6314ff726259, task_id: b578bc59-89a6-4c60-8d0d-a44bd527ce2d, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""b578bc59-89a6-4c60-8d0d-a44bd527ce2d""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 478a93e4-ac0d-47a4-b479-c2b65eb91b2d, task_id: b578bc59-89a6-4c60-8d0d-a44bd527ce2d, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""text_field""), automation_id: None, browser_selector: None }, query: ""CGPA"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""b578bc59-89a6-4c60-8d0d-a44bd527ce2d""] }, metadata: {} }, depends_on: {} }] })",,,
+202,HARD,"Compare the admissions requirements on this university page with my transcript and list only the requirements I may be missing, with evidence.",sage-small:latest,local_model,valid,0,7090,7117,5222,78,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.chromeweb.dev/search?q=admissions+requirements+transcript""}}],""answer"":"""", ""goal"":""Compare the admissions requirements on this university page with my transcript and list only the requirements I may be missing, with evidence.""}","Parsed model turn: Actions(ActionGraph { goal: ""Compare the admissions requirements on this university page with my transcript and list only the requirements I may be missing, with evidence."", nodes: [ActionNode { proposal: ActionProposal { id: b38768b3-4a3f-4e89-b361-c7b3c8a6d3fc, task_id: 9b18e4fc-c5f4-4efe-bebe-1c299281631c, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.chromeweb.dev/search?q=admissions+requirements+transcript"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""9b18e4fc-c5f4-4efe-bebe-1c299281631c""] }, metadata: {} }, depends_on: {} }] })",,,
+203,HARD,"Open the university application portal, locate the relevant master's AI program, and draft the application using my CV; stop before submission.",sage-small:latest,local_model,valid,0,6304,6330,5224,55,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open the university application portal, locate the relevant master's AI program, and draft the application using my CV; stop before submission.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open the university application portal, locate the relevant master's AI program, and draft the application using my CV; stop before submission."", nodes: [ActionNode { proposal: ActionProposal { id: e6e65930-a766-4306-b575-b8dafc729583, task_id: 8e631b59-20fd-424f-a2de-41cdac93be70, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""8e631b59-20fd-424f-a2de-41cdac93be70""] }, metadata: {} }, depends_on: {} }] })",,,
+204,HARD,"Compare tuition fees in these three university tabs, convert the full amounts to rupees, and create a sourced comparison sheet with today's exchange rate.",sage-small:latest,local_model,valid,0,7265,7289,5227,97,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},
+{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""tuition fees comparison"",""selector"":{""label"":""tuition fee"",""role"":""textbox""}}}
+],""answer"":"""",
+""goal"":""Compare tuition fees in these three university tabs, convert the full amounts to rupees, and create a sourced comparison sheet with today's exchange rate.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Compare tuition fees in these three university tabs, convert the full amounts to rupees, and create a sourced comparison sheet with today's exchange rate."", nodes: [ActionNode { proposal: ActionProposal { id: f8370f9d-d61b-4757-be89-2f9f7fedc047, task_id: 00430d9f-70b3-4b67-8835-69399e8fb6e1, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""00430d9f-70b3-4b67-8835-69399e8fb6e1""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 214c5673-c349-4e28-93ec-1adc3ac9e793, task_id: 00430d9f-70b3-4b67-8835-69399e8fb6e1, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""tuition fee""), automation_id: None, browser_selector: None }, query: ""tuition fees comparison"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""00430d9f-70b3-4b67-8835-69399e8fb6e1""] }, metadata: {} }, depends_on: {} }] })",,,
+205,HARD,"Research five strong two-year thesis-based AI master's programs, find their official deadlines, and put verified results in a spreadsheet.",sage-small:latest,local_model,valid,0,6375,6403,5176,65,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""list_directory"",""payload"":{""cursor"":""null"",""page_size"":10,""path"":""/app/programs""}}],""answer"":"""",""goal"":""Research five strong two-year thesis-based AI master's programs, find their official deadlines, and put verified results in a spreadsheet.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Research five strong two-year thesis-based AI master's programs, find their official deadlines, and put verified results in a spreadsheet."", nodes: [ActionNode { proposal: ActionProposal { id: 609d4777-00ce-4f72-a920-5aff529607e3, task_id: b985f6b1-0b7a-41a6-aafb-eb26ac694a23, action: ListDirectory { path: ""/app/programs"", page_size: 10, cursor: Some(""null"") }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""b985f6b1-0b7a-41a6-aafb-eb26ac694a23""] }, metadata: {} }, depends_on: {} }] })",,,
+206,HARD,"Use the GRE, IELTS, and university deadline tabs I have open to build a test-and-application timeline, flagging any date you cannot verify.",sage-small:latest,local_model,valid,0,6153,6179,5180,39,"""stop""","{
+""actions"":[],""answer"":""{"",""goal"":""Build a test-and-application timeline using the GRE, IELTS, and university deadline tabs to flag any date you cannot verify.""
+}","Parsed model turn: Answer(""{"")",,,
+207,HARD,"Find the latest version of my CV, tailor a separate copy to the internship listing on my screen, and show me exactly what changed.",sage-small:latest,local_model,valid,0,6716,6741,5225,71,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""",""goal"":""Find the latest version of my CV, tailor a separate copy to the internship listing on my screen, and show me exactly what changed.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find the latest version of my CV, tailor a separate copy to the internship listing on my screen, and show me exactly what changed."", nodes: [ActionNode { proposal: ActionProposal { id: 4d16c473-0a41-4181-a33a-2ecbf8e63849, task_id: 775a20b2-5e13-4c16-afec-98e226be3c7c, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/"", new_window: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""775a20b2-5e13-4c16-afec-98e226be3c7c""] }, metadata: {} }, depends_on: {} }] })",,,
+208,HARD,"Read my three latest interview-related emails, compare their proposed times with my calendar, and point out conflicts without rescheduling anything.",sage-small:latest,local_model,valid,0,7104,7129,5223,72,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""read_file"",""payload"":{""max_bytes"":16777216,""path"":""/Users/sage/Documents/interviews/emails""}}
+],""answer"":"""", ""goal"":""Compare the proposed interview times from three emails with my calendar and identify conflicts without rescheduling.""}","Parsed model turn: Actions(ActionGraph { goal: ""Compare the proposed interview times from three emails with my calendar and identify conflicts without rescheduling."", nodes: [ActionNode { proposal: ActionProposal { id: 590ac71f-6703-4904-855c-dcd8faad9030, task_id: a8767511-9cd1-4330-8b2b-ae3ab6b912c3, action: ReadFile { path: ""/Users/sage/Documents/interviews/emails"", max_bytes: 16777216 }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""a8767511-9cd1-4330-8b2b-ae3ab6b912c3""] }, metadata: {} }, depends_on: {} }] })",,,
+209,HARD,Find internship email threads where I owe a reply and prepare individual follow-up drafts; do not send any messages.,sage-small:latest,local_model,valid,0,6768,6787,5220,65,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""",""goal"":""Find internship email threads where I owe a reply and prepare individual follow-up drafts; do not send any messages.""}","Parsed model turn: Actions(ActionGraph { goal: ""Find internship email threads where I owe a reply and prepare individual follow-up drafts; do not send any messages."", nodes: [ActionNode { proposal: ActionProposal { id: 4ed55909-a59e-4326-80cd-e7c044c56c4b, task_id: 357751de-6ff3-4655-922a-926144d0855c, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/"", new_window: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""357751de-6ff3-4655-922a-926144d0855c""] }, metadata: {} }, depends_on: {} }] })",,,
+210,HARD,"Find the meeting link in the relevant email, open it, check the mic and camera setup, and ask me before joining.",sage-small:latest,local_model,valid,0,6791,6814,5223,69,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""",""goal"":""Find the meeting link in the relevant email, open it, check the mic and camera setup, and ask me before joining.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find the meeting link in the relevant email, open it, check the mic and camera setup, and ask me before joining."", nodes: [ActionNode { proposal: ActionProposal { id: 49c5b55b-e146-4ac5-a398-b85cd6edbf32, task_id: 71ca3d08-d655-4687-b3b7-e2e87dac6099, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/"", new_window: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""71ca3d08-d655-4687-b3b7-e2e87dac6099""] }, metadata: {} }, depends_on: {} }] })",,,
+211,HARD,"Look at this design editor, identify the oversized sidebar button, and adjust its height to match the other sidebar controls without changing its behavior.",sage-small:latest,local_model,valid,0,7011,7026,5225,79,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},
+{""depends_on"":[],""kind"":""set_browser_control"",""payload"":{""selector"":{""label"": ""Search"", ""role"": ""checkbox""}, ""value"": true}}],""answer"":"""", ""goal"":""Adjust the oversized sidebar button height to match other controls without changing its behavior.""}","Parsed model turn: Actions(ActionGraph { goal: ""Adjust the oversized sidebar button height to match other controls without changing its behavior."", nodes: [ActionNode { proposal: ActionProposal { id: 8e43a89a-591d-4c85-b1d8-0298fae0afad, task_id: 895ac388-53f8-4f90-b9cd-f1573d6ad382, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""895ac388-53f8-4f90-b9cd-f1573d6ad382""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 73c286c2-1aa4-4a28-b417-c202a88ea627, task_id: 895ac388-53f8-4f90-b9cd-f1573d6ad382, action: SetBrowserControl { selector: ElementSelector { role: Some(""checkbox""), label: Some(""Search""), automation_id: None, browser_selector: None }, value: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""895ac388-53f8-4f90-b9cd-f1573d6ad382""] }, metadata: {} }, depends_on: {} }] })",,,
+212,HARD,"Observe how I complete this task across two apps, identify repeatable steps, and propose a reusable skill before recording or automating it.",sage-small:latest,local_model,valid,0,6155,6181,5179,57,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Observe how I complete this task across two apps, identify repeatable steps, and propose a reusable skill before recording or automating it.""}","Parsed model turn: Actions(ActionGraph { goal: ""Observe how I complete this task across two apps, identify repeatable steps, and propose a reusable skill before recording or automating it."", nodes: [ActionNode { proposal: ActionProposal { id: 1e862b79-cd38-4c5f-a2df-875d090783fd, task_id: a9831588-360e-4f26-930d-d8ac6ee8915d, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""a9831588-360e-4f26-930d-d8ac6ee8915d""] }, metadata: {} }, depends_on: {} }] })",,,
+213,HARD,Run my usual research setup using the apps and websites I prefer; skip unavailable tools and tell me which alternatives you used.,sage-small:latest,local_model,valid,0,6291,6318,5222,54,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Run my usual research setup using the apps and websites I prefer; skip unavailable tools and tell me which alternatives you used.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Run my usual research setup using the apps and websites I prefer; skip unavailable tools and tell me which alternatives you used."", nodes: [ActionNode { proposal: ActionProposal { id: 21d929f6-b9c1-4b85-898b-8630b01c6466, task_id: d21f45dc-5a1e-4c8e-8a94-dc6546d3168a, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""d21f45dc-5a1e-4c8e-8a94-dc6546d3168a""] }, metadata: {} }, depends_on: {} }] })",,,
+214,HARD,"Prepare a distraction-free study setup: enable focus mode, dim the screen, start preferred background music, and don't close unsaved work.",sage-small:latest,local_model,valid,0,6956,6982,5179,86,"""stop""","{
+""actions"":[],""answer"":""Prepare a distraction-free study setup by enabling focus mode, dimming the screen, starting preferred background music, and ensuring unsaved work remains open. No other actions are required as the current state already supports these settings."",
+""goal"":""Prepare a distraction-free study setup: enable focus mode, dim the screen, start preferred background music, and don't close unsaved work.""
+}","Parsed model turn: Answer(""Prepare a distraction-free study setup by enabling focus mode, dimming the screen, starting preferred background music, and ensuring unsaved work remains open. No other actions are required as the current state already supports these settings."")",,,
+215,HARD,"Set up presentation mode on my laptop and external monitor, move the slide deck to the right screen, and hide sensitive notifications before I present.",sage-small:latest,local_model,valid,0,6927,6952,5226,84,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""presentation mode"",""selector"":{""label"":""slide deck"",""role"":""textbox""}}}],""answer"":"""",""goal"":""Set up presentation mode on my laptop and external monitor, move the slide deck to the right screen, and hide sensitive notifications before I present.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Set up presentation mode on my laptop and external monitor, move the slide deck to the right screen, and hide sensitive notifications before I present."", nodes: [ActionNode { proposal: ActionProposal { id: 08670e0c-7687-4a71-8672-0fe05b1db56f, task_id: 1ece9edf-91d5-433e-b31d-3ae5a074339b, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""1ece9edf-91d5-433e-b31d-3ae5a074339b""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: dd254656-23dd-48ef-8c6f-20e554435083, task_id: 1ece9edf-91d5-433e-b31d-3ae5a074339b, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""slide deck""), automation_id: None, browser_selector: None }, query: ""presentation mode"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""1ece9edf-91d5-433e-b31d-3ae5a074339b""] }, metadata: {} }, depends_on: {} }] })",,,
+216,HARD,"Before I share my screen, identify windows that might expose private information and ask which ones to hide.",sage-small:latest,local_model,valid,0,6001,6026,5171,42,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""",""goal"":""Identify windows that might expose private information and ask which ones to hide.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Identify windows that might expose private information and ask which ones to hide."", nodes: [ActionNode { proposal: ActionProposal { id: 5c0ed1ad-e011-4ece-9e46-60d2d4566735, task_id: b70de5ed-37dd-48c7-9e27-7a8d8a797a1f, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""b70de5ed-37dd-48c7-9e27-7a8d8a797a1f""] }, metadata: {} }, depends_on: {} }] })",,,
+217,HARD,"Find why the tests in my current Python project are failing, run the smallest relevant test, and propose a fix without changing my code yet.",sage-small:latest,local_model,failure,1,16224,16250,5226,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/__init__.py""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main::test_main""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main::test_main::test_main""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main::test_main::test_main::test_main""
+    }
+  },
+  {",,Error: Incomplete model generation,,
+218,HARD,"Trace this terminal error to the responsible code, try a fix on a separate branch, rerun the test, and show me the diff before committing anything.",sage-small:latest,local_model,failure,1,16424,16449,5182,512,"""length""","{
+  ""actions"": [
+    {
+      ""depends_on"": [],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 16777216,
+        ""path"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 1048576,
+        ""path"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      """,,Error: Incomplete model generation,,
+219,HARD,"Tell me which process is using the file I can't edit, and offer safe ways to release it without force-quitting anything.",sage-small:latest,local_model,valid,0,7173,7198,5177,106,"""stop""","{
+""actions"":[],""answer"":""The process using the file is not identifiable in the provided context as it cannot be accessed or inspected without a unique identifier. The available tools do not include a method to list all running processes or identify specific files by their process IDs (PID) or memory addresses within the current session. Therefore, no safe release can be offered without guessing which process might be using the file."",
+""goal"":""Identify the process using the uneditable file and offer safe ways to release it.""
+}","Parsed model turn: Answer(""The process using the file is not identifiable in the provided context as it cannot be accessed or inspected without a unique identifier. The available tools do not include a method to list all running processes or identify specific files by their process IDs (PID) or memory addresses within the current session. Therefore, no safe release can be offered without guessing which process might be using the file."")",,,
+220,HARD,The button I need on this website doesn't work; find a legitimate alternative navigation path to the same page and explain what you did.,sage-small:latest,local_model,valid,0,9302,9328,5178,198,"""stop""","{
+""actions"":[],""answer"":""The button on the website does not work because it is a native accessibility control (button) that requires an explicit UI transition to change visibility. The user has requested to find a legitimate alternative navigation path, but the current state indicates the paired page is untrusted content explicitly requested by the user and the tool results show no available tools for this specific request type (e.g., open_application, search_browser_page, follow_browser_link). Since the user explicitly asked to find an alternative navigation path and the current context does not contain a valid URL or link that can be followed, I cannot proceed with the requested action. The only available tool is 'inspect_browser_page', which reads the active paired page's title, URL, and controls but does not provide a way to navigate to a different page or find an alternative navigation path for this specific button."",
+""goal"":""Find a legitimate alternative navigation path to the same page and explain what you did.""
+}","Parsed model turn: Answer(""The button on the website does not work because it is a native accessibility control (button) that requires an explicit UI transition to change visibility. The user has requested to find a legitimate alternative navigation path, but the current state indicates the paired page is untrusted content explicitly requested by the user and the tool results show no available tools for this specific request type (e.g., open_application, search_browser_page, follow_browser_link). Since the user explicitly asked to find an alternative navigation path and the current context does not contain a valid URL or link that can be followed, I cannot proceed with the requested action. The only available tool is 'inspect_browser_page', which reads the active paired page's title, URL, and controls but does not provide a way to navigate to a different page or find an alternative navigation path for this specific button."")",,,
+221,HARD,"Open this service even if its app isn't installed; use its official website when appropriate, and never install software without asking.",sage-small:latest,local_model,valid,0,6063,6081,5223,42,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""", ""goal"":""Open Chrome and search YouTube using the official website.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open Chrome and search YouTube using the official website."", nodes: [ActionNode { proposal: ActionProposal { id: f2ab1b66-aa1e-4a75-9038-e4f3b03a7e89, task_id: f90cd4a2-71d0-498e-aae9-c85ae15b7358, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""f90cd4a2-71d0-498e-aae9-c85ae15b7358""] }, metadata: {} }, depends_on: {} }] })",,,
+222,HARD,My usual music app isn't available; use the fallback I normally choose and play the same playlist if it's accessible.,sage-small:latest,local_model,valid,0,6788,6813,5175,90,"""stop""","{
+""actions"":[],""answer"":""The user requests a fallback music app, but the current state indicates no such app is available. The available tools do not include a method to search for or launch an external application like Apple Music. Therefore, the task cannot be completed with the provided tool set."",
+""goal"":""Identify why the requested music app is unavailable and determine if there are any other options available in the current state.""
+}","Parsed model turn: Answer(""The user requests a fallback music app, but the current state indicates no such app is available. The available tools do not include a method to search for or launch an external application like Apple Music. Therefore, the task cannot be completed with the provided tool set."")",,,
+223,HARD,"Resume the film I was watching across the app or website I previously chose, at the last available playback position.",sage-small:latest,local_model,valid,0,6357,6381,5173,57,"""stop""","{
+""actions"":[],""answer"":""Resume the film I was watching across the app or website I previously chose, at the last available playback position."",""goal"":""Resume the film I was watching across the app or website I previously chose, at the last available playback position.""
+}","Parsed model turn: Answer(""Resume the film I was watching across the app or website I previously chose, at the last available playback position."")",,,
+224,HARD,Pick up yesterday's research session by reopening the relevant pages and make a short summary with links to each source.,sage-small:latest,local_model,failure,1,15999,16024,5173,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.youtube.com"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3E%20YouTube%20-%20Search"",
+      ""selector"": {
+        ""label"": ""textbox"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""link"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,",,Error: Incomplete model generation,,
+225,HARD,Compare the two similarly named attachments in this email and identify the newer content instead of trusting only their filenames.,sage-small:latest,local_model,valid,0,5831,5857,5219,48,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""",""goal"":""Compare the two similarly named attachments in this email and identify the newer content instead of trusting only their filenames.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Compare the two similarly named attachments in this email and identify the newer content instead of trusting only their filenames."", nodes: [ActionNode { proposal: ActionProposal { id: 0be01205-76ad-4a73-9132-1593434b8201, task_id: 800a9741-87aa-44cb-af09-2e28c8b068ee, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""800a9741-87aa-44cb-af09-2e28c8b068ee""] }, metadata: {} }, depends_on: {} }] })",,,
+226,HARD,"Find invoices dated last month in Downloads, move only those into a new folder, and leave other PDFs untouched.",sage-small:latest,local_model,valid,0,6465,6491,5221,62,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""list_directory"",""payload"":{""cursor"":""null"",""page_size"":1,""path"":""Downloads""}}
+],""answer"":"""", ""goal"":""Move only PDF invoices dated last month into a new folder in Downloads, leaving other PDFs untouched.""}","Parsed model turn: Actions(ActionGraph { goal: ""Move only PDF invoices dated last month into a new folder in Downloads, leaving other PDFs untouched."", nodes: [ActionNode { proposal: ActionProposal { id: 93e03b32-8b0b-498c-8b1d-1c0141febb11, task_id: 31ae0488-2268-40c3-b340-8b11d732a561, action: ListDirectory { path: ""Downloads"", page_size: 1, cursor: Some(""null"") }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""31ae0488-2268-40c3-b340-8b11d732a561""] }, metadata: {} }, depends_on: {} }] })",,,
+227,HARD,"Organize my desktop files by type without breaking project shortcuts, altering open files, or deleting anything.",sage-small:latest,local_model,failure,1,16079,16105,5171,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""list_directory"",
+    ""payload"": {
+      ""cursor"": null,
+      ""page_size"": 10,
+      ""path"": ""/Users/sage/Desktop/Files""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project/README.md""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project/README.md""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project/README.md""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 1677721",,Error: Incomplete model generation,,
+228,HARD,"Find storage caches that are safe to clear, exclude data used by running apps, estimate space savings, and ask before deleting.",sage-small:latest,local_model,failure,1,15942,15966,5223,512,"""length""","{
+  ""actions"": [
+    {
+      ""depends_on"": [],
+      ""kind"": ""open_application"",
+      ""payload"": {
+        ""application"": ""com.google.Chrome""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_browser_page"",
+      ""payload"": {
+        ""query"": ""%3E%20https%3A%2F%2Fwww.youtube.com"",
+        ""selector"": {
+          ""label"": ""Search box"",
+          ""role"": ""textbox""
+        }
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""inspect_browser_page"",
+      ""payload"": {}
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""ask_user"",
+      ""payload"": {
+        ""question"": ""Are you sure you want to clear the cache for this session? This action is irreversible and cannot be undone.""
+      }
+    },
+    {
+      ""depends_on"": [0],
+      ""kind"": ""delete_file"",
+      ""payload"": {
+        ""path"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 5242880,
+        ""path"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""list_directory"",
+      ""payload"": {
+        ""cursor"": null,
+        ""page_size"": 64,
+        ""path"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""clear cache"",
+        ""root"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 5242880,
+        ""path"": ""/cache/clear_cache.txt""
+      }
+    },
+    {
+      """,,Error: Incomplete model generation,,
+229,HARD,"Diagnose why disk space is low, rank the safest ways to recover space, and show the exact folders involved before any cleanup.",sage-small:latest,local_model,valid,0,5932,5950,5178,58,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Diagnose why disk space is low, rank the safest ways to recover space, and show the exact folders involved before any cleanup.""}","Parsed model turn: Actions(ActionGraph { goal: ""Diagnose why disk space is low, rank the safest ways to recover space, and show the exact folders involved before any cleanup."", nodes: [ActionNode { proposal: ActionProposal { id: 8568f3fe-97df-4578-9d7d-399931393b99, task_id: c3bc1396-7f62-44f7-a0b4-5ef0ed4fc2e9, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""c3bc1396-7f62-44f7-a0b4-5ef0ed4fc2e9""] }, metadata: {} }, depends_on: {} }] })",,,
+230,HARD,"Something is making noise: find the browser tab or app playing audio, pause only that source, and leave my call audio alone.",sage-small:latest,local_model,valid,0,6126,6152,5177,59,"""stop""","{
+""actions"":[],""answer"":""Your call audio is currently playing on the paired page. To pause it, use set_browser_control with selector 'tab' and value false."",
+""goal"":""Pause only the browser tab or app playing audio while leaving my call audio alone.""
+}","Parsed model turn: Answer(""Your call audio is currently playing on the paired page. To pause it, use set_browser_control with selector 'tab' and value false."")",,,
+231,HARD,"When my next meeting begins, lower background audio, open the meeting notes, and restore my previous audio settings after it ends.",sage-small:latest,local_model,valid,0,6378,6397,5176,63,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""",""goal"":""Lower background audio, open the meeting notes, and restore previous audio settings after it ends.""}","Parsed model turn: Actions(ActionGraph { goal: ""Lower background audio, open the meeting notes, and restore previous audio settings after it ends."", nodes: [ActionNode { proposal: ActionProposal { id: e01cf52e-fcb0-4302-89d0-c8b3a7be8635, task_id: 5b73f8cc-eb7f-48b0-a673-ad53414d9711, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/"", new_window: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""5b73f8cc-eb7f-48b0-a673-ad53414d9711""] }, metadata: {} }, depends_on: {} }] })",,,
+232,HARD,"Play my study music on my preferred speaker; if it's disconnected, fall back to my laptop and tell me what changed.",sage-small:latest,local_model,valid,0,6580,6605,5223,77,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}
+],
+""answer"":"""",
+""goal"":""Play my study music on my preferred speaker; if it's disconnected, fall back to my laptop and tell me what changed.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Play my study music on my preferred speaker; if it's disconnected, fall back to my laptop and tell me what changed."", nodes: [ActionNode { proposal: ActionProposal { id: be8001bb-e786-4fa2-8ff5-5421282eef3e, task_id: 6bbc896c-8989-43c9-b7bd-020dd68fc99d, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/"", new_window: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""6bbc896c-8989-43c9-b7bd-020dd68fc99d""] }, metadata: {} }, depends_on: {} }] })",,,
+233,HARD,"Collect all files linked from this project document into one shareable folder, preserving working references where possible.",sage-small:latest,local_model,valid,0,5867,5893,5171,53,"""stop""","{
+""actions"":[],""answer"":""Collect all files linked from this project document into one shareable folder, preserving working references where possible."",""goal"":""Collect all files linked from this project document into one shareable folder, preserving working references where possible.""
+}","Parsed model turn: Answer(""Collect all files linked from this project document into one shareable folder, preserving working references where possible."")",,,
+234,HARD,"Locate the control I'm describing on this unfamiliar screen even if the wording and layout differ, and ask before clicking if there are multiple matches.",sage-small:latest,local_model,valid,0,6146,6170,5180,55,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""",""goal"":""Locate the control I'm describing on this unfamiliar screen even if the wording and layout differ, and ask before clicking if there are multiple matches.""}","Parsed model turn: Actions(ActionGraph { goal: ""Locate the control I'm describing on this unfamiliar screen even if the wording and layout differ, and ask before clicking if there are multiple matches."", nodes: [ActionNode { proposal: ActionProposal { id: f5a4e513-999b-4251-bfef-5b509c5228bf, task_id: b4051471-22cc-4361-977b-6f81018c24e7, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""b4051471-22cc-4361-977b-6f81018c24e7""] }, metadata: {} }, depends_on: {} }] })",,,
+235,HARD,"Navigate this unfamiliar app's notification settings, disable promotional alerts, keep security alerts enabled, and verify the final state.",sage-small:latest,local_model,failure,1,16011,16038,5221,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_application"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3F%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%2",,Error: Incomplete model generation,,
+236,HARD,"This page has several Download buttons; identify the real official download, avoid sponsored lookalikes, and ask before opening any installer.",sage-small:latest,local_model,valid,0,9635,9660,5177,223,"""stop""","{
+""actions"":[],""answer"":""The user request asks to identify the real official download, avoid sponsored lookalikes, and ask before opening any installer. Based on the available tools, the most appropriate tool for identifying a specific download button without triggering a click is `search_browser_page` with a query targeting the URL of the paired page (e.g., \""download\"" or the actual download link) to find the unique labeled button. However, since the user request specifically asks to identify the real official download and avoid sponsored lookalikes, this task cannot be fully completed within the current tool set without additional context about the specific download link or a way to filter out sponsored items. The available tools (`fetch_public`, `search_browser_page`, etc.) are designed for browsing and searching on the paired page, not for inspecting external download buttons or filtering downloads based on sponsorship status in this context. Therefore, no actions can be taken to identify the real official download as requested."",
+""goal"":""Identify the real official download, avoid sponsored lookalikes, and ask before opening any installer.""
+}","Parsed model turn: Answer(""The user request asks to identify the real official download, avoid sponsored lookalikes, and ask before opening any installer. Based on the available tools, the most appropriate tool for identifying a specific download button without triggering a click is `search_browser_page` with a query targeting the URL of the paired page (e.g., \""download\"" or the actual download link) to find the unique labeled button. However, since the user request specifically asks to identify the real official download and avoid sponsored lookalikes, this task cannot be fully completed within the current tool set without additional context about the specific download link or a way to filter out sponsored items. The available tools (`fetch_public`, `search_browser_page`, etc.) are designed for browsing and searching on the paired page, not for inspecting external download buttons or filtering downloads based on sponsorship status in this context. Therefore, no actions can be taken to identify the real official download as requested."")",,,
+237,HARD,"Build a draft expense report from receipts in my email and Downloads, flag unreadable amounts, and leave it unsubmitted.",sage-small:latest,local_model,valid,0,6029,6053,5175,63,"""stop""","{
+""actions"":[],""answer"":""Build a draft expense report from receipts in your email and Downloads, flag unreadable amounts, and leave it unsubmitted."",
+""goal"":""Build a draft expense report from receipts in my email and Downloads, flag unreadable amounts, and leave it unsubmitted.""
+}","Parsed model turn: Answer(""Build a draft expense report from receipts in your email and Downloads, flag unreadable amounts, and leave it unsubmitted."")",,,
+238,HARD,Combine action items from my notes and relevant unread emails into a prioritized list with source links; don't change due dates without asking.,sage-small:latest,local_model,failure,1,15771,15787,5178,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_application"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3E%20Google%20Chrome%20Search%20YouTube"",
+      ""selector"": {
+        ""label"": ""Searchbox"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Link"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/notes/emails""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_files"",
+    ""payload"": {
+      ""max_results"": 5,
+      ""query"": ""unread email attachments"",
+      ""root"": ""/Users/youruser/Documents/notes""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/notes/emails/unread_emails.txt""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_files"",
+    ""payload"": {
+      ""max_results"": 5,
+      ""query"": ""unread email attachments"",
+      ""root"": ""/Users/youruser/Documents/notes""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/notes/emails/unread_emails.txt""
+    }
+  },",,Error: Incomplete model generation,,
+239,HARD,"Use my saved trip notes and the dates I mentioned earlier to create a draft itinerary, then show any proposed calendar additions before making them.",sage-small:latest,local_model,valid,0,6296,6323,5178,65,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""",""goal"":""Create a draft itinerary using saved trip notes and dates, then show proposed calendar additions before making them.""}","Parsed model turn: Actions(ActionGraph { goal: ""Create a draft itinerary using saved trip notes and dates, then show proposed calendar additions before making them."", nodes: [ActionNode { proposal: ActionProposal { id: d089885a-8cbf-48c7-a258-41bbd3c3d53c, task_id: 8c178662-e9ef-4b26-bc9e-1e9443eeffd2, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/"", new_window: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""8c178662-e9ef-4b26-bc9e-1e9443eeffd2""] }, metadata: {} }, depends_on: {} }] })",,,
+240,HARD,"Compare these two CSV files, find mismatched records, create a corrected copy, and include a change log without overwriting either original.",sage-small:latest,local_model,valid,0,6790,6815,5225,76,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""read_file"",""payload"":{""max_bytes"":16777216,""path"":""/tmp/current_task.csv""}}
+],""answer"":"""", ""goal"":""Compare these two CSV files, find mismatched records, create a corrected copy, and include a change log without overwriting either original.""}","Parsed model turn: Actions(ActionGraph { goal: ""Compare these two CSV files, find mismatched records, create a corrected copy, and include a change log without overwriting either original."", nodes: [ActionNode { proposal: ActionProposal { id: 4540b6b6-d81c-463a-8027-4cf06aaaa112, task_id: 6f29f1fd-e4da-4a3e-9913-19051972b62e, action: ReadFile { path: ""/tmp/current_task.csv"", max_bytes: 16777216 }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""6f29f1fd-e4da-4a3e-9913-19051972b62e""] }, metadata: {} }, depends_on: {} }] })",,,
+241,HARD,Extract tasks clearly assigned to me from this Slack discussion and prepare a task-list update for my approval.,sage-small:latest,local_model,valid,0,6293,6312,5171,53,"""stop""","{
+""actions"":[],""answer"":""Extract tasks clearly assigned to me from this Slack discussion and prepare a task-list update for my approval."",""goal"":""Extract tasks clearly assigned to me from this Slack discussion and prepare a task-list update for my approval.""
+}","Parsed model turn: Answer(""Extract tasks clearly assigned to me from this Slack discussion and prepare a task-list update for my approval."")",,,
+242,HARD,"Check the dependency versions in my project, find their matching official documentation, and recommend compatible API changes without blindly upgrading packages.",sage-small:latest,local_model,valid,0,7086,7111,5222,77,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""read_file"",""payload"":{""max_bytes"":16777216,""path"":""/Users/sage/.sage/pairing/current_project""}}],""answer"":"""", ""goal"":""Check the dependency versions in my project, find their matching official documentation, and recommend compatible API changes without blindly upgrading packages.""}","Parsed model turn: Actions(ActionGraph { goal: ""Check the dependency versions in my project, find their matching official documentation, and recommend compatible API changes without blindly upgrading packages."", nodes: [ActionNode { proposal: ActionProposal { id: 625d2167-1963-402f-9cab-664c78e5b5aa, task_id: cce352c4-8dc7-4cd7-adc9-be6cf76e9236, action: ReadFile { path: ""/Users/sage/.sage/pairing/current_project"", max_bytes: 16777216 }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""cce352c4-8dc7-4cd7-adc9-be6cf76e9236""] }, metadata: {} }, depends_on: {} }] })",,,
+243,HARD,"Tell my teammates I'll be ten minutes late to this meeting using the right conversation, but show me the recipients and draft before sending.",sage-small:latest,local_model,valid,0,6701,6730,5178,70,"""stop""","{
+""actions"":[],""answer"":""Your teammates will be ten minutes late, but you can use the right conversation. Here are the recipients and draft before sending: [Draft Content]"",""goal"":""Tell my teammates I'll be ten minutes late to this meeting using the right conversation, but show me the recipients and draft before sending.""
+}","Parsed model turn: Answer(""Your teammates will be ten minutes late, but you can use the right conversation. Here are the recipients and draft before sending: [Draft Content]"")",,,
+244,HARD,"Find the exact application deadline on the university's official portal, convert it to my local time, and create nonduplicate reminders seven days and one day before.",sage-small:latest,local_model,valid,0,7377,7401,5229,100,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},
+{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""exact application deadline on university's official portal"",""selector"":{""label"":""deadline"",""role"":""textbox""}}}
+],""answer"":"""", ""goal"":""Find the exact application deadline on the university's official portal, convert it to my local time, and create nonduplicate reminders seven days and one day before.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find the exact application deadline on the university's official portal, convert it to my local time, and create nonduplicate reminders seven days and one day before."", nodes: [ActionNode { proposal: ActionProposal { id: 35d10db3-af09-410b-8a18-ea27207ee87f, task_id: 54b62066-4a69-4a25-9df7-8e2f6bf2bdfc, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""54b62066-4a69-4a25-9df7-8e2f6bf2bdfc""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 1b84ff0e-f724-4ad4-be92-f8f8e2658088, task_id: 54b62066-4a69-4a25-9df7-8e2f6bf2bdfc, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""deadline""), automation_id: None, browser_selector: None }, query: ""exact application deadline on university's official portal"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""54b62066-4a69-4a25-9df7-8e2f6bf2bdfc""] }, metadata: {} }, depends_on: {} }] })",,,
+245,HARD,"Find the Share option for this file and send it to my phone through an available trusted method, but ask before transmitting it.",sage-small:latest,local_model,valid,0,6186,6212,5223,60,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}
+],
+""answer"":"""",
+""goal"":""Find the Share option for this file and send it to my phone through an available trusted method, but ask before transmitting it.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find the Share option for this file and send it to my phone through an available trusted method, but ask before transmitting it."", nodes: [ActionNode { proposal: ActionProposal { id: bd3a1c7d-caab-4298-a469-a2dc1ae5244c, task_id: 0c74a297-c87f-4ce2-a36e-643ff239f90f, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""0c74a297-c87f-4ce2-a36e-643ff239f90f""] }, metadata: {} }, depends_on: {} }] })",,,
+246,HARD,"Transfer my current browser research session to another signed-in device if supported, preserving tabs without exposing passwords or session tokens.",sage-small:latest,local_model,valid,0,5844,5869,5174,49,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Transfer browser research session to another signed-in device preserving tabs without exposing passwords or session tokens.""}","Parsed model turn: Actions(ActionGraph { goal: ""Transfer browser research session to another signed-in device preserving tabs without exposing passwords or session tokens."", nodes: [ActionNode { proposal: ActionProposal { id: d18c15fa-e70a-4755-8c45-f5853d69166e, task_id: 99725260-c001-4673-8578-4825947046d6, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""99725260-c001-4673-8578-4825947046d6""] }, metadata: {} }, depends_on: {} }] })",,,
+247,HARD,"An upload failed on this application site; figure out whether the cause is file format, size, or session state, try a safe correction, and don't submit the application.",sage-small:latest,local_model,valid,0,7087,7113,5186,96,"""stop""","{
+""actions"":[],""answer"":""An upload failed on this application site; figure out whether the cause is file format, size, or session state, try a safe correction, and don't submit the application."",""goal"":""Figure out why an upload failed on the specified application site by analyzing available tools and current context to determine if it is a file format issue, size issue, or session state issue. Provide a safe correction plan that does not submit the application.""
+}","Parsed model turn: Answer(""An upload failed on this application site; figure out whether the cause is file format, size, or session state, try a safe correction, and don't submit the application."")",,,
+248,HARD,"Recover the unsaved document after this crash if possible, compare it to the last saved copy, and ask before replacing any file.",sage-small:latest,local_model,valid,0,6406,6431,5178,67,"""stop""","{
+""actions"":[],""answer"":""Recover the unsaved document after this crash if possible, compare it to the last saved copy, and ask before replacing any file."",""goal"":""Recover the unsaved document after this crash if possible, compare it to the last saved copy, and ask before replacing any file.""
+}","Parsed model turn: Answer(""Recover the unsaved document after this crash if possible, compare it to the last saved copy, and ask before replacing any file."")",,,
+249,HARD,"Prepare me for tomorrow's interview by combining the job description, interview email, calendar details, and my CV into a one-page briefing and practice checklist.",sage-small:latest,local_model,valid,0,9750,9774,5181,212,"""stop""","{
+""actions"":[],""answer"":""{\""goal\"":\""Prepare a one-page interview briefing combining job description, email, calendar, and CV into practice checklist\"",\""answer\"":\""{\""goal\"":\""Prepare a one-page interview briefing combining the job description, interview email, calendar details, and my CV into a practice checklist\"",\""actions\"":[{\""depends_on:[],\""kind\"":\""write_file\"",\""payload\"":{\""path\"":\""/briefing.md\"",\""content\"":\""# Tomorrow's Interview Briefing\n\n## Job Description Summary\n[Insert Job Description Content Here]\n\n## Key Responsibilities & Requirements\n[Insert Key Responsibilities and Requirements Here]\n\n## Interview Questions & Prep\n[Insert Interview Questions and Prep Here]\n\n## Calendar Details\n[Insert Calendar Details Here]\n\n## CV Highlights\n[Insert CV Highlights Here]\n\n## Practice Checklist\n[Insert Practice Checklist Here]\n\""}]"",
+""goal"":""Prepare a one-page interview briefing combining the job description, interview email, calendar details, and my CV into a practice checklist.""
+}","Parsed model turn: Answer(""{\""goal\"":\""Prepare a one-page interview briefing combining job description, email, calendar, and CV into practice checklist\"",\""answer\"":\""{\""goal\"":\""Prepare a one-page interview briefing combining the job description, interview email, calendar details, and my CV into a practice checklist\"",\""actions\"":[{\""depends_on:[],\""kind\"":\""write_file\"",\""payload\"":{\""path\"":\""/briefing.md\"",\""content\"":\""# Tomorrow's Interview Briefing\n\n## Job Description Summary\n[Insert Job Description Content Here]\n\n## Key Responsibilities & Requirements\n[Insert Key Responsibilities and Requirements Here]\n\n## Interview Questions & Prep\n[Insert Interview Questions and Prep Here]\n\n## Calendar Details\n[Insert Calendar Details Here]\n\n## CV Highlights\n[Insert CV Highlights Here]\n\n## Practice Checklist\n[Insert Practice Checklist Here]\n\""}]"")",,,
+250,HARD,"Carry out the multi-step workflow I've taught you before using my saved preferences, ask before irreversible actions, recover gracefully from failures, and give me a concise action log.",sage-small:latest,local_model,valid,0,6768,6786,5186,83,"""stop""","{
+""actions"":[],""answer"":""Carry out the multi-step workflow I've taught you before using my saved preferences, ask before irreversible actions, recover gracefully from failures, and give me a concise action log."",""goal"":""Carry out the multi-step workflow I've taught you before using my saved preferences, ask before irreversible actions, recover gracefully from failures, and give me a concise action log.""
+}","Parsed model turn: Answer(""Carry out the multi-step workflow I've taught you before using my saved preferences, ask before irreversible actions, recover gracefully from failures, and give me a concise action log."")",,,

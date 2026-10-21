@@ -184,9 +184,25 @@ impl Footprint {
                 );
             }
             (
+                Action::OpenBrowserTab {
+                    url: requested_url, ..
+                },
+                PreparedTarget::Network { url },
+            ) if requested_url == url => {
+                if crate::browser_launch::is_chrome_internal_page(url) {
+                    add(format!("browser-internal:{url}"), Access::Shared);
+                } else {
+                    let origin = crate::browser_launch::resource_origin(url)?;
+                    add(format!("network:{origin}"), Access::Shared);
+                }
+                // Chrome opening activates the browser and therefore shares
+                // the same foreground fence as native app activation.
+                add("desktop:foreground".into(), Access::Exclusive);
+            }
+            (
                 Action::OpenApplication { application }
+                | Action::OpenUserFolder { application, .. }
                 | Action::InspectApplication { application }
-                | Action::OpenBrowserTab { application, .. }
                 | Action::SetApplicationControl { application, .. }
                 | Action::ActivateApplicationControl { application, .. }
                 | Action::SetApplicationToggle { application, .. }
@@ -210,7 +226,8 @@ impl Footprint {
                 | Action::SetBrowserControl { .. }
                 | Action::FillBrowserField { .. }
                 | Action::SelectBrowserOption { .. }
-                | Action::ScrollBrowserPage { .. },
+                | Action::ScrollBrowserPage { .. }
+                | Action::BrowserTabControl { .. },
                 PreparedTarget::Browser { document },
             ) => {
                 add(

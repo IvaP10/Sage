@@ -53,9 +53,12 @@ final class CoreSupervisor {
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
-    func detach() {
-        // The core is intentionally daemon-like. Closing or restarting the UI must
-        // not terminate active tasks. The OS/app lifecycle owns final shutdown.
+    func detach(stopIfIdle: Bool) {
+        // Preserve active work if the UI exits, but don't leave an idle Core
+        // from this app build behind to block the next build from starting.
+        if stopIfIdle, let process, process.isRunning {
+            process.terminate()
+        }
         process = nil
     }
 

@@ -1,0 +1,259 @@
+SAGE MODEL — 250 TEST COMMANDS
+100 BASIC | 100 MEDIUM | 50 HARD
+One numbered command per test. Run these in a controlled test environment.
+
+=== BASIC (001–100) ===
+001. Open Google Chrome.
+002. Open Safari.
+003. Open Microsoft Edge.
+004. Open Firefox.
+005. Open Spotify.
+006. Open Prime Video.
+007. Open YouTube.
+008. Open WhatsApp.
+009. Open Telegram.
+010. Open Discord.
+011. Open Slack.
+012. Open Notion.
+013. Open VS Code.
+014. Open Terminal.
+015. Open Calculator.
+016. Open Calendar.
+017. Open system Settings.
+018. Open my Downloads folder.
+019. Open my Documents folder.
+020. Show the desktop.
+021. Open Finder or File Explorer.
+022. Open Photos.
+023. Open Google Maps.
+024. Open Gmail.
+025. Open GitHub.
+026. Open ChatGPT.
+027. Open Netflix.
+028. Open Zoom.
+029. Open the Clock app.
+030. Open the Music app.
+031. Open Chrome and search for images of golden retrievers.
+032. Search Google for AI news.
+033. Search YouTube for beginner Python tutorials.
+034. Search Spotify for lo-fi study music.
+035. Go to Wikipedia.
+036. Open Amazon India.
+037. Open a weather website.
+038. Search the web for what RAG means in AI.
+039. Show my browser history.
+040. Show my browser downloads.
+041. Open a new browser tab.
+042. Close this browser tab.
+043. Reopen the last closed tab.
+044. Switch to the previous tab.
+045. Switch to the next tab.
+046. Refresh this page.
+047. Scroll down.
+048. Scroll back to the top.
+049. Zoom in on this page.
+050. Reset the page zoom.
+051. Go back one page.
+052. Go forward one page.
+053. Bookmark this page.
+054. Show my bookmarks.
+055. Find the word 'privacy' on this page.
+056. Copy the current page's link.
+057. Paste the clipboard into the search bar.
+058. Mute this browser tab.
+059. Unmute this browser tab.
+060. Make this browser window full screen.
+061. Exit full screen.
+062. Take a screenshot of the whole screen.
+063. Take a screenshot of this window.
+064. Open my latest screenshot.
+065. Copy the selected text.
+066. Paste what I just copied.
+067. Select all the text here.
+068. Undo my last edit.
+069. Redo my last edit.
+070. Save this document.
+071. Create a blank text document.
+072. Create a folder called Sage Tests on my desktop.
+073. Rename the selected file to notes.txt.
+074. Show details for the selected file.
+075. Move this selected file to the Trash or Recycle Bin.
+076. Open the Trash or Recycle Bin.
+077. Search my computer for resume.pdf.
+078. Sort Downloads by date, newest first.
+079. Turn up the volume.
+080. Lower the volume.
+081. Mute the speakers.
+082. Unmute the speakers.
+083. Increase screen brightness.
+084. Decrease screen brightness.
+085. Turn on Do Not Disturb.
+086. Turn off Do Not Disturb.
+087. Switch to dark mode.
+088. Switch to light mode.
+089. Lock my screen.
+090. What's today's date?
+091. What time is it right now?
+092. Which app am I using?
+093. What's on my screen?
+094. Read the selected sentence aloud.
+095. Stop reading aloud.
+096. Pause the music.
+097. Resume the music.
+098. Play the next song.
+099. Minimize this window.
+100. What's 27 times 14?
+
+=== MEDIUM (101–200) ===
+101. Open Chrome and search for pictures of mountain cabins.
+102. Open Prime Video and find The Boys.
+103. Open YouTube and play the newest video from Veritasium.
+104. Open Spotify and play my study playlist.
+105. Open a music app and play something calm.
+106. Find the official IELTS syllabus PDF and open it.
+107. Find my most recent download and open it.
+108. Open the screenshot I took yesterday.
+109. Open VS Code and load the project I worked on last.
+110. Open Terminal in the folder I've selected.
+111. Open the GitHub repository for my current VS Code project.
+112. Search for Mac screenshot shortcuts and open the official Apple instructions.
+113. Find the pricing section of this website and scroll to it.
+114. Find the Contact button on this page and click it.
+115. Take me to the sign-in screen for this website.
+116. Open Settings and take me to Bluetooth controls.
+117. Connect to my previously paired headphones.
+118. Reconnect to the Wi-Fi network I last used.
+119. Turn on Bluetooth and show the nearby devices.
+120. Find the display settings for my external monitor.
+121. Set the volume to 30% and screen brightness to 60%.
+122. Turn on Do Not Disturb for the next hour.
+123. Set a 15-minute timer.
+124. Remind me tomorrow at 5 PM to submit my assignment.
+125. Add 'review slides' to my to-do list for Friday.
+126. Create a 45-minute calendar event tomorrow at 2 PM called Project Review.
+127. Check my calendar for meetings this Friday.
+128. Show next week's calendar next to my to-do list.
+129. Open Mail and find messages from my university.
+130. Find the latest email about my internship interview and open it.
+131. Draft an email to my professor saying my CV is attached, but don't send it.
+132. Copy the subject of this email into a new note.
+133. Open WhatsApp and search for the message with 'meeting link'.
+134. Find the file I downloaded from my Telegram group.
+135. Show the newest unread message in my project's Slack channel.
+136. Create a note called Sage Ideas.
+137. Append the selected text to my Sage Ideas note.
+138. Summarize the paragraph I've highlighted in two sentences.
+139. Explain the error message showing on my screen.
+140. Translate the selected text into Hindi and copy the translation.
+141. Make the message in this text box more polite without sending it.
+142. Turn these bullet points into a paragraph in the open document.
+143. Make the highlighted text a heading.
+144. Replace every 'teh' with 'the' in this document.
+145. Find all TODO comments in this code file.
+146. Search my project for the handleClick function.
+147. Open the README and jump to the installation instructions.
+148. Look at this terminal error and suggest a fix without running anything.
+149. Create a Python file named hello_sage.py in my current VS Code project.
+150. Run the currently open Python script and show me its output.
+151. Calculate 17% of 2,399 using Calculator.
+152. Count the words in my open document.
+153. Export this note as a PDF into Downloads.
+154. Convert my selected image into a PNG copy.
+155. Resize this image to 1,024 pixels wide without stretching it.
+156. Add the prefix sage_ to screenshots I took today.
+157. Make a backup copy of this document in Documents.
+158. Move my selected files into a new folder called To Review.
+159. Find duplicate files in Downloads and show me before changing anything.
+160. Find PowerPoint files I modified last week.
+161. Open the three newest PDFs in Downloads.
+162. Open this PDF and jump to the first mention of methodology.
+163. Copy all readable text from this screenshot.
+164. Find 'conclusion' in the PDF I'm viewing and jump there.
+165. Open my project's slide deck in PowerPoint or Keynote.
+166. Start the presentation from slide one and enable Do Not Disturb.
+167. Show the speaker notes for this slide.
+168. Capture the graph on this webpage and put it in a new note.
+169. Paste this page's link into my open chat box, but don't send it.
+170. Download the PDF linked under my cursor into Downloads.
+171. Save this webpage image to my Pictures folder.
+172. Find the official LangChain Python documentation and open it.
+173. Search Stack Overflow for the error visible in my terminal.
+174. Open the latest issue in my current project's GitHub repository.
+175. Arrange the browser and VS Code side by side.
+176. Split the screen between Notion and Calendar.
+177. Search for Python asyncio tutorials and open the first non-ad result.
+178. Search for wireless mice under ₹1,500 and sort results by price.
+179. Search Amazon for USB-C hubs and filter for four stars or better.
+180. Add this product to my wishlist, not my cart.
+181. Find the tracking page for my most recent order.
+182. Open my food delivery order history.
+183. Find coffee shops near me on Google Maps.
+184. Show directions from my campus to the nearest railway station.
+185. Find flights to Delhi next Friday and show options without booking.
+186. Search for Sunday trains from Chennai to Bengaluru.
+187. Find the YouTube video I was watching earlier today and resume it.
+188. Open the university admissions page I bookmarked.
+189. Search my browsing history for TUM Informatics.
+190. Take me to the Prime Video version I normally use.
+191. Open whichever version of WhatsApp I usually use on this computer.
+192. Open the editor I normally use for Python.
+193. Open my usual video-call app and show upcoming meetings.
+194. If music is playing, lower it when I start the video call.
+195. Find exact duplicate browser tabs and close only the extras.
+196. Pin my GitHub tab and group the research tabs as References.
+197. Open a private browser window and search for laptop repair.
+198. Save the current window title and page URL into a note.
+199. Tell me how these two open documents differ.
+200. Remember that I prefer dark mode in my code editor.
+
+=== HARD (201–250) ===
+201. Find my newest transcript, read my CGPA, and prepare an update to my university applications tracker; show it before saving.
+202. Compare the admissions requirements on this university page with my transcript and list only the requirements I may be missing, with evidence.
+203. Open the university application portal, locate the relevant master's AI program, and draft the application using my CV; stop before submission.
+204. Compare tuition fees in these three university tabs, convert the full amounts to rupees, and create a sourced comparison sheet with today's exchange rate.
+205. Research five strong two-year thesis-based AI master's programs, find their official deadlines, and put verified results in a spreadsheet.
+206. Use the GRE, IELTS, and university deadline tabs I have open to build a test-and-application timeline, flagging any date you cannot verify.
+207. Find the latest version of my CV, tailor a separate copy to the internship listing on my screen, and show me exactly what changed.
+208. Read my three latest interview-related emails, compare their proposed times with my calendar, and point out conflicts without rescheduling anything.
+209. Find internship email threads where I owe a reply and prepare individual follow-up drafts; do not send any messages.
+210. Find the meeting link in the relevant email, open it, check the mic and camera setup, and ask me before joining.
+211. Look at this design editor, identify the oversized sidebar button, and adjust its height to match the other sidebar controls without changing its behavior.
+212. Observe how I complete this task across two apps, identify repeatable steps, and propose a reusable skill before recording or automating it.
+213. Run my usual research setup using the apps and websites I prefer; skip unavailable tools and tell me which alternatives you used.
+214. Prepare a distraction-free study setup: enable focus mode, dim the screen, start preferred background music, and don't close unsaved work.
+215. Set up presentation mode on my laptop and external monitor, move the slide deck to the right screen, and hide sensitive notifications before I present.
+216. Before I share my screen, identify windows that might expose private information and ask which ones to hide.
+217. Find why the tests in my current Python project are failing, run the smallest relevant test, and propose a fix without changing my code yet.
+218. Trace this terminal error to the responsible code, try a fix on a separate branch, rerun the test, and show me the diff before committing anything.
+219. Tell me which process is using the file I can't edit, and offer safe ways to release it without force-quitting anything.
+220. The button I need on this website doesn't work; find a legitimate alternative navigation path to the same page and explain what you did.
+221. Open this service even if its app isn't installed; use its official website when appropriate, and never install software without asking.
+222. My usual music app isn't available; use the fallback I normally choose and play the same playlist if it's accessible.
+223. Resume the film I was watching across the app or website I previously chose, at the last available playback position.
+224. Pick up yesterday's research session by reopening the relevant pages and make a short summary with links to each source.
+225. Compare the two similarly named attachments in this email and identify the newer content instead of trusting only their filenames.
+226. Find invoices dated last month in Downloads, move only those into a new folder, and leave other PDFs untouched.
+227. Organize my desktop files by type without breaking project shortcuts, altering open files, or deleting anything.
+228. Find storage caches that are safe to clear, exclude data used by running apps, estimate space savings, and ask before deleting.
+229. Diagnose why disk space is low, rank the safest ways to recover space, and show the exact folders involved before any cleanup.
+230. Something is making noise: find the browser tab or app playing audio, pause only that source, and leave my call audio alone.
+231. When my next meeting begins, lower background audio, open the meeting notes, and restore my previous audio settings after it ends.
+232. Play my study music on my preferred speaker; if it's disconnected, fall back to my laptop and tell me what changed.
+233. Collect all files linked from this project document into one shareable folder, preserving working references where possible.
+234. Locate the control I'm describing on this unfamiliar screen even if the wording and layout differ, and ask before clicking if there are multiple matches.
+235. Navigate this unfamiliar app's notification settings, disable promotional alerts, keep security alerts enabled, and verify the final state.
+236. This page has several Download buttons; identify the real official download, avoid sponsored lookalikes, and ask before opening any installer.
+237. Build a draft expense report from receipts in my email and Downloads, flag unreadable amounts, and leave it unsubmitted.
+238. Combine action items from my notes and relevant unread emails into a prioritized list with source links; don't change due dates without asking.
+239. Use my saved trip notes and the dates I mentioned earlier to create a draft itinerary, then show any proposed calendar additions before making them.
+240. Compare these two CSV files, find mismatched records, create a corrected copy, and include a change log without overwriting either original.
+241. Extract tasks clearly assigned to me from this Slack discussion and prepare a task-list update for my approval.
+242. Check the dependency versions in my project, find their matching official documentation, and recommend compatible API changes without blindly upgrading packages.
+243. Tell my teammates I'll be ten minutes late to this meeting using the right conversation, but show me the recipients and draft before sending.
+244. Find the exact application deadline on the university's official portal, convert it to my local time, and create nonduplicate reminders seven days and one day before.
+245. Find the Share option for this file and send it to my phone through an available trusted method, but ask before transmitting it.
+246. Transfer my current browser research session to another signed-in device if supported, preserving tabs without exposing passwords or session tokens.
+247. An upload failed on this application site; figure out whether the cause is file format, size, or session state, try a safe correction, and don't submit the application.
+248. Recover the unsaved document after this crash if possible, compare it to the last saved copy, and ask before replacing any file.
+249. Prepare me for tomorrow's interview by combining the job description, interview email, calendar details, and my CV into a one-page briefing and practice checklist.
+250. Carry out the multi-step workflow I've taught you before using my saved preferences, ask before irreversible actions, recover gracefully from failures, and give me a concise action log.

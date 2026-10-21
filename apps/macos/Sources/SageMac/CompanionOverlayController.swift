@@ -167,7 +167,7 @@ private struct CompanionInputView: View {
                     HStack(spacing: 8) {
                         Image(systemName: TaskPresentation.needsAttention(task) ? "exclamationmark.circle.fill" : "circle.dotted")
                             .foregroundStyle(TaskPresentation.needsAttention(task) ? .orange : SageTheme.accent)
-                        Text(TaskPresentation.label(task.status))
+                        Text(TaskPresentation.label(task))
                             .font(.system(size: 11, weight: .semibold))
                         Spacer()
                         if !TaskPresentation.isFinished(task.status) {
@@ -184,10 +184,10 @@ private struct CompanionInputView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if let progress = TaskPresentation.progress(task) {
+                    if !TaskPresentation.isFinished(task.status), let progress = TaskPresentation.progress(task) {
                         ProgressView(value: progress)
                             .tint(SageTheme.accent)
-                            .accessibilityLabel("Verified task progress")
+                            .accessibilityLabel("Task progress")
                     }
                     if model.pendingDecision?.taskID == task.taskID {
                         Label("Review a pending question or approval in Sage", systemImage: "hand.raised.fill")

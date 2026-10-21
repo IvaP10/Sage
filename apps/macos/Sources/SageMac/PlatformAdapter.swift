@@ -749,7 +749,6 @@ final class PlatformAdapter {
     private let textEntryPreparation = NativeTextEntryPreparation()
     private let controlActivation = NativeControlActivation()
     private let screenTextOCR = ScreenTextOCR()
-    private let browserTabOpening = BrowserTabOpening()
 
     init() {
         previousApplication = NSWorkspace.shared.frontmostApplication
@@ -789,20 +788,6 @@ final class PlatformAdapter {
                 result.applicationTarget = target
                 result.observedProcessID = UInt32(pid)
                 data = [:]
-            case "observe_browser_tab":
-                guard request.hasApplicationTarget, let id = payload["binding_id"] as? String,
-                      UUID(uuidString: id) != nil, let url = payload["url"] as? String else { throw failure("Missing browser opening receipt") }
-                let target = request.applicationTarget
-                let app = try exactRunning(target)
-                let pid = app.processIdentifier
-                guard excludedReference(app) == nil else { throw failure("Browser observation is excluded in Sage settings") }
-                try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
-                let readback = try await browserTabOpening.observe(id: id, processID: pid, url: url, codeDigest: target.codeDigest,
-                    deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
-                guard !app.isTerminated else { throw failure("Browser exited during verification") }
-                result.applicationTarget = target
-                result.observedProcessID = UInt32(pid)
-                data = ["binding_id": id, "url": readback.url, "new_tab": true, "navigation_verified_ms": readback.elapsedMilliseconds]
             case "observe_application_control":
                 guard request.hasApplicationTarget else { throw failure("Missing typed application identity") }
                 let target = request.applicationTarget
@@ -1397,6 +1382,42 @@ final class PlatformAdapter {
         return url
     }
 
+    private func standardUserFolderURL(_ folder: String) throws -> URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+            .resolvingSymlinksInPath().standardizedFileURL
+        let candidate: URL
+        if folder == "trash" {
+            candidate = home.appendingPathComponent(".Trash", isDirectory: true)
+        } else {
+            let directory: FileManager.SearchPathDirectory
+            switch folder {
+            case "desktop": directory = .desktopDirectory
+            case "documents": directory = .documentDirectory
+            case "downloads": directory = .downloadsDirectory
+            case "movies": directory = .moviesDirectory
+            case "music": directory = .musicDirectory
+            case "pictures": directory = .picturesDirectory
+            case "public": directory = .sharedPublicDirectory
+            default: throw failure("The requested standard folder is not supported")
+            }
+            candidate = try FileManager.default.url(
+                for: directory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: false
+            )
+        }
+        let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+        let homePrefix = home.path.hasSuffix("/") ? home.path : home.path + "/"
+        var isDirectory: ObjCBool = false
+        guard resolved.path.hasPrefix(homePrefix),
+              FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw failure("The requested standard folder is unavailable or outside the home folder")
+        }
+        return resolved
+    }
+
     private func exactRunning(_ target: Sage_Ipc_V2_ApplicationTarget) throws -> NSRunningApplication {
         let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier)
         guard candidates.count == 1, let app = candidates.first,
@@ -1422,7 +1443,7 @@ final class PlatformAdapter {
               grant.operations.count == expectedOperations.count, Set(grant.operations) == expectedOperations,
               grant.actionDigest.utf8.count == 64,
               grant.actionDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              ["open_application", "open_browser_tab", "inspect_application", "set_application_control", "type_text", "activate_application_control", "set_application_toggle"].contains(actionKind),
+              ["open_application", "open_user_folder", "inspect_application", "set_application_control", "type_text", "activate_application_control", "set_application_toggle"].contains(actionKind),
               action["application"] as? String == target.identifier,
               target.identifier != Bundle.main.bundleIdentifier,
               case .application(let identifier) = grant.resource, identifier == target.identifier else {
@@ -1433,13 +1454,9 @@ final class PlatformAdapter {
         guard expires > Date(), usedGrants[grant.grantID] == nil else { throw failure("Application grant expired or was already used") }
         // Consume before validation or dispatch. A failed attempt needs a fresh grant.
         usedGrants[grant.grantID] = expires
-        if actionKind == "open_browser_tab" { try requireAccessibility(firstUse: request) }
         try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validate(target) }.value
         guard !Task.isCancelled, expires > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
             throw failure("Application grant expired during validation")
-        }
-        if actionKind == "open_browser_tab" {
-            return try await executeBrowserTab(request, action, target, expires)
         }
         if actionKind == "inspect_application" {
             try requireAccessibility(firstUse: request)
@@ -1490,22 +1507,45 @@ final class PlatformAdapter {
             try await validateControlApplication(app, target: target)
             return (app, ["activated": true, "external_effects_verified": false])
         }
-        if !NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier).isEmpty {
+        if actionKind == "open_user_folder" {
+            guard target.identifier == "com.apple.finder",
+                  let folder = action["folder"] as? String else {
+                throw failure("The standard-folder target is not signed Finder")
+            }
+            let folderURL = try standardUserFolderURL(folder)
+            dispatchedExecutionRequests.insert(request.requestID)
+            guard NSWorkspace.shared.open(folderURL) else {
+                throw failure("macOS did not open the requested standard folder")
+            }
+            let deadline = min(
+                expires,
+                Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000),
+                Date().addingTimeInterval(5)
+            )
+            while NSWorkspace.shared.frontmostApplication?.bundleIdentifier != target.identifier {
+                try Task.checkCancellation()
+                guard Date() < deadline else {
+                    throw failure("Finder did not become the foreground app before the folder-open deadline")
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
             let app = try exactRunning(target)
-            let pid = app.processIdentifier
+            try await validateControlApplication(app, target: target)
+            return (app, ["folder": folder, "folder_opened": true])
+        }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier)
+        if !running.isEmpty {
+            let existing = try exactRunning(target)
+            let pid = existing.processIdentifier
             try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
             guard !Task.isCancelled, expires > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
                 throw failure("Application grant expired during process validation")
             }
-            if !app.isActive {
-                dispatchedExecutionRequests.insert(request.requestID)
-                NSApp.yieldActivation(to: app)
-                guard app.activate(from: .current, options: [.activateAllWindows]) else { throw failure("Application did not activate") }
-            }
-            return (app, [:])
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = false
+        configuration.allowsRunningApplicationSubstitution = false
+        configuration.activates = true
         // No arguments, environment, URLs or documents can be supplied by the model.
         dispatchedExecutionRequests.insert(request.requestID)
         let app = try await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: target.bundlePath), configuration: configuration)
@@ -1513,49 +1553,39 @@ final class PlatformAdapter {
               app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target.bundlePath else {
             throw failure("Launch result differs from the approved bundle")
         }
-        return (app, [:])
-    }
-
-    private func executeBrowserTab(_ request: Sage_Ipc_V2_AdapterRequest, _ action: [String: Any],
-        _ target: Sage_Ipc_V2_ApplicationTarget, _ expiry: Date) async throws -> (NSRunningApplication, [String: Any]) {
-        let exclusions = UserDefaults.standard.string(forKey: ScreenObservationExclusionPolicy.settingsKey) ?? ""
-        guard !ScreenObservationExclusionPolicy.excludes(identifier: target.identifier, configuration: exclusions) else {
-            throw failure("Browser control and observation are excluded in Sage settings")
-        }
-        guard let raw = action["url"] as? String, let url = BrowserTabOpening.destination(raw),
-              let bundle = Bundle(url: URL(fileURLWithPath: target.bundlePath)),
-              let types = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]],
-              types.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains("https") == true }) else {
-            throw failure("The approved application is not an installed HTTPS URL handler")
-        }
-        let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier)
-        guard candidates.count <= 1 else { throw failure("Browser process is ambiguous") }
-        let existing = candidates.isEmpty ? nil : try exactRunning(target)
-        if let existing {
-            let pid = existing.processIdentifier
-            try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
-        }
-        let id = try await browserTabOpening.prepare(processID: existing?.processIdentifier, url: raw, codeDigest: target.codeDigest)
-        do {
+        let processID = app.processIdentifier
+        try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(processID, target: target) }.value
+        let activationDeadline = min(
+            expires,
+            Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000),
+            Date().addingTimeInterval(5)
+        )
+        // Launch Services can return before a cold app has finished launching.
+        // Wait for readiness, then explicitly transfer activation from Sage;
+        // `configuration.activates` alone can leave an app behind our window.
+        while !app.isFinishedLaunching {
             try Task.checkCancellation()
-            guard expiry > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else { throw failure("Browser opening grant expired") }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.createsNewApplicationInstance = false
-            configuration.activates = true
-            configuration.addsToRecentItems = false
-            dispatchedExecutionRequests.insert(request.requestID)
-            NSApp.yieldActivation(toApplicationWithBundleIdentifier: target.identifier)
-            let started = Date()
-            let app = try await NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: target.bundlePath), configuration: configuration)
-            guard app.bundleIdentifier == target.identifier,
-                  app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target.bundlePath,
-                  existing == nil || existing?.processIdentifier == app.processIdentifier else { throw failure("URL dispatch returned another browser process") }
-            try await browserTabOpening.dispatched(id, processID: app.processIdentifier)
-            return (app, ["binding_id": id, "url_dispatched": true, "dispatch_ms": Int(Date().timeIntervalSince(started) * 1000)])
-        } catch {
-            await browserTabOpening.discard(id)
-            throw error
+            guard !app.isTerminated, Date() < activationDeadline else {
+                throw failure("The app did not finish starting before the launch deadline")
+            }
+            try await Task.sleep(for: .milliseconds(25))
         }
+        if !app.isActive {
+            try Task.checkCancellation()
+            guard Date() < activationDeadline else { throw failure("Application launch expired before activation") }
+            NSApp.yieldActivation(to: app)
+            guard app.activate(from: .current, options: [.activateAllWindows]) else {
+                throw failure("The app started, but macOS refused to activate it")
+            }
+        }
+        while NSWorkspace.shared.frontmostApplication?.processIdentifier != processID {
+            try Task.checkCancellation()
+            guard !app.isTerminated, Date() < activationDeadline else {
+                throw failure("The app started, but macOS did not bring it to the foreground")
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return (app, [:])
     }
 
     private func executeApplicationControl(

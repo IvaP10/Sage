@@ -16,6 +16,37 @@ struct SageLogo: View {
     }
 }
 
+/// The unboxed ribbon mark used in the conversation and sidebar wordmark.
+struct SageMark: View {
+    let size: CGFloat
+
+    var body: some View {
+        SageRibbon()
+            .fill(.primary)
+            .frame(width: size * 0.62, height: size)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct SageRibbon: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            let points: [CGPoint] = [
+                .init(x: 1, y: 0), .init(x: 0, y: 0.27),
+                .init(x: 0, y: 0.49), .init(x: 0.50, y: 0.63),
+                .init(x: 0, y: 0.77), .init(x: 0, y: 1),
+                .init(x: 1, y: 0.73), .init(x: 1, y: 0.51),
+                .init(x: 0.50, y: 0.37), .init(x: 1, y: 0.23),
+            ]
+            path.addLines(points.map {
+                CGPoint(x: rect.minX + $0.x * rect.width, y: rect.minY + $0.y * rect.height)
+            })
+            path.closeSubpath()
+        }
+    }
+}
+
 @MainActor
 struct SageMenuBarIcon: View {
     var hasLearningRequests = false

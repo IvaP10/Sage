@@ -15,6 +15,7 @@ use crate::{CoreError, CoreResult};
 #[derive(Debug, Clone)]
 pub(crate) enum Finish {
     Answer(String),
+    Incomplete(String),
     Failure(String),
     Stop,
     Interrupted {
@@ -26,7 +27,10 @@ pub(crate) enum Finish {
 impl Finish {
     pub(crate) fn redacted(mut self) -> Self {
         match &mut self {
-            Self::Answer(text) | Self::Failure(text) | Self::Interrupted { summary: text, .. } => {
+            Self::Answer(text)
+            | Self::Incomplete(text)
+            | Self::Failure(text)
+            | Self::Interrupted { summary: text, .. } => {
                 *text = redact_for_persistence(text);
             }
             Self::Stop => {}
@@ -36,6 +40,7 @@ impl Finish {
     fn kind(&self) -> &'static str {
         match self {
             Self::Answer(_) => "answer",
+            Self::Incomplete(_) => "incomplete",
             Self::Failure(_) => "failure",
             Self::Stop => "stop",
             Self::Interrupted { .. } => "interrupted",
@@ -43,7 +48,7 @@ impl Finish {
     }
     fn summary(&self) -> String {
         redact_for_persistence(match self {
-            Self::Answer(text) | Self::Failure(text) => text,
+            Self::Answer(text) | Self::Incomplete(text) | Self::Failure(text) => text,
             Self::Interrupted { summary, .. } => summary,
             Self::Stop => {
                 "Stopped at your request. Completed and uncertain effects remain recorded."
@@ -113,9 +118,9 @@ impl LocalStore {
             let facts = ExecutionFacts::for_task(&task);
             task.status = match &finish {
                 Finish::Answer(_) => facts.answer_status(),
-                Finish::Failure(_) if facts.uncertain > 0 => TaskStatus::Interrupted,
-                Finish::Failure(_) if facts.verified > 0 => TaskStatus::Partial,
-                Finish::Failure(_) => TaskStatus::Failed,
+                Finish::Failure(_) | Finish::Incomplete(_) if facts.uncertain > 0 => TaskStatus::Interrupted,
+                Finish::Failure(_) | Finish::Incomplete(_) if facts.verified > 0 => TaskStatus::Partial,
+                Finish::Failure(_) | Finish::Incomplete(_) => TaskStatus::Failed,
                 Finish::Stop => TaskStatus::Cancelled,
                 Finish::Interrupted { budget_exhausted, .. } => {
                     task.budget_exhausted |= *budget_exhausted;
@@ -137,6 +142,12 @@ impl LocalStore {
                 Finish::Answer(_) => {
                     events.push(CoreEvent::new(Some(task.id),CoreEventKind::ModelResponse { text:outcome.clone(),finished:true }));
                     events.push(CoreEvent::new(Some(task.id),CoreEventKind::TaskCompleted { outcome }));
+                }
+                Finish::Incomplete(_) => {
+                    events.push(CoreEvent::new(Some(task.id),CoreEventKind::ModelResponse { text:outcome.clone(),finished:true }));
+                    if task.status.is_terminal() {
+                        events.push(CoreEvent::new(Some(task.id),CoreEventKind::TaskCompleted { outcome }));
+                    }
                 }
                 Finish::Failure(_) => events.push(CoreEvent::new(Some(task.id),CoreEventKind::Error { code:"task_failed".into(),message:outcome,recoverable:false })),
                 _ => {}
@@ -216,8 +227,10 @@ fn normalize_effects(
         };
         let next = if may_have_executed {
             ActionStatus::Uncertain
-        } else if matches!(finish, Finish::Failure(_) | Finish::Stop)
-            && !matches!(action.status, ActionStatus::Failed | ActionStatus::Skipped)
+        } else if matches!(
+            finish,
+            Finish::Failure(_) | Finish::Incomplete(_) | Finish::Stop
+        ) && !matches!(action.status, ActionStatus::Failed | ActionStatus::Skipped)
         {
             ActionStatus::Skipped
         } else if matches!(
@@ -548,6 +561,46 @@ mod tests {
             summary[0]["status"],
             serde_json::to_value(task.status).unwrap()
         );
+    }
+
+    #[test]
+    fn incomplete_work_preserves_verified_effects_and_reports_inline_without_an_error() {
+        for unsettled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, task) = fixture(&dir.path().join("state.db"), unsettled);
+            let text = "The music app is open; the requested playback is unavailable.";
+            let (done, events) = store
+                .finalize_run(task.clone(), Finish::Incomplete(text.into()))
+                .unwrap();
+            assert_eq!(
+                done.status,
+                if unsettled {
+                    TaskStatus::Interrupted
+                } else {
+                    TaskStatus::Partial
+                }
+            );
+            assert_eq!(done.final_outcome.as_deref(), Some(text));
+            assert_closed(&store, &done);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event.kind, CoreEventKind::Error { .. }))
+            );
+            assert!(events.iter().any(|event| matches!(&event.kind,
+                CoreEventKind::ModelResponse { text: response, finished: true } if response == text)));
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|event| matches!(event.kind, CoreEventKind::TaskCompleted { .. })),
+                !unsettled
+            );
+            let (again, duplicate_events) = store
+                .finalize_run(task, Finish::Incomplete("duplicate".into()))
+                .unwrap();
+            assert_eq!(again, done);
+            assert!(duplicate_events.is_empty());
+        }
     }
 
     #[test]

@@ -1,0 +1,12 @@
+{
+  "section": "COMBINED",
+  "total_commands": 250,
+  "full_intent_compiled": 37,
+  "partial_intent_only": 1,
+  "direct_answers": 3,
+  "unsupported_by_deterministic_routes": 209,
+  "feature_schema_invalid": 0,
+  "deterministic_resolution_count": 40,
+  "deterministic_resolution_percent": 16.0,
+  "full_intent_coverage_percent": 14.8
+}

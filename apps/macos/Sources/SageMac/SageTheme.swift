@@ -4,27 +4,36 @@ import SwiftUI
 /// Shared layout, typography and shape values for the native chat interface.
 /// Keep geometry here so the sidebar, conversation and Settings stay aligned.
 enum SageLayout {
-    static let sidebarWidth: CGFloat = 252
+    static let interfaceScale: CGFloat = 1.05
+
+    static func sidebarWidth(for windowWidth: CGFloat) -> CGFloat {
+        min(320, max(210, windowWidth * 0.18))
+    }
     static let collapsedSidebarWidth: CGFloat = 48
-    static let conversationMaxWidth: CGFloat = 856
-    static let composerMaxWidth: CGFloat = 856
+    static let sidebarInset: CGFloat = 14
+    static let sidebarControlHeight: CGFloat = 34
+    static let sidebarControlRadius: CGFloat = 11
+    static let conversationMaxWidth: CGFloat = 1_600
+    static let composerMaxWidth: CGFloat = 1_600
     static let settingsMaxWidth: CGFloat = 760
-    static let chatRowHeight: CGFloat = 36
-    static let smallRadius: CGFloat = 8
-    static let controlRadius: CGFloat = 10
-    static let panelRadius: CGFloat = 14
+    static let chatRowHeight: CGFloat = 28
+    static let smallRadius: CGFloat = 6
+    static let controlRadius: CGFloat = 8
+    static let panelRadius: CGFloat = 12
     static let composerRadius: CGFloat = 18
-    static let compactSpacing: CGFloat = 8
-    static let regularSpacing: CGFloat = 12
-    static let sectionSpacing: CGFloat = 20
+    static let composerButtonSize: CGFloat = 34
+    static let toolbarButtonSize: CGFloat = 30
+    static let compactSpacing: CGFloat = 6
+    static let regularSpacing: CGFloat = 10
+    static let sectionSpacing: CGFloat = 16
 }
 
 enum SageTypography {
-    static let conversation = Font.system(size: 14)
-    static let sidebar = Font.system(size: 12.5, weight: .medium)
-    static let secondary = Font.system(size: 12)
-    static let toolbarTitle = Font.system(size: 15, weight: .medium)
-    static let welcome = Font.system(size: 24, weight: .medium)
+    static let conversation = Font.system(size: 13.5)
+    static let sidebar = Font.system(size: 12.5)
+    static let secondary = Font.system(size: 11)
+    static let toolbarTitle = Font.system(size: 13, weight: .medium)
+    static let welcome = Font.system(size: 20, weight: .medium)
 }
 
 struct SageStatusMark: View {
@@ -43,53 +52,52 @@ struct SageStatusMark: View {
 struct SageConversationMessage: View {
     let content: String
     let role: String
+    var responseID = ""
+    var retry: (() -> Void)?
+    var retryEnabled = false
 
     private var isUser: Bool { role == "user" }
 
     var body: some View {
-        let displayContent = isUser ? content : SageErrorPresentation.conversationCopy(for: content)
+        let displayContent = content
         Group {
             if isUser {
                 HStack(alignment: .bottom) {
-                    Spacer(minLength: 48)
+                    Spacer(minLength: 42)
                     Text(displayContent)
                         .font(SageTypography.conversation)
-                        .lineSpacing(5)
+                        .lineSpacing(4)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 15)
-                        .padding(.vertical, 11)
-                        .background(SageTheme.userBubble, in: RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous))
+                        .padding(.vertical, 9)
+                        .background(SageTheme.userBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
             } else {
-                HStack(alignment: .top, spacing: SageLayout.regularSpacing) {
-                    SageLogo(size: 20)
+                HStack(alignment: .top, spacing: 24) {
+                    SageMark(size: 16)
+                        .padding(.top, 2)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 10) {
                         Text(displayContent)
                             .font(SageTypography.conversation)
-                            .lineSpacing(5)
+                            .lineSpacing(4)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if SageErrorPresentation.isDiagnostic(content) {
-                            DisclosureGroup("Technical details") {
-                                Text(content)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.top, 5)
-                            }
-                            .font(.system(size: 11.5, weight: .medium))
-                            .tint(.secondary)
+                        if !responseID.isEmpty {
+                            SageResponseActions(
+                                content: displayContent, responseID: responseID,
+                                retry: retry, retryEnabled: retryEnabled
+                            )
                         }
                     }
                 }
+                .padding(.leading, 12)
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.bottom, SageLayout.regularSpacing)
+        .padding(.bottom, isUser ? 32 : 20)
     }
 }
 
@@ -97,7 +105,7 @@ struct SageConversationMessage: View {
 struct SageWorkspaceBackground: View {
     var body: some View {
         LinearGradient(
-            colors: [SageTheme.canvas, SageTheme.canvas, SageTheme.sidebar.opacity(0.60)],
+            colors: [SageTheme.canvas, SageTheme.canvas, SageTheme.sidebar.opacity(0.35)],
             startPoint: .topLeading, endPoint: .bottomTrailing
         )
         .background(SageTheme.canvas)

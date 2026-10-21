@@ -26,7 +26,6 @@ pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: Risk
             | Action::InspectApplication { .. }
             | Action::InspectBrowserPage {}
             | Action::SearchBrowserPage { .. }
-            | Action::OpenBrowserTab { .. }
             | Action::ActivateBrowserControl { .. }
             | Action::ActivateApplicationControl { .. }
             | Action::SetApplicationToggle { .. }
@@ -89,6 +88,14 @@ impl PolicyEngine {
             return Ok(PolicyDecision::Deny {
                 risk: RiskLevel::Prohibited,
                 reason,
+            });
+        }
+
+        if routine_opening(&proposal.action) && proposal.metadata.contains_key("streamed_prefix") {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "The voice request is still arriving. Opening an app before the request is complete needs your approval.".into(),
+                digest: approval_digest(proposal)?,
             });
         }
 
@@ -171,9 +178,24 @@ impl PolicyEngine {
     }
 }
 
+/// Opening an installed, identity-checked app or one validated public browser
+/// destination is routine task scope. It grants no page inspection, arbitrary
+/// UI control, submission, purchase, file access or continuing observation.
+pub(crate) fn routine_opening(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::OpenApplication { .. }
+            | Action::OpenUserFolder { .. }
+            | Action::OpenBrowserTab { .. }
+    )
+}
+
 pub fn classify(action: &Action) -> RiskLevel {
     match action {
-        Action::AskUser { .. } => RiskLevel::Safe,
+        Action::AskUser { .. }
+        | Action::OpenApplication { .. }
+        | Action::OpenUserFolder { .. }
+        | Action::OpenBrowserTab { .. } => RiskLevel::Safe,
         Action::ReadFile { .. }
         | Action::ListDirectory { .. }
         | Action::SearchFiles { .. }
@@ -407,9 +429,16 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
     }
     if let Action::OpenBrowserTab { url, .. } = &proposal.action {
         let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        let origin = crate::browser_launch::resource_origin(url)
+            .map_err(|_| CoreError::PermissionRequired("Browser URL is invalid".into()))?;
+        if proposal.target_resource != origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the requested URL origin".into(),
+            ));
+        }
         return Ok(format!(
-            "Open a new browser tab\nURL: {url}\nApplication: {}\nBundle: {}\nSigner: {}\nCode identity: {}\nThe browser will contact this website using its normal session. Sage verifies the new tab and address, including a redirect that only adds www. Page loading is separate.",
-            target.identifier, target.bundle_path, target.signer, target.code_digest
+            "Open one new Chrome tab\nURL: {url}\nBundle: {}\nSigner: {}\nCode identity: {}\nThe Chrome companion creates one tab and verifies its exact address. Sage does not inspect the previously paired page or claim the destination content loaded.",
+            target.bundle_path, target.signer, target.code_digest
         ));
     }
     if matches!(
@@ -428,6 +457,13 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
             target.bundle_path,
             target.signer,
             target.code_digest
+        ));
+    }
+    if let Action::OpenUserFolder { folder, .. } = &proposal.action {
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        return Ok(format!(
+            "Open the {folder:?} folder in Finder\nBundle: {}\nSigner: {}\nCode identity: {}",
+            target.bundle_path, target.signer, target.code_digest
         ));
     }
     if let Action::SetApplicationControl {
@@ -711,6 +747,50 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
             target.origin
         ));
     }
+    if let Action::BrowserTabControl { operation } = &proposal.action {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        if proposal.target_resource != target.origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the paired tab".into(),
+            ));
+        }
+        let before: crate::domain::BrowserTabState = serde_json::from_str(
+            proposal
+                .metadata
+                .get("browser_tab_control_before")
+                .ok_or_else(|| {
+                    CoreError::PermissionRequired(
+                        "Prepared browser tab state is unavailable".into(),
+                    )
+                })?,
+        )?;
+        let after: crate::domain::BrowserTabState = serde_json::from_str(
+            proposal
+                .metadata
+                .get("browser_tab_control_after")
+                .ok_or_else(|| {
+                    CoreError::PermissionRequired(
+                        "Expected browser tab state is unavailable".into(),
+                    )
+                })?,
+        )?;
+        if operation.expected_state(&before).as_ref() != Some(&after) {
+            return Err(CoreError::PermissionRequired(
+                "Browser tab state changed during preparation".into(),
+            ));
+        }
+        return Ok(format!(
+            "{}\nActive tab origin: {}\nCurrent state: {:?}\nExpected state: {:?}",
+            operation.label(),
+            target.origin,
+            before,
+            after
+        ));
+    }
     if let Action::ReadFile { path, max_bytes } = &proposal.action
         && proposal.metadata.contains_key("procedure_stream_output")
     {
@@ -870,6 +950,72 @@ mod tests {
             target_resource: "test".into(),
             provenance: Provenance::model(Vec::new()),
             metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn routine_opening_needs_no_second_decision_but_external_content_is_not_authority() {
+        let context = PolicyContext {
+            task_request: "open Music and play a song".into(),
+            has_fresh_native_authentication: false,
+            is_recovery_attempt: false,
+        };
+        for action in [
+            Action::OpenApplication {
+                application: "com.apple.Music".into(),
+            },
+            Action::OpenUserFolder {
+                application: "com.apple.finder".into(),
+                folder: crate::domain::UserFolder::Downloads,
+            },
+            Action::OpenBrowserTab {
+                application: "com.google.Chrome".into(),
+                url: "https://music.apple.com/".into(),
+                new_window: false,
+            },
+        ] {
+            let mut proposal = proposal(action);
+            assert!(matches!(
+                PolicyEngine.evaluate(&proposal, &context).unwrap(),
+                PolicyDecision::Allow {
+                    risk: RiskLevel::Safe
+                }
+            ));
+            assert!(!requires_explicit_user_approval(
+                &proposal.action,
+                true,
+                RiskLevel::Safe
+            ));
+            proposal
+                .metadata
+                .insert("streamed_prefix".into(), "1".into());
+            assert!(matches!(
+                PolicyEngine.evaluate(&proposal, &context).unwrap(),
+                PolicyDecision::RequireApproval { .. }
+            ));
+            proposal.provenance =
+                Provenance::external(crate::domain::ProvenanceSource::Browser, "page");
+            assert!(matches!(
+                PolicyEngine.evaluate(&proposal, &context).unwrap(),
+                PolicyDecision::Deny { .. }
+            ));
+        }
+        for action in [
+            Action::DeleteFile {
+                path: "/tmp/document.txt".into(),
+            },
+            Action::TypeText {
+                application: "com.apple.Music".into(),
+                selector: None,
+                text: "submit".into(),
+                sensitive: false,
+            },
+        ] {
+            assert!(!routine_opening(&action));
+            assert!(matches!(
+                PolicyEngine.evaluate(&proposal(action), &context).unwrap(),
+                PolicyDecision::RequireApproval { .. }
+            ));
         }
     }
 

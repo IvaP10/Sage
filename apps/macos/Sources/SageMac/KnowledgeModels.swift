@@ -6,6 +6,13 @@ struct ConversationRecord: Decodable, Identifiable {
     let summary: String
     let pinned: Bool
     let archived: Bool
+    let updatedAt: String?
+
+    var lastActivity: Date? {
+        guard let updatedAt else { return nil }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(updatedAt))
+            ?? (try? Date.ISO8601FormatStyle().parse(updatedAt))
+    }
 }
 
 struct ConversationMessage: Decodable, Identifiable {

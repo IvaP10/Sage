@@ -113,6 +113,7 @@ impl SageCore {
             .iter()
             .filter_map(|step| match &step.action {
                 crate::domain::Action::OpenApplication { application }
+                | crate::domain::Action::OpenUserFolder { application, .. }
                 | crate::domain::Action::OpenBrowserTab { application, .. } => {
                     Some(application.as_str())
                 }
@@ -144,6 +145,17 @@ pub(crate) mod tests {
             identifier: "com.apple.Notes".into(),
             code_digest: ApplicationTarget::code_set_digest(&["ab".repeat(20)]),
             code_digests: vec!["ab".repeat(20)],
+            signer: "APPLE".into(),
+        }
+    }
+
+    fn calculator_target() -> ApplicationTarget {
+        ApplicationTarget {
+            platform: "macos".into(),
+            bundle_path: "/System/Applications/Calculator.app".into(),
+            identifier: "com.apple.calculator".into(),
+            code_digest: ApplicationTarget::code_set_digest(&["cd".repeat(20)]),
+            code_digests: vec!["cd".repeat(20)],
             signer: "APPLE".into(),
         }
     }
@@ -214,8 +226,19 @@ pub(crate) mod tests {
         session: &str,
         target: ApplicationTarget,
     ) -> CoreResult<ApplicationTarget> {
+        lookup_application(core, receiver, session, "Notes", target).await
+    }
+
+    async fn lookup_application(
+        core: &Arc<SageCore>,
+        receiver: &mut mpsc::Receiver<wire::AdapterRequest>,
+        session: &str,
+        application: &str,
+        target: ApplicationTarget,
+    ) -> CoreResult<ApplicationTarget> {
         let running = core.clone();
-        let pending = tokio::spawn(async move { running.prepared_application("Notes").await });
+        let application = application.to_owned();
+        let pending = tokio::spawn(async move { running.prepared_application(&application).await });
         let request = timeout(Duration::from_secs(2), receiver.recv())
             .await
             .unwrap()
@@ -320,52 +343,48 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn cached_identity_still_requires_fresh_approval_grant_and_observation() {
+    async fn direct_app_launch_skips_redundant_approval_but_keeps_grant_and_observation() {
         use crate::domain::TaskStatus;
-        use crate::events::CoreEventKind;
         let (_data, core) = core();
         let session = uuid::Uuid::new_v4().to_string();
         let (mut requests, _cancellations) = native(&core, &session).await;
-        lookup(&core, &mut requests, &session, target())
-            .await
-            .unwrap();
-        let mut events = core.events().subscribe();
+        let launch_target = calculator_target();
+        lookup_application(
+            &core,
+            &mut requests,
+            &session,
+            "Calculator",
+            launch_target.clone(),
+        )
+        .await
+        .unwrap();
         let mut grants = BTreeSet::new();
         // The second run returns a mismatched observation. A cached lookup
         // cannot turn that failed postcondition into a successful task.
         for observation_matches in [true, false] {
-            let task_id = core.submit_task("open Notes").await.unwrap();
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    let event = events.recv().await.unwrap();
-                    if let CoreEventKind::ApprovalRequested { approval_id, action_id, digest, .. } = event.kind {
-                        assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "Nothing may launch before approval, nor should cached identity be queried again");
-                        core.resolve_approval(approval_id, task_id, action_id, &digest,
-                            crate::engine::ApprovalResolution::Approved { native_authentication_satisfied: false }).await.unwrap();
-                        break;
-                    }
-                }
-            }).await.unwrap();
+            let task_id = core.submit_task("Can you open Calculator?").await.unwrap();
             let execute = timeout(Duration::from_secs(5), requests.recv())
                 .await
                 .unwrap()
                 .unwrap();
+            // A direct one-step app request is the user's authorization. It
+            // reaches the executor without a Sage approval click.
             assert_eq!(execute.operation, "execute");
-            assert_eq!(execute.application_target, Some(target().to_wire()));
+            assert_eq!(execute.application_target, Some(launch_target.to_wire()));
             let grant = execute.grant.as_ref().unwrap();
             assert_eq!(grant.worker_session, session);
             assert_eq!(grant.run_id, task_id.to_string());
             assert!(grants.insert(grant.grant_id.clone()));
-            reply(&core, &session, &execute, target(), 123).await;
+            reply(&core, &session, &execute, launch_target.clone(), 123).await;
             let observation = timeout(Duration::from_secs(5), requests.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(observation.operation, "observe_application");
             assert!(observation.grant.is_none());
-            let mut observed = target();
+            let mut observed = launch_target.clone();
             if !observation_matches {
-                observed.code_digests = vec!["cd".repeat(20)];
+                observed.code_digests = vec!["ef".repeat(20)];
                 observed.code_digest = ApplicationTarget::code_set_digest(&observed.code_digests);
             }
             reply(&core, &session, &observation, observed, 123).await;
@@ -392,6 +411,69 @@ pub(crate) mod tests {
             );
             assert_eq!(finished.completed_count(), usize::from(observation_matches));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_music_request_opens_without_approval_and_never_claims_playback() {
+        use crate::domain::TaskStatus;
+        let (_data, core) = core();
+        let session = uuid::Uuid::new_v4().to_string();
+        let (mut requests, _cancellations) = native(&core, &session).await;
+        let mut music = target();
+        music.identifier = "com.apple.Music".into();
+        music.bundle_path = "/System/Applications/Music.app".into();
+        lookup_application(&core, &mut requests, &session, "Music", music.clone())
+            .await
+            .unwrap();
+        // The provider is unconfigured and no browser is registered. This
+        // must still open Music through the ordinary native grant/readback.
+        let id = core
+            .submit_task("open apple music and play a coldplay by kid laroi")
+            .await
+            .unwrap();
+        let execute = timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(execute.operation, "execute");
+        assert_eq!(execute.application_target, Some(music.to_wire()));
+        assert!(execute.grant.is_some());
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
+        reply(&core, &session, &execute, music.clone(), 123).await;
+        let observation = timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observation.operation, "observe_application");
+        reply(&core, &session, &observation, music, 123).await;
+        let finished = timeout(Duration::from_secs(5), async {
+            loop {
+                let task = core
+                    .snapshot(true)
+                    .await
+                    .tasks
+                    .into_iter()
+                    .find(|task| task.id == id)
+                    .unwrap();
+                if task.status.is_terminal() {
+                    break task;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(finished.status, TaskStatus::Partial, "{finished:?}");
+        assert_eq!(finished.completed_count(), 1);
+        assert!(
+            finished
+                .final_outcome
+                .unwrap()
+                .contains("did not start or verify the requested track")
+        );
+        assert!(requests.try_recv().is_err());
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -1029,7 +1111,7 @@ pub(crate) mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         let unsupported = wire::SubmitTask {
-            text: "Open Notes and then search the web for today's news".into(),
+            text: "Open Notes and then turn my laptop into a spaceship".into(),
             source: wire::InputSource::Voice as i32,
             conversation_id: conversation_id.to_string(),
             voice_stream_id: stream_id.to_string(),

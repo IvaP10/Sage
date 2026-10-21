@@ -19,22 +19,22 @@ final class ConversationPresentationTests: XCTestCase {
         XCTAssertEqual(ConversationTitle.displayTitle("Invoice dates", request: request), "Invoice dates")
     }
 
-    func testModelReadinessErrorsAreFriendlyAndDetailsStayExpandable() {
+    func testModelReadinessErrorsUseThePlainActionResult() {
         let diagnostic = "model provider failed: Sage's first-party local inference worker is not yet available"
         XCTAssertEqual(
             SageErrorPresentation.conversationCopy(for: diagnostic),
-            "No model is connected for this request. Connect your on-device LLM in Settings."
+            "Action not completed"
         )
         XCTAssertTrue(SageErrorPresentation.isDiagnostic(diagnostic))
     }
 
-    func testOperationalErrorsKeepTheirActualReason() {
-        for (raw, expected) in [
-            ("model provider failed: The selected model endpoint returned HTTP 404.", "The selected model endpoint returned HTTP 404."),
-            ("execution failed: Enable Accessibility for Sage in System Settings to use this action", "Enable Accessibility for Sage in System Settings to use this action"),
-            ("verification failed: The requested tab did not appear.", "The requested tab did not appear."),
+    func testOperationalErrorsUseThePlainActionResult() {
+        for raw in [
+            "model provider failed: The selected model endpoint returned HTTP 404.",
+            "execution failed: Enable Accessibility for Sage in System Settings to use this action",
+            "verification failed: The requested tab did not appear.",
         ] {
-            XCTAssertEqual(SageErrorPresentation.conversationCopy(for: raw), expected)
+            XCTAssertEqual(SageErrorPresentation.conversationCopy(for: raw), "Action not completed")
         }
     }
 }

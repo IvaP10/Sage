@@ -49,7 +49,7 @@ pub fn command(arguments: &[String]) -> HostResult<()> {
         &registry,
     )?;
     println!(
-        "Registered this extension with this Sage profile. Click the companion on the page to pair it."
+        "Registered with this Sage profile. Keep Sage open and reload the companion in Chrome to connect now. Opening a new tab does not need page pairing; click the toolbar button only to pair a page for its controls."
     );
     Ok(())
 }

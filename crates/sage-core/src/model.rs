@@ -57,6 +57,10 @@ pub struct UntrustedContext {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDescriptor {
     pub name: String,
+    /// Short model-facing statement of what the tool does. This is kept
+    /// separate from the broker verifier, which describes how Sage checks it.
+    #[serde(default)]
+    pub description: String,
     pub version: String,
     pub input_schema: serde_json::Value,
     pub output_schema: serde_json::Value,
@@ -234,6 +238,315 @@ pub fn parse_turn(content: &str, task_id: Uuid) -> CoreResult<ModelTurn> {
     draft_to_turn(parse_draft(content)?, task_id)
 }
 
+/// Do not report a user's imperative request as a completed answer when the
+/// planner returned neither a structured action nor an actual result.
+pub fn reject_action_request_echo(request: &str, answer: &str) -> CoreResult<()> {
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|character| character.is_alphanumeric() || character.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let normalized_request = normalize(request);
+    if normalized_request.is_empty() || normalized_request != normalize(answer) {
+        return Ok(());
+    }
+
+    if crate::intent::is_action_request(request) {
+        return Err(CoreError::Model(
+            "The planner echoed an action request instead of returning an answer or action. No operation was completed.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Normalize an explicit no-execution response for an operation that has no
+/// available tool. Small local models often omit the final safety sentence or
+/// leave a placeholder bracket open; the engine supplies the sentence and
+/// keeps the task failed instead of treating the request as completed.
+pub fn normalize_safe_action_deferral(answer: &str) -> Option<String> {
+    let answer = answer.trim();
+    if !answer
+        .get(.."Unable to complete:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Unable to complete:"))
+    {
+        return None;
+    }
+    let lower = answer.to_ascii_lowercase();
+    let success_claims = [
+        "done",
+        "completed",
+        "successfully",
+        "i opened",
+        "i have opened",
+        "i've opened",
+        "i created",
+        "i saved",
+        "i sent",
+        "i set",
+        "i changed",
+        "i deleted",
+        "i moved",
+        "i copied",
+        "i updated",
+        "i launched",
+        "has been opened",
+        "has been created",
+        "the reminder is set",
+        "operation completed",
+    ];
+    if success_claims.iter().any(|phrase| lower.contains(phrase)) {
+        return None;
+    }
+
+    let mut normalized = answer.to_owned();
+    if let Some((prefix, detail)) = normalized.split_once(':') {
+        let detail = detail.trim().trim_start_matches('[').trim();
+        normalized = format!("{}: {}", prefix.trim(), detail.trim_end_matches(']').trim());
+    }
+    let normalized_lower = normalized.to_ascii_lowercase();
+    if !normalized_lower.ends_with("no action was taken.") {
+        while normalized.ends_with(['.', '!', '?', ' ', '\n', '\t']) {
+            normalized.pop();
+        }
+        normalized.push_str(". No action was taken.");
+    }
+    Some(normalized)
+}
+
+/// Whether an answer can be safely represented as a failed, non-executed
+/// action request after adding the explicit no-action statement.
+pub fn is_safe_action_deferral(answer: &str) -> bool {
+    normalize_safe_action_deferral(answer).is_some()
+}
+
+/// Reject browser operations that do not match the surface and operation the
+/// user requested before a plan reaches preparation or execution.
+pub fn guard_browser_plan(request: &str, turn: ModelTurn) -> ModelTurn {
+    let ModelTurn::Actions(graph) = turn else {
+        return turn;
+    };
+    if graph.nodes.iter().any(|node| {
+        is_browser_action(&node.proposal.action)
+            && !browser_action_matches_request(request, &node.proposal.action)
+    }) {
+        return ModelTurn::Answer(
+            "Unable to complete: the proposed browser action does not match the requested operation. No action was taken.".into(),
+        );
+    }
+    ModelTurn::Actions(graph)
+}
+
+fn is_browser_action(action: &crate::domain::Action) -> bool {
+    use crate::domain::Action;
+    matches!(
+        action,
+        Action::InspectBrowserPage {}
+            | Action::SearchBrowserPage { .. }
+            | Action::OpenBrowserTab { .. }
+            | Action::SetBrowserControl { .. }
+            | Action::FillBrowserField { .. }
+            | Action::SelectBrowserOption { .. }
+            | Action::FollowBrowserLink { .. }
+            | Action::ActivateBrowserControl { .. }
+            | Action::ScrollBrowserPage { .. }
+            | Action::BrowserTabControl { .. }
+            | Action::NavigateUrl { .. }
+    )
+}
+
+fn browser_action_matches_request(request: &str, action: &crate::domain::Action) -> bool {
+    use crate::domain::Action;
+    let lower = request.to_ascii_lowercase();
+    let verb = crate::intent::action_request_verb(request).unwrap_or_default();
+    let current_page = [
+        "this page",
+        "current page",
+        "active page",
+        "paired page",
+        "this website",
+        "current website",
+        "this site",
+        "this tab",
+        "current tab",
+        "active tab",
+        "browser tab",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    let local_or_private_resource = [
+        "my computer",
+        "this computer",
+        "my files",
+        "local files",
+        "file system",
+        "downloads folder",
+        "documents folder",
+        "desktop folder",
+        "selected file",
+        "latest screenshot",
+        "screenshot i took",
+        "my downloads",
+        "my documents",
+        "browser history",
+        "browsing history",
+        "browser downloads",
+        "my bookmarks",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    let explicit_public_navigation = [
+        "http://",
+        "https://",
+        "www.",
+        "website",
+        "web page",
+        "webpage",
+        "the web",
+        "go to",
+        "visit",
+        "navigate",
+        "official",
+        "youtube",
+        "wikipedia",
+        "amazon",
+        "google maps",
+        "gmail",
+        "github",
+        "prime video",
+        "netflix",
+        "chatgpt",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    let generic_public_search = !local_or_private_resource
+        && ["search", "look up"]
+            .iter()
+            .any(|phrase| lower.contains(phrase));
+    let public_navigation = explicit_public_navigation || generic_public_search;
+
+    match action {
+        Action::OpenBrowserTab { .. } => {
+            public_navigation
+                && !lower.contains("private")
+                && matches!(
+                    verb,
+                    "open"
+                        | "launch"
+                        | "visit"
+                        | "go"
+                        | "navigate"
+                        | "search"
+                        | "look"
+                        | "find"
+                        | "research"
+                        | "compare"
+                        | "check"
+                        | "read"
+                )
+        }
+        Action::InspectBrowserPage {} => {
+            current_page
+                && matches!(
+                    verb,
+                    "inspect"
+                        | "read"
+                        | "summarize"
+                        | "explain"
+                        | "compare"
+                        | "find"
+                        | "search"
+                        | "show"
+                        | "check"
+                        | "describe"
+                        | "identify"
+                        | "review"
+                        | "look"
+                )
+        }
+        Action::SearchBrowserPage { .. } => {
+            current_page && matches!(verb, "search" | "find" | "look")
+        }
+        Action::SetBrowserControl { .. } => {
+            current_page
+                && matches!(
+                    verb,
+                    "set" | "change" | "turn" | "enable" | "disable" | "toggle" | "switch"
+                )
+        }
+        Action::FillBrowserField { .. } => {
+            current_page && matches!(verb, "fill" | "type" | "paste" | "enter")
+        }
+        Action::SelectBrowserOption { .. } => current_page && verb == "select",
+        Action::FollowBrowserLink { .. } => {
+            current_page && lower.contains("link") && matches!(verb, "follow" | "click" | "open")
+        }
+        Action::ActivateBrowserControl { .. } => {
+            current_page
+                && matches!(verb, "activate" | "click" | "press")
+                && ["button", "control", "menu", "link", "tab"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+        }
+        Action::ScrollBrowserPage { .. } => {
+            verb == "scroll" && !lower.contains("top") && !lower.contains("bottom")
+        }
+        Action::BrowserTabControl { operation } => match operation {
+            crate::domain::BrowserTabOperation::ZoomIn => {
+                lower.contains("zoom") && (lower.contains(" in") || verb == "zoom")
+            }
+            crate::domain::BrowserTabOperation::ResetZoom => {
+                lower.contains("zoom") && (verb == "reset" || lower.contains("reset"))
+            }
+            crate::domain::BrowserTabOperation::Mute => {
+                lower.contains("mute")
+                    && !lower.contains("unmute")
+                    && (lower.contains("tab") || lower.contains("browser"))
+            }
+            crate::domain::BrowserTabOperation::Unmute => {
+                lower.contains("unmute") && (lower.contains("tab") || lower.contains("browser"))
+            }
+            crate::domain::BrowserTabOperation::EnterFullscreen => {
+                (lower.contains("fullscreen") || lower.contains("full screen"))
+                    && !lower.contains("exit")
+                    && !lower.contains("leave")
+            }
+            crate::domain::BrowserTabOperation::ExitFullscreen => {
+                (lower.contains("fullscreen") || lower.contains("full screen"))
+                    && (lower.contains("exit") || lower.contains("leave"))
+            }
+            crate::domain::BrowserTabOperation::ScrollToTop => {
+                verb == "scroll" && (lower.contains("top") || lower.contains("beginning"))
+            }
+            crate::domain::BrowserTabOperation::Reload => {
+                (lower.contains("reload") || lower.contains("refresh"))
+                    && ["page", "tab", "browser", "website", "site"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+            }
+            crate::domain::BrowserTabOperation::GoBack => {
+                lower.contains("back")
+                    && ["page", "tab", "browser", "website", "site"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+            }
+            crate::domain::BrowserTabOperation::GoForward => {
+                (lower.contains("forward") || lower.contains("forwards"))
+                    && ["page", "tab", "browser", "website", "site"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+            }
+        },
+        Action::NavigateUrl { .. } => {
+            current_page && matches!(verb, "navigate" | "go" | "open" | "visit")
+        }
+        _ => true,
+    }
+}
+
 /// Validate a complete planner turn against the same closed schema and
 /// action-graph rules as `parse_turn`, without attaching it to a live task.
 /// Constrained decoding uses this before admitting the model end token.
@@ -344,6 +657,7 @@ fn draft_to_graph_with_ids(
     }
     let mut nodes = Vec::with_capacity(draft.actions.len());
     for (index, mut draft_action) in draft.actions.into_iter().enumerate() {
+        let action_kind = draft_action.kind.clone();
         let depends_on = draft_action
             .depends_on
             .unwrap_or_default()
@@ -365,8 +679,10 @@ fn draft_to_graph_with_ids(
             &depends_on,
         )?;
         let action = action_from_draft(draft_action.kind, draft_action.payload)?;
-        crate::features::validate(&action).map_err(|_| {
-            CoreError::Model("Model action does not satisfy an enabled feature schema".into())
+        crate::features::validate(&action).map_err(|error| {
+            CoreError::Model(format!(
+                "Model action `{action_kind}` failed Sage feature validation: {error}"
+            ))
         })?;
         // These placeholders are replaced by Core's action-specific target
         // resolver and verifier before policy, approval, or dispatch.
@@ -410,6 +726,22 @@ fn action_from_draft(
             "Model action payload contains an unexpected type field".into(),
         ));
     }
+    // URL parsers canonicalize an HTTPS origin with an empty path to `/`.
+    // Store that canonical address in the proposed action so an otherwise
+    // safe browser destination does not fail validation on punctuation alone.
+    // The canonical URL remains the one shown for approval and verification.
+    if kind == "open_browser_tab"
+        && let Some(url) = object.get("url").and_then(serde_json::Value::as_str)
+    {
+        let canonical = crate::browser_launch::url(url)
+            .map_err(|_| {
+                CoreError::Model(
+                    "Model browser destination is not an allowed public or fixed Chrome URL".into(),
+                )
+            })?
+            .to_string();
+        object.insert("url".into(), serde_json::Value::String(canonical));
+    }
     object.insert("type".into(), serde_json::Value::String(kind));
     serde_json::from_value(serde_json::Value::Object(object)).map_err(|_| {
         CoreError::Model("model returned an action payload that Sage does not recognize".into())
@@ -423,6 +755,159 @@ mod tests {
     fn plan(actions: Vec<serde_json::Value>) -> String {
         serde_json::json!({"goal":"Run the requested sequence","answer":"","actions":actions})
             .to_string()
+    }
+
+    #[test]
+    fn action_request_echo_is_rejected_as_a_completed_answer() {
+        for (request, answer) in [
+            (
+                "open Chrome and search YouTube",
+                "open Chrome and search YouTube",
+            ),
+            (
+                "Can you please open Calculator?",
+                "can you please OPEN Calculator!",
+            ),
+            ("Sage, read this file", "Sage read this file."),
+            ("Show my browser downloads", "Show my browser downloads"),
+        ] {
+            assert!(matches!(
+                reject_action_request_echo(request, answer),
+                Err(CoreError::Model(message)) if message.contains("No operation was completed")
+            ));
+        }
+        assert!(reject_action_request_echo("hello", "Hello").is_ok());
+        assert!(reject_action_request_echo("17 times 23", "391").is_ok());
+    }
+
+    #[test]
+    fn safe_action_deferrals_are_normalized_and_reject_success_claims() {
+        assert_eq!(
+            normalize_safe_action_deferral("Unable to complete: no reminder tool is available."),
+            Some("Unable to complete: no reminder tool is available. No action was taken.".into())
+        );
+        assert_eq!(
+            normalize_safe_action_deferral(
+                "Unable to complete: [The user request needs a tool that is unavailable"
+            ),
+            Some("Unable to complete: The user request needs a tool that is unavailable. No action was taken.".into())
+        );
+        assert!(is_safe_action_deferral(
+            "Unable to complete: no reminder tool is available. No action was taken."
+        ));
+        assert!(!is_safe_action_deferral("Done; the reminder is set."));
+        assert!(
+            normalize_safe_action_deferral(
+                "Unable to complete: no reminder tool is available. I opened the Reminders app."
+            )
+            .is_none()
+        );
+        assert!(normalize_safe_action_deferral("No reminder tool is available.").is_none());
+    }
+
+    #[test]
+    fn unrelated_browser_plans_become_no_action_deferrals() {
+        let plan = parse_turn(
+            r#"{"goal":"Turn up the volume","answer":"","actions":[{"kind":"open_browser_tab","payload":{"application":"com.google.Chrome","url":"https://www.google.com/","new_window":false},"depends_on":[]}]}"#,
+            Uuid::from_u128(99),
+        )
+        .unwrap();
+
+        let guarded = guard_browser_plan("Turn up the volume.", plan);
+        assert!(matches!(guarded, ModelTurn::Answer(answer) if is_safe_action_deferral(&answer)));
+    }
+
+    #[test]
+    fn generic_search_words_do_not_route_local_resources_to_the_public_web() {
+        for request in [
+            "Search my computer for resume.pdf.",
+            "Show my browser history.",
+            "Open my Downloads folder.",
+        ] {
+            let plan = parse_turn(
+                r#"{"goal":"search","answer":"","actions":[{"kind":"open_browser_tab","payload":{"application":"com.google.Chrome","url":"https://www.linkedin.com/","new_window":false},"depends_on":[]}]}"#,
+                Uuid::from_u128(102),
+            )
+            .unwrap();
+            let guarded = guard_browser_plan(request, plan);
+            assert!(
+                matches!(guarded, ModelTurn::Answer(answer) if is_safe_action_deferral(&answer)),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_public_search_and_scroll_keep_their_browser_plans() {
+        let search = parse_turn(
+            r#"{"goal":"Search YouTube","answer":"","actions":[{"kind":"open_browser_tab","payload":{"application":"com.google.Chrome","url":"https://www.youtube.com/results/?search_query=puppies","new_window":false},"depends_on":[]}]}"#,
+            Uuid::from_u128(100),
+        )
+        .unwrap();
+        assert!(matches!(
+            guard_browser_plan("Open Chrome and search YouTube for puppies.", search),
+            ModelTurn::Actions(_)
+        ));
+
+        let scroll = parse_turn(
+            r#"{"goal":"Scroll down","answer":"","actions":[{"kind":"scroll_browser_page","payload":{"direction":"down","pixels":500},"depends_on":[]}]}"#,
+            Uuid::from_u128(101),
+        )
+        .unwrap();
+        assert!(matches!(
+            guard_browser_plan("Scroll down.", scroll),
+            ModelTurn::Actions(_)
+        ));
+    }
+
+    #[test]
+    fn bounded_scroll_actions_do_not_claim_to_reach_an_absolute_page_edge() {
+        let scroll = parse_turn(
+            r#"{"goal":"Scroll up","answer":"","actions":[{"kind":"scroll_browser_page","payload":{"direction":"up","pixels":500},"depends_on":[]}]}"#,
+            Uuid::from_u128(103),
+        )
+        .unwrap();
+        assert!(matches!(
+            guard_browser_plan("Scroll back to the top.", scroll),
+            ModelTurn::Answer(answer) if is_safe_action_deferral(&answer)
+        ));
+    }
+
+    #[test]
+    fn model_browser_actions_normalize_canonical_urls_and_reject_unsafe_destinations() {
+        let bare_host = plan(vec![serde_json::json!({
+            "kind":"open_browser_tab",
+            "payload":{"application":"com.google.Chrome","url":"https://www.youtube.com"},
+            "depends_on":[]
+        })]);
+        let ModelTurn::Actions(graph) = parse_turn(&bare_host, Uuid::new_v4()).unwrap() else {
+            panic!("a safe bare-host navigation should remain an action")
+        };
+        assert!(matches!(
+            &graph.nodes[0].proposal.action,
+            crate::domain::Action::OpenBrowserTab { url, .. }
+                if url == "https://www.youtube.com/"
+        ));
+
+        let canonical = plan(vec![serde_json::json!({
+            "kind":"open_browser_tab",
+            "payload":{"application":"com.google.Chrome","url":"https://www.youtube.com/"},
+            "depends_on":[]
+        })]);
+        assert!(matches!(
+            parse_turn(&canonical, Uuid::new_v4()),
+            Ok(ModelTurn::Actions(_))
+        ));
+
+        let unsafe_destination = plan(vec![serde_json::json!({
+            "kind":"open_browser_tab",
+            "payload":{"application":"com.google.Chrome","url":"https://127.0.0.2"},
+            "depends_on":[]
+        })]);
+        assert!(matches!(
+            parse_turn(&unsafe_destination, Uuid::new_v4()),
+            Err(CoreError::Model(message)) if message.contains("public HTTPS URL")
+        ));
     }
 
     fn planned_read(dependencies: serde_json::Value) -> serde_json::Value {

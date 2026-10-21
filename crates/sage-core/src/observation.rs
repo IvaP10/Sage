@@ -34,8 +34,19 @@ pub enum Evidence {
         observed_url: String,
         binding_id: String,
         new_tab: bool,
+        #[serde(default)]
+        new_window: bool,
+        #[serde(default)]
+        window_id: u64,
         dispatch_ms: u64,
         navigation_verified_ms: u64,
+    },
+    BrowserUrlDispatched {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        requested_url: String,
+        binding_id: String,
+        dispatch_ms: u64,
     },
     ApplicationControlValue {
         target: crate::application_target::ApplicationTarget,
@@ -159,6 +170,16 @@ pub enum Evidence {
         target: crate::browser_target::BrowserTarget,
         scroll_x: f64,
         scroll_y: f64,
+    },
+    BrowserTabState {
+        target: crate::browser_target::BrowserTarget,
+        state: crate::domain::BrowserTabState,
+    },
+    BrowserTabNavigation {
+        tab_id: i32,
+        window_id: i32,
+        operation: crate::domain::BrowserTabOperation,
+        state: crate::domain::BrowserTabState,
     },
     CommandState {
         exit_code: i32,
@@ -298,7 +319,8 @@ impl Observer for DeterministicObserver {
                 }]
             }
             ExpectedOutcome::SignedApplication { .. }
-            | ExpectedOutcome::OpenedBrowserTab { .. } => {
+            | ExpectedOutcome::OpenedBrowserTab { .. }
+            | ExpectedOutcome::BrowserUrlDispatched { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed application observation is required".into(),
                 ));
@@ -341,6 +363,12 @@ impl Observer for DeterministicObserver {
             ExpectedOutcome::BrowserScrolled { .. } => {
                 return Err(CoreError::ExecutorUnavailable(
                     "Browser scroll verification requires a fresh paired-browser readback".into(),
+                ));
+            }
+            ExpectedOutcome::BrowserTabControlled { .. } => {
+                return Err(CoreError::ExecutorUnavailable(
+                    "Browser tab-control verification requires a fresh paired-browser readback"
+                        .into(),
                 ));
             }
             ExpectedOutcome::Condition { condition } => {
@@ -774,6 +802,10 @@ fn summarize(evidence: &[Evidence]) -> String {
                 target.identifier, target.bundle_path, process_id
             ),
             Evidence::OpenedBrowserTab { observed_url, .. } => format!("Verified a new browser tab at {observed_url}"),
+            Evidence::BrowserUrlDispatched { target, requested_url, .. } => format!(
+                "Sent {requested_url} to signed {} at {}",
+                target.identifier, target.bundle_path
+            ),
             Evidence::ApplicationControlValue {
                 target,
                 control_id,
@@ -903,6 +935,18 @@ fn summarize(evidence: &[Evidence]) -> String {
             } => format!(
                 "paired browser scroll position on {} is ({scroll_x:.1}, {scroll_y:.1})",
                 target.origin
+            ),
+            Evidence::BrowserTabState { target, state } => format!(
+                "paired browser tab state on {} is {state:?}",
+                target.origin
+            ),
+            Evidence::BrowserTabNavigation {
+                tab_id,
+                window_id,
+                operation,
+                state,
+            } => format!(
+                "Chrome tab {tab_id} in window {window_id} completed {operation:?} navigation metadata readback: {state:?}"
             ),
             Evidence::BrowserElementVisibility { target, selector, visible } => format!(
                 "browser UI element {:?} on {} has visible={visible}; external website effects are not verified",

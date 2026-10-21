@@ -13,7 +13,7 @@ use crate::{
     CoreError, CoreResult,
     model::{
         MAX_TURN_BYTES, ModelProvider, ModelRole, ModelTurn, PlanningContext, ProviderDescriptor,
-        ReplanContext, TurnContext, UntrustedContext,
+        ReplanContext, ToolDescriptor, TurnContext, UntrustedContext,
     },
     qwen_prompt::format_api_turn_prompt,
     secrets::SecretBytes,
@@ -30,6 +30,8 @@ const MAX_ENDPOINT_BYTES: usize = 2048;
 const MAX_REQUEST_BYTES: usize = 512 * 1024;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_OUTPUT_TOKENS: u32 = 8192;
+const LOCAL_CONTEXT_TOKENS: u32 = 6144;
+const LOCAL_MAX_OUTPUT_TOKENS: u32 = 1024;
 const MAX_REPLAN_OBSERVATION_BYTES: usize = 16 * 1024;
 
 pub struct OpenAIResponsesProvider {
@@ -91,9 +93,18 @@ impl OpenAIResponsesProvider {
     }
 
     fn request_body(&self, context: &TurnContext) -> CoreResult<Vec<u8>> {
-        let prompt = format_api_turn_prompt(context)?;
+        let mut prompt = format_api_turn_prompt(context)?;
+        let action_request = self.is_local()
+            && context.results.is_empty()
+            && !context.planning.available_tools.is_empty()
+            && crate::intent::is_action_request(&context.planning.user_request);
+        if action_request {
+            prompt.system_message.push_str(
+                "\nThis request asks for an operation. Return a structured action plan only if a listed tool directly performs it. If no listed tool can perform it, answer with: Unable to complete: [specific missing capability]. No action was taken. Never repeat the request as an answer or claim an action happened.",
+            );
+        }
         let maximum_output_tokens = if self.is_local() {
-            2048
+            LOCAL_MAX_OUTPUT_TOKENS
         } else {
             MAX_OUTPUT_TOKENS
         };
@@ -131,7 +142,7 @@ impl OpenAIResponsesProvider {
                 "model":self.model,
                 "messages":[{"role":"system","content":prompt.system_message},{"role":"user","content":prompt.user_message}],
                 "format":ollama_turn_schema(prompt.output_schema), "stream":false, "think":false,
-                "options":{"num_ctx":8192,"num_predict":2048}, "keep_alive":"2m",
+                "options":{"num_ctx":LOCAL_CONTEXT_TOKENS,"num_predict":LOCAL_MAX_OUTPUT_TOKENS}, "keep_alive":"2m",
             }),
         };
         let encoded = serde_json::to_vec(&body)?;
@@ -144,7 +155,7 @@ impl OpenAIResponsesProvider {
     }
 
     async fn request(&self, context: &TurnContext) -> CoreResult<ModelTurn> {
-        self.request_body_and_send(self.request_body(context)?, context.planning.task_id)
+        self.request_body_and_send(self.request_body(context)?, context)
             .await
     }
 
@@ -158,14 +169,13 @@ impl OpenAIResponsesProvider {
                 "Approved remote request no longer matches its turn context".into(),
             ));
         }
-        self.request_body_and_send(approved_body, context.planning.task_id)
-            .await
+        self.request_body_and_send(approved_body, context).await
     }
 
     async fn request_body_and_send(
         &self,
         body: Vec<u8>,
-        task_id: uuid::Uuid,
+        context: &TurnContext,
     ) -> CoreResult<ModelTurn> {
         let client = crate::network::safe_http_client(self.endpoint.as_str()).await?;
         let mut request = client
@@ -227,11 +237,13 @@ impl OpenAIResponsesProvider {
             }
             bytes.extend_from_slice(&chunk);
         }
-        match self.protocol() {
-            ApiProtocol::Responses => decode_response(&bytes, task_id),
-            ApiProtocol::ChatCompletions => decode_chat_response(&bytes, task_id),
-            ApiProtocol::OllamaChat => decode_ollama_response(&bytes, task_id),
-        }
+        let turn = match self.protocol() {
+            ApiProtocol::Responses => decode_response(&bytes, context.planning.task_id),
+            ApiProtocol::ChatCompletions => decode_chat_response(&bytes, context.planning.task_id),
+            ApiProtocol::OllamaChat => decode_ollama_response(&bytes, context.planning.task_id),
+        }?;
+        let turn = crate::model::guard_browser_plan(&context.planning.user_request, turn);
+        reject_tool_name_as_answer(turn, &context.planning.available_tools)
     }
 
     fn is_local(&self) -> bool {
@@ -249,11 +261,32 @@ impl OpenAIResponsesProvider {
     }
 }
 
+fn reject_tool_name_as_answer(
+    turn: ModelTurn,
+    available_tools: &[ToolDescriptor],
+) -> CoreResult<ModelTurn> {
+    if let ModelTurn::Answer(answer) = &turn
+        && available_tools
+            .iter()
+            .any(|tool| answer.trim() == tool.name)
+    {
+        return Err(CoreError::Model(
+            "The planner returned a tool name without a structured action. No action was executed; rephrase the goal and target.".into(),
+        ));
+    }
+    Ok(turn)
+}
+
 /// Ollama's decoder must enforce the same answer-or-plan choice as the broker.
 /// A plain object schema permits an empty turn or an answer mixed with actions.
 /// Keep this union specific to the native protocol: hosted strict-schema APIs
 /// do not all accept a union at the root.
 fn ollama_turn_schema(schema: Value) -> Value {
+    if schema["properties"]["answer"]["enum"] == json!([""])
+        && schema["properties"]["actions"]["minItems"] == 1
+    {
+        return schema;
+    }
     let mut answer = schema.clone();
     answer["properties"]["answer"]["minLength"] = json!(1);
     answer["properties"]["actions"] =
@@ -624,8 +657,8 @@ mod tests {
             assert_eq!(body["model"], "sage-small");
             assert_eq!(body["think"], false);
             assert_eq!(body["stream"], false);
-            assert_eq!(body["options"]["num_ctx"], 8192);
-            assert_eq!(body["options"]["num_predict"], 2048);
+            assert_eq!(body["options"]["num_ctx"], 6144);
+            assert_eq!(body["options"]["num_predict"], 1024);
             assert_eq!(body["keep_alive"], "2m");
             assert_eq!(body["format"]["anyOf"][0]["type"], "object");
             assert_eq!(
@@ -668,11 +701,62 @@ mod tests {
     }
 
     #[test]
+    fn local_imperative_requests_can_safely_defer_when_no_tool_matches() {
+        let provider = OpenAIResponsesProvider::configured(
+            SecretBytes::new(Vec::new()),
+            "sage-text-small".into(),
+            "http://127.0.0.1:11434/api/chat",
+        )
+        .unwrap();
+        let mut context = context();
+        context.results.clear();
+        context.destination = None;
+        context.planning.user_request =
+            "Could you launch Chrome to look up YouTube and summarize what you found?".into();
+        context.planning.available_tools = crate::features::descriptors();
+        let request = provider.data_release_payload(&context).unwrap();
+        let body: Value = serde_json::from_slice(&request).unwrap();
+        assert!(body["format"]["anyOf"].is_array());
+        assert_eq!(
+            body["format"]["anyOf"][0]["properties"]["actions"]["maxItems"],
+            0
+        );
+        assert_eq!(
+            body["format"]["anyOf"][0]["properties"]["answer"]["minLength"],
+            1
+        );
+        assert!(
+            body["messages"][0]["content"].as_str().unwrap().contains(
+                "Unable to complete: [specific missing capability]. No action was taken."
+            )
+        );
+
+        context.planning.user_request = "What is 17 times 23?".into();
+        let answer_request = provider.data_release_payload(&context).unwrap();
+        let answer_body: Value = serde_json::from_slice(&answer_request).unwrap();
+        assert!(answer_body["format"]["anyOf"].is_array());
+    }
+
+    #[test]
     fn native_ollama_answer_only_schema_cannot_generate_an_action_branch() {
         let schema = ollama_turn_schema(crate::model::turn_schema(&[]));
         assert!(schema.get("anyOf").is_none());
         assert_eq!(schema["properties"]["actions"]["maxItems"], 0);
         assert_eq!(schema["properties"]["answer"]["minLength"], 1);
+    }
+
+    #[test]
+    fn tool_identifier_without_structured_action_is_not_accepted_as_an_answer() {
+        let tools = crate::features::descriptors();
+        let malformed =
+            reject_tool_name_as_answer(ModelTurn::Answer(" open_browser_tab ".into()), &tools);
+        assert!(
+            matches!(malformed, Err(CoreError::Model(message)) if message.contains("without a structured action"))
+        );
+        assert!(matches!(
+            reject_tool_name_as_answer(ModelTurn::Answer("391".into()), &tools),
+            Ok(ModelTurn::Answer(answer)) if answer == "391"
+        ));
     }
 
     #[test]
@@ -708,7 +792,7 @@ mod tests {
         assert_eq!(provider.data_destination().unwrap(), None);
         let bytes = provider.data_release_payload(&context()).unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["max_tokens"], 1024);
         assert!(body.get("input").is_none());
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(
@@ -1011,7 +1095,7 @@ mod tests {
                     serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
                 assert_eq!(body["model"], "local/model");
                 assert_eq!(body["response_format"]["type"], "json_schema");
-                assert_eq!(body["max_tokens"], 2048);
+                assert_eq!(body["max_tokens"], 1024);
                 assert!(body.get("input").is_none());
                 let answer = json!({"choices":[{"finish_reason":if case == "truncated" {"length"} else {"stop"},
                     "message":{"role":"assistant","content":"{\"goal\":\"Answer\",\"answer\":\"Local fixture answer\",\"actions\":[]}"}}]});

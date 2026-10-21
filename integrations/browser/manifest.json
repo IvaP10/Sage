@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Sage Browser Companion",
-  "version": "1.0.1",
-  "description": "Pair one browser tab with Sage's local execution broker.",
-  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "version": "1.0.3",
+  "description": "Open approved destinations in new tabs and pair a page only when you choose.",
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "tabs", "alarms"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "Pair this tab with Sage" }
 }

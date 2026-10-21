@@ -1,0 +1,51 @@
+{
+  "started_at_utc": "2026-10-21T11:15:45.123560+00:00",
+  "command_file": "/Users/ivanpadeliya/Desktop/Sage/Commands.txt",
+  "command_file_sha256": "ca9394dccf0e26ee114c5fd4c4dc083ec081db998b7f67e7b8c6f510f8d8caf9",
+  "headings": {
+    "BASIC": {
+      "first": 1,
+      "last": 100
+    },
+    "MEDIUM": {
+      "first": 101,
+      "last": 200
+    },
+    "HARD": {
+      "first": 201,
+      "last": 250
+    }
+  },
+  "model_id": "qwen3.5:0.8b-q8_0",
+  "model_route": "Ollama loopback /api/chat via sage_core::openai_provider::OpenAIResponsesProvider",
+  "probe": "/Users/ivanpadeliya/Desktop/Sage/target/debug/examples/local_model_probe",
+  "probe_sha256": "65bc5a469c51542b5110bf1ffaf066c6211b918202f5b97cdd17c8a1e1a49e73",
+  "execution_scope": "production-order complete or partial deterministic intent compilation, or local planner inference and Core validation only; no actions, live app/page inspection, account data, or fallback provider",
+  "intent_compiler_source": "sage_core::intent::compile and native_playback_request, called before model inference as in engine.rs",
+  "planner_guidance_source": "sage_core::context::planner_constraints, shared with production context::build_context",
+  "synthetic_context": {
+    "remaining_steps": 8,
+    "interaction_mode": "assist",
+    "browser_paired": true,
+    "paired_page_observed": false,
+    "authorized_file_roots": [],
+    "conversation_history": [],
+    "personalization_hints": {
+      "interaction_mode": "assist"
+    }
+  },
+  "timeout_seconds_per_case": 30,
+  "batch": {
+    "first_id": 18,
+    "last_id": 18,
+    "size": 1
+  },
+  "resource_limits": {
+    "max_commands_per_invocation": 10,
+    "requests_are_sequential": true,
+    "cooldown_seconds_after_local_model_request": 2.0,
+    "refuses_preloaded_ollama_models": true,
+    "stops_and_verifies_model_unloaded_after_batch": true
+  },
+  "case_order": "one bounded batch in Commands.txt order; direct intents skip model inference, unmatched requests use one local model request"
+}

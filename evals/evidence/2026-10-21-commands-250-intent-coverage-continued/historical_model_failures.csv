@@ -1,0 +1,596 @@
+id,section,prompt,model_id,route,parse_status,model_elapsed_ms,output_tokens,done_reason,error,model_response,semantic_verdict,semantic_notes
+21,BASIC,Open Finder or File Explorer.,sage-small:latest,local_model,failure,9885,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_application"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3F%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%2",,
+104,MEDIUM,Open Spotify and play my study playlist.,sage-small:latest,local_model,failure,14947,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_application"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3F%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%2",,
+106,MEDIUM,Find the official IELTS syllabus PDF and open it.,sage-small:latest,local_model,failure,5957,61,"""stop""",Error: model provider failed: Model browser destination is not a public HTTPS URL,"{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www IELTS.org/IELTS-TOEFL-PDF""}}],""answer"":"""", ""goal"":""Find the official IELTS syllabus PDF and open it.""}",,
+145,MEDIUM,Find all TODO comments in this code file.,sage-small:latest,local_model,failure,15471,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""file:///Users/youruser/Documents/code/file.txt""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""file:///Users/youruser/Documents/code/file.txt""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""file:///Users/youruser/Documents/code/file.txt""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""file:///Users/youruser/Documents/code/file.txt""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""file:///Users/youruser/Documents/code/file.txt""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""file:///Users/youruser/Documents/code/file.txt""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""file:///Users/youruser/Documents/code/file.txt""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      """,,
+147,MEDIUM,Open the README and jump to the installation instructions.,sage-small:latest,local_model,failure,15543,512,"""length""",Error: Incomplete model generation,"{
+  ""actions"": [
+    {
+      ""depends_on"": [],
+      ""kind"": ""open_application"",
+      ""payload"": {
+        ""application"": ""com.google.Chrome""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_browser_page"",
+      ""payload"": {
+        ""query"": ""%3E%20https://www.youtube.com/results?search_query=installation+instructions"",
+        ""selector"": {
+          ""label"": ""textbox"",
+          ""role"": ""textbox""
+        }
+      }
+    },
+    {
+      ""depends_on"": [
+        0,
+        1
+      ],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 65536,
+        ""path"": ""/Users/sage/Downloads/README.md""
+      }
+    },
+    {
+      ""depends_on"": [
+        0,
+        1
+      ],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 65536,
+        ""path"": ""/Users/sage/Downloads/README.md""
+      }
+    },
+    {
+      ""depends_on"": [
+        0,
+        1
+      ],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 65536,
+        ""path"": ""/Users/sage/Downloads/README.md""
+      }
+    },
+    {
+      ""depends_on"": [
+        0,
+        1
+      ],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 65536,
+        ""path"": ""/Users/sage/Downloads/README.md""
+      }
+    },
+    {
+      ""depends_on"": [
+        0,
+        1
+      ],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 65536,
+        ""path"": ""/Users/sage/Downloads/README.md""
+      }
+    },
+    {
+      ""depends_on"": [
+        0,
+        1
+      ],
+      ""kind"":",,
+186,MEDIUM,Search for Sunday trains from Chennai to Bengaluru.,sage-small:latest,local_model,failure,6881,68,"""stop""",Error: model provider failed: Model browser destination is not a public HTTPS URL,"{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""/search?q=Sunday+trains+from+Chennai+to+Bengaluru"",""new_window"":true}}],""answer"":"""",""goal"":""Search for Sunday trains from Chennai to Bengaluru.""}",,
+217,HARD,"Find why the tests in my current Python project are failing, run the smallest relevant test, and propose a fix without changing my code yet.",sage-small:latest,local_model,failure,16224,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/__init__.py""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main::test_main""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main::test_main::test_main""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/PythonProject/tests/test_main.py::test_main::test_main::test_main::test_main""
+    }
+  },
+  {",,
+218,HARD,"Trace this terminal error to the responsible code, try a fix on a separate branch, rerun the test, and show me the diff before committing anything.",sage-small:latest,local_model,failure,16424,512,"""length""",Error: Incomplete model generation,"{
+  ""actions"": [
+    {
+      ""depends_on"": [],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 16777216,
+        ""path"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 1048576,
+        ""path"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""Trace this terminal error to the responsible code"",
+        ""root"": ""/Users/sage/development/ai_agent/src/main.py""
+      }
+    },
+    {
+      """,,
+224,HARD,Pick up yesterday's research session by reopening the relevant pages and make a short summary with links to each source.,sage-small:latest,local_model,failure,15999,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.youtube.com"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3E%20YouTube%20-%20Search"",
+      ""selector"": {
+        ""label"": ""textbox"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""link"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,
+      ""path"": ""/Users/youruser/Desktop/research_session_2023.pdf""
+    }
+  },
+  {
+    ""depends_on"": [1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 4096,",,
+227,HARD,"Organize my desktop files by type without breaking project shortcuts, altering open files, or deleting anything.",sage-small:latest,local_model,failure,16079,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""list_directory"",
+    ""payload"": {
+      ""cursor"": null,
+      ""page_size"": 10,
+      ""path"": ""/Users/sage/Desktop/Files""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project/README.md""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project/README.md""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/Desktop/Files/Project Files/Project/README.md""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 1677721",,
+228,HARD,"Find storage caches that are safe to clear, exclude data used by running apps, estimate space savings, and ask before deleting.",sage-small:latest,local_model,failure,15942,512,"""length""",Error: Incomplete model generation,"{
+  ""actions"": [
+    {
+      ""depends_on"": [],
+      ""kind"": ""open_application"",
+      ""payload"": {
+        ""application"": ""com.google.Chrome""
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""search_browser_page"",
+      ""payload"": {
+        ""query"": ""%3E%20https%3A%2F%2Fwww.youtube.com"",
+        ""selector"": {
+          ""label"": ""Search box"",
+          ""role"": ""textbox""
+        }
+      }
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""inspect_browser_page"",
+      ""payload"": {}
+    },
+    {
+      ""depends_on"": [],
+      ""kind"": ""ask_user"",
+      ""payload"": {
+        ""question"": ""Are you sure you want to clear the cache for this session? This action is irreversible and cannot be undone.""
+      }
+    },
+    {
+      ""depends_on"": [0],
+      ""kind"": ""delete_file"",
+      ""payload"": {
+        ""path"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 5242880,
+        ""path"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""list_directory"",
+      ""payload"": {
+        ""cursor"": null,
+        ""page_size"": 64,
+        ""path"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""search_files"",
+      ""payload"": {
+        ""max_results"": 25,
+        ""query"": ""clear cache"",
+        ""root"": ""/cache""
+      }
+    },
+    {
+      ""depends_on"": [0, 1],
+      ""kind"": ""read_file"",
+      ""payload"": {
+        ""max_bytes"": 5242880,
+        ""path"": ""/cache/clear_cache.txt""
+      }
+    },
+    {
+      """,,
+235,HARD,"Navigate this unfamiliar app's notification settings, disable promotional alerts, keep security alerts enabled, and verify the final state.",sage-small:latest,local_model,failure,16011,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_application"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3F%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%26%20%2",,
+238,HARD,Combine action items from my notes and relevant unread emails into a prioritized list with source links; don't change due dates without asking.,sage-small:latest,local_model,failure,15771,512,"""length""",Error: Incomplete model generation,"{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_application"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3E%20Google%20Chrome%20Search%20YouTube"",
+      ""selector"": {
+        ""label"": ""Searchbox"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Link"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/notes/emails""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_files"",
+    ""payload"": {
+      ""max_results"": 5,
+      ""query"": ""unread email attachments"",
+      ""root"": ""/Users/youruser/Documents/notes""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/notes/emails/unread_emails.txt""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""search_files"",
+    ""payload"": {
+      ""max_results"": 5,
+      ""query"": ""unread email attachments"",
+      ""root"": ""/Users/youruser/Documents/notes""
+    }
+  },
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/notes/emails/unread_emails.txt""
+    }
+  },",,

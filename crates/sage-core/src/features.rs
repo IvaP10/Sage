@@ -1,6 +1,6 @@
 //! The feature registry is shared by discovery and validation. Adding a tool
 //! requires a concrete schema, an execution boundary and a trusted verifier.
-use crate::domain::BrowserScrollDirection;
+use crate::domain::{BrowserScrollDirection, BrowserTabOperation};
 use crate::model::ToolDescriptor;
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,18 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
     use crate::domain::Action;
     let bounded = |s: &str| max_text(s, 4096);
     let path = |p: &std::path::Path| p.to_str().is_some_and(bounded);
+    if let Action::OpenBrowserTab { url, .. } = action {
+        let canonical = crate::browser_launch::url(url).map_err(|_| {
+            CoreError::InvalidAction(
+                "open_browser_tab needs a public HTTPS URL or fixed Chrome page".into(),
+            )
+        })?;
+        if canonical.as_str() != url {
+            return Err(CoreError::InvalidAction(
+                "open_browser_tab URL is not canonical; include the trailing slash after a bare hostname".into(),
+            ));
+        }
+    }
     let valid = match action {
         Action::FetchPublic { url, max_bytes } => {
             bounded(url) && (1..=1_048_576).contains(max_bytes)
@@ -61,14 +73,20 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
                 && max_text(query, 4096)
         }
         Action::OpenApplication { application } => bounded(application),
+        Action::OpenUserFolder { application, .. } => {
+            cfg!(target_os = "macos") && application == "com.apple.finder"
+        }
         Action::InspectApplication { application } => {
             cfg!(target_os = "macos")
                 && bounded(application)
                 && application.len() <= 256
                 && !application.starts_with("browser:")
         }
-        Action::OpenBrowserTab { application, url } => {
+        Action::OpenBrowserTab {
+            application, url, ..
+        } => {
             cfg!(target_os = "macos")
+                && application == "com.google.Chrome"
                 && bounded(application)
                 && application.len() <= 256
                 && crate::browser_launch::url(url).is_ok_and(|parsed| parsed.as_str() == url)
@@ -255,6 +273,19 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
                 BrowserScrollDirection::Up | BrowserScrollDirection::Down
             ) && (100..=1_000).contains(pixels)
         }
+        Action::BrowserTabControl { operation } => matches!(
+            operation,
+            BrowserTabOperation::ZoomIn
+                | BrowserTabOperation::ResetZoom
+                | BrowserTabOperation::Mute
+                | BrowserTabOperation::Unmute
+                | BrowserTabOperation::EnterFullscreen
+                | BrowserTabOperation::ExitFullscreen
+                | BrowserTabOperation::ScrollToTop
+                | BrowserTabOperation::Reload
+                | BrowserTabOperation::GoBack
+                | BrowserTabOperation::GoForward
+        ),
         Action::NavigateUrl { url, new_tab } => bounded(url) && !new_tab,
         Action::AskUser { question } => bounded(question),
         _ => false,
@@ -304,7 +335,7 @@ pub fn manifests() -> Vec<FeatureManifest> {
     let semantic_selector = |roles: &[&str]| json!({"type":"object","additionalProperties":false,"properties":{"role":{"type":"string","enum":roles},"label":{"type":"string","minLength":1,"maxLength":160}},"required":["role","label"]});
     [
         ("fetch_public","native",vec!["read","network"],"TLS response URL, status and content digest",schema(json!({"url":string(),"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}),vec!["url","max_bytes"])),
-        ("inspect_browser_page","browser",vec!["read"],"read bounded visible page text and controls from the active paired page after exact approval; no clicks, typing, navigation or new pairing; independently recheck its exact document identity",schema(json!({}),vec![])),
+        ("inspect_browser_page","browser",vec!["read"],"read the active paired page's title, URL, bounded visible text and labeled controls after exact approval; no clicks, typing, navigation or new pairing; independently recheck its exact document identity",schema(json!({}),vec![])),
         ("search_browser_page","browser",vec!["network","control_browser","external_commitment"],"resolve a uniquely labeled GET search form on the active paired page; approve its exact same-origin query URL, navigate once, and verify the resulting document; no hidden form values are serialized; inspect the result before describing its contents",schema(json!({"selector":semantic_selector(&["textbox","searchbox","combobox"]),"query":string()}),vec!["selector","query"])),
         ("read_file","native",vec!["read"],"bounded regular-file read",schema(json!({"path":string(),"max_bytes":{"type":"integer","minimum":1,"maximum":16777216}}),vec!["path","max_bytes"])),
         ("list_directory","native",vec!["read"],"fresh directory identity and exact bounded page; continue with next_cursor until null",schema(json!({"path":string(),"page_size":{"type":"integer","minimum":1,"maximum":64},"cursor":{"type":["string","null"],"maxLength":4096}}),vec!["path","page_size","cursor"])),
@@ -316,6 +347,7 @@ pub fn manifests() -> Vec<FeatureManifest> {
         ("delete_file","native",vec!["delete"],"file absence with an identity- and content-bound private undo copy",schema(json!({"path":string()}),vec!["path"])),
         ("create_folder","native",vec!["create"],"directory identity",schema(json!({"path":string()}),vec!["path"])),
         ("open_application","native",vec!["control_application"],"application identity and running state",schema(json!({"application":string()}),vec!["application"])),
+        ("open_user_folder","native",vec!["control_application"],"open one typed standard user folder in the signed Finder application; no folder contents are read",schema(json!({"application":{"type":"string","const":"com.apple.finder"},"folder":{"type":"string","enum":["desktop","documents","downloads","movies","music","pictures","public","trash"]}}),vec!["application","folder"])),
         ("inspect_application","native",vec!["read"],"read a bounded snapshot of the named foreground application's visible controls after exact approval; no typing, activation or screenshots; verify the signed process independently; labels remain untrusted data",schema(json!({"application":string()}),vec!["application"])),
         ("activate_application_control","native",vec!["external_commitment","control_application"],"activates one exact-label native accessibility control in the prepared signed foreground application and window, after exact approval; independently verifies the requested visibility transition in that same running application; UI visibility does not verify external commitments",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":semantic_selector(&["button","menu_item","menu_button","popup_button","tab"]),"expected_selector":semantic_selector(&["button","menu_item","menu_button","popup_button","tab","dialog","sheet","window","group","static_text","text_field","text_area","checkbox","radio_button","slider","switch"]),"expected_visible":{"type":"boolean"}}),vec!["application","selector","expected_selector","expected_visible"])),
         ("type_text","native",vec!["external_commitment","control_application"],"exact approved text inserted into the current accessible field and verified by a fresh value digest",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":{"type":["object","null"],"additionalProperties":false,"properties":{"role":{"type":"string","enum":["text_field","text_area"]},"label":{"type":"string","minLength":1,"maxLength":160}},"required":["role","label"]},"text":{"type":"string","minLength":1,"maxLength":4096},"sensitive":{"type":"boolean","enum":[false]}}),vec!["application","selector","text","sensitive"])),
@@ -328,13 +360,13 @@ pub fn manifests() -> Vec<FeatureManifest> {
         ("activate_browser_control","browser",vec!["external_commitment","control_browser","network"],"activates one exact-label button, tab or menu item bound to the prepared DOM element; requires the specified element to change visibility in the same paired document and independently verifies that UI change; website commitments are not verified by visibility",schema(json!({"selector":semantic_selector(&["button","tab","menuitem"]),"expected_selector":semantic_selector(&["button","tab","menuitem","dialog","alert","status","heading","region","listbox","combobox","checkbox","switch","radio","link","textbox","searchbox","slider","tooltip"]),"expected_visible":{"type":"boolean"}}),vec!["selector","expected_selector","expected_visible"])),
         ("scroll_browser_page","browser",vec!["network","control_browser"],"scrolls the active paired page by a bounded amount and verifies the exact same document moved in the requested direction",schema(json!({"direction":{"type":"string","enum":["up","down"]},"pixels":{"type":"integer","minimum":100,"maximum":1000}}),vec!["direction","pixels"])),
         ("navigate_url","browser",vec!["external_commitment"],"paired document and exact URL",schema(json!({"url":string(),"new_tab":{"type":"boolean","enum":[false]}}),vec!["url","new_tab"])),
-        ("open_browser_tab","native",vec!["control_application","release_data","external_commitment"],"open one exact public HTTPS URL in a new tab using the approved signed application; independently verify a newly selected accessibility tab and its URL, allowing only addition of www; no existing page content is read",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"url":{"type":"string","maxLength":4096}}),vec!["application","url"])),
+        ("open_browser_tab","browser",vec!["release_data","external_commitment"],"open one exact public HTTPS URL or one fixed local Chrome page through the Sage Chrome companion; set new_window=true only when a separate new Chrome window is requested, otherwise open a new tab; verify the created tab/window identity and address without reading existing pages",schema(json!({"application":{"type":"string","const":"com.google.Chrome"},"url":{"type":"string","maxLength":4096},"new_window":{"type":"boolean"}}),vec!["application","url"])),
         ("ask_user","user_interaction",vec![],"authenticated user reply",schema(json!({"question":string()}),vec!["question"])),
     ].into_iter().map(|(id,executor,effects,verifier,input_schema)|FeatureManifest {
         id:id.into(),version:2,input_schema,executor:executor.into(),effects:effects.into_iter().map(String::from).collect(),
         verifier:verifier.into(),max_duration_ms:30_000,
         enabled: (!matches!(id, "set_application_control" | "type_text" | "activate_application_control" | "set_application_toggle") || cfg!(target_os = "macos"))
-            && (!matches!(id, "open_application" | "open_browser_tab" | "inspect_application") || cfg!(target_os = "macos"))
+            && (!matches!(id, "open_application" | "open_user_folder" | "open_browser_tab" | "inspect_application") || cfg!(target_os = "macos"))
             && (id != "move_file" || cfg!(target_os = "macos")),
         supported_platforms: vec!["macos".into()],
     }).collect()
@@ -351,6 +383,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         .into_iter()
         .filter(|m| m.enabled)
         .map(|m| ToolDescriptor {
+            description: tool_description(&m.id).into(),
             name: m.id,
             version: m.version.to_string(),
             input_schema: m.input_schema,
@@ -366,6 +399,60 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         .collect()
 }
 
+fn tool_description(id: &str) -> &'static str {
+    match id {
+        "fetch_public" => "Fetch bounded content from a public HTTPS URL.",
+        "inspect_browser_page" => {
+            "Read the active paired page's title, URL, visible text, and labeled controls."
+        }
+        "search_browser_page" => {
+            "Search a visible field on the active paired page using its GET search form."
+        }
+        "read_file" => "Read bounded text or supported document content from one authorized file.",
+        "list_directory" => "List one authorized folder in bounded pages.",
+        "search_files" => {
+            "Search filenames and supported document contents under one authorized folder."
+        }
+        "write_file" => "Create or replace one authorized file with the exact supplied content.",
+        "copy_file" => "Copy one file to a new destination.",
+        "compare_files" => "Compare the contents of two files.",
+        "move_file" => "Move one file to a new destination.",
+        "delete_file" => "Delete one file with an undo copy.",
+        "create_folder" => "Create one folder inside an authorized location.",
+        "open_application" => "Launch a named installed macOS application.",
+        "open_user_folder" => {
+            "Open one standard user folder in signed Finder without reading its contents."
+        }
+        "inspect_application" => "Read visible controls in a named foreground Mac application.",
+        "activate_application_control" => {
+            "Press one exact-label native control and verify a requested visibility change."
+        }
+        "type_text" => "Type exact approved text into a named accessible text field.",
+        "set_application_control" => {
+            "Set a previously learned native control to an exact Boolean or numeric value."
+        }
+        "set_application_toggle" => "Set one exact-label native checkbox or switch on or off.",
+        "set_browser_control" => {
+            "Set one exact-label checkbox, switch, or radio on the active paired page."
+        }
+        "fill_browser_field" => "Fill one exact-label text field on the active paired page.",
+        "select_browser_option" => {
+            "Choose one exact option from a labeled dropdown on the paired page."
+        }
+        "follow_browser_link" => "Follow one exact-label same-origin link on the paired page.",
+        "activate_browser_control" => {
+            "Press one exact button, tab, or menu on the paired page and verify a visibility change."
+        }
+        "scroll_browser_page" => "Scroll the active paired page up or down by a bounded amount.",
+        "navigate_url" => "Navigate the active paired browser tab to an exact URL.",
+        "open_browser_tab" => {
+            "Open one public HTTPS URL or fixed local Chrome page in a new tab or window."
+        }
+        "ask_user" => "Ask the user for a missing detail or decision.",
+        _ => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +464,55 @@ mod tests {
         for feature in manifests() {
             assert_eq!(feature.supported_platforms, ["macos"], "{}", feature.id);
         }
+    }
+
+    #[test]
+    fn every_enabled_tool_has_a_short_model_facing_description() {
+        for tool in descriptors() {
+            assert!(
+                !tool.description.is_empty(),
+                "{} has no model-facing description",
+                tool.name
+            );
+            assert!(
+                tool.description.len() <= 160,
+                "{} description is too long",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn standard_folder_opening_is_limited_to_finder_and_typed_folder_names() {
+        let action = Action::OpenUserFolder {
+            application: "com.apple.finder".into(),
+            folder: crate::domain::UserFolder::Downloads,
+        };
+        assert!(validate(&action).is_ok());
+        assert!(
+            validate(&Action::OpenUserFolder {
+                application: "com.example.OtherApp".into(),
+                folder: crate::domain::UserFolder::Downloads,
+            })
+            .is_err()
+        );
+        let tool = descriptors()
+            .into_iter()
+            .find(|tool| tool.name == "open_user_folder")
+            .unwrap();
+        assert_eq!(
+            tool.input_schema["properties"]["folder"]["enum"],
+            json!([
+                "desktop",
+                "documents",
+                "downloads",
+                "movies",
+                "music",
+                "pictures",
+                "public",
+                "trash"
+            ])
+        );
     }
 
     fn action(value: ApplicationControlValue) -> Action {

@@ -357,6 +357,24 @@ fn requirements(
                 BTreeSet::from([Op::Observe]),
             )
         }
+        Action::BrowserTabControl { .. } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(metadata.get("browser_target").ok_or_else(|| {
+                    CoreError::CapabilityRejected("Paired browser target is missing".into())
+                })?)?;
+            target.validate()?;
+            if origin_from_url(&target.origin)? != target.origin {
+                return Err(CoreError::CapabilityRejected(
+                    "Paired browser origin is not canonical".into(),
+                ));
+            }
+            (
+                CapabilityResource::BrowserOrigin {
+                    origin: target.origin,
+                },
+                BTreeSet::from([Op::Observe, Op::Control]),
+            )
+        }
         Action::SetBrowserControl { .. }
         | Action::SearchBrowserPage { .. }
         | Action::FillBrowserField { .. }
@@ -396,8 +414,21 @@ fn requirements(
             },
             BTreeSet::from([Op::Observe]),
         ),
+        Action::OpenBrowserTab { url, .. } => {
+            let operations = if crate::browser_launch::is_chrome_internal_page(url) {
+                BTreeSet::from([Op::Control])
+            } else {
+                BTreeSet::from([Op::Network, Op::Control])
+            };
+            (
+                CapabilityResource::BrowserOrigin {
+                    origin: origin_from_url(url)?,
+                },
+                operations,
+            )
+        }
         Action::OpenApplication { application }
-        | Action::OpenBrowserTab { application, .. }
+        | Action::OpenUserFolder { application, .. }
         | Action::SetApplicationControl { application, .. }
         | Action::ActivateApplicationControl { application, .. }
         | Action::SetApplicationToggle { application, .. }
@@ -475,25 +506,7 @@ fn requirements(
 }
 
 fn origin_from_url(url: &str) -> CoreResult<String> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| CoreError::InvalidAction("URL must include a scheme".into()))?;
-    if !matches!(scheme, "https" | "http") {
-        return Err(CoreError::InvalidAction(
-            "browser URL must use HTTP or HTTPS".into(),
-        ));
-    }
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| CoreError::InvalidAction("URL must include a host".into()))?;
-    if authority.contains('@') {
-        return Err(CoreError::InvalidAction(
-            "credential-bearing URLs are prohibited".into(),
-        ));
-    }
-    Ok(format!("{scheme}://{authority}"))
+    crate::browser_launch::resource_origin(url)
 }
 
 pub fn grant_to_wire(

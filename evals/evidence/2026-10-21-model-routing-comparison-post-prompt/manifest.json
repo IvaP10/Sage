@@ -1,0 +1,22 @@
+{
+  "created_at_utc": "2026-10-21T10:04:47.421921+00:00",
+  "source_sha256": "ca9394dccf0e26ee114c5fd4c4dc083ec081db998b7f67e7b8c6f510f8d8caf9",
+  "probe": "/Users/ivanpadeliya/Desktop/Sage/target/debug/examples/local_model_probe",
+  "probe_sha256": "586cc50328bf38871920d17da3f70c9d64b263b7d1e5bbf3ce6218fb7d6a7236",
+  "models": [
+    "sage-small:latest",
+    "sage-text-small:latest",
+    "llama3.2:3b"
+  ],
+  "case_ids": [
+    3,
+    42,
+    79,
+    100,
+    124,
+    151,
+    204,
+    219
+  ],
+  "scope": "post-prompt-change proposal comparison only; synthetic context; no actions executed"
+}

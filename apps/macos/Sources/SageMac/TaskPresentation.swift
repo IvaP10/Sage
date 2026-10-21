@@ -15,37 +15,42 @@ enum TaskPresentation {
         case .waitingForApproval: "Waiting for your approval"
         case .waitingForUser: "Waiting for your answer"
         case .paused: "Paused"
-        case .succeeded: "Completed"
+        case .succeeded: "Action completed"
         case .answered: "Answered"
-        case .partial: "Partially completed"
-        case .failed: "Couldn't complete"
-        case .cancelled: "Stopped"
-        case .interrupted: "Interrupted"
+        case .partial, .failed, .cancelled, .interrupted: "Action not completed"
         default: "Waiting for state"
         }
     }
 
+    static func label(_ task: Sage_Ipc_V2_TaskUpdate) -> String {
+        if isFinished(task.status), task.status != .answered {
+            return responseContent(for: task, answer: "") ?? "Action not completed"
+        }
+        return label(task.status)
+    }
+
     static func response(for task: Sage_Ipc_V2_TaskUpdate, messages: [ConversationMessage], streamed: String?) -> String? {
         if messages.contains(where: { $0.taskId == task.taskID && $0.role == "assistant" }) { return nil }
-        let text = isFinished(task.status) && !task.finalOutcome.isEmpty
-            ? task.finalOutcome : (streamed?.isEmpty == false ? streamed! : task.finalOutcome)
-        return text.isEmpty ? nil : SageErrorPresentation.conversationCopy(for: text)
+        return responseContent(for: task, answer: task.finalOutcome.isEmpty ? (streamed ?? "") : task.finalOutcome)
     }
 
-    static func failureCopy(for task: Sage_Ipc_V2_TaskUpdate) -> String {
-        let candidate = [task.finalOutcome, task.summary]
-            .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
-        guard let candidate else { return "Sage couldn't complete this task." }
-        return SageErrorPresentation.conversationCopy(for: candidate)
+    static func content(for message: ConversationMessage, tasks: [Sage_Ipc_V2_TaskUpdate]) -> String? {
+        guard message.role == "assistant" else { return message.content }
+        guard let task = tasks.first(where: { $0.taskID == message.taskId }) else {
+            return SageErrorPresentation.conversationCopy(for: message.content)
+        }
+        return responseContent(for: task, answer: message.content)
     }
 
-    static func technicalDetails(for task: Sage_Ipc_V2_TaskUpdate) -> String? {
-        let details = [task.finalOutcome, task.summary]
-            .filter { SageErrorPresentation.isDiagnostic($0) }
-            .reduce(into: [String]()) { result, item in
-                if !result.contains(item) { result.append(item) }
-            }
-        return details.isEmpty ? nil : details.joined(separator: "\n\n")
+    private static func responseContent(for task: Sage_Ipc_V2_TaskUpdate, answer: String) -> String? {
+        guard isFinished(task.status) else { return nil }
+        if task.status == .answered { return answer.isEmpty ? nil : answer }
+        let completed = task.status == .succeeded && task.totalActions > 0
+            && verifiedCount(task) == task.totalActions
+            && (!task.hasExecutionFacts || (task.executionFacts.failed == 0
+                && task.executionFacts.pending == 0 && task.executionFacts.uncertain == 0
+                && task.executionFacts.undone == 0))
+        return completed ? "Action completed" : "Action not completed"
     }
 
     static func verifiedCount(_ task: Sage_Ipc_V2_TaskUpdate) -> UInt32 {

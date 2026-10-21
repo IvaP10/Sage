@@ -1,26 +1,42 @@
 // A user gesture pairs one tab. Every execution binds its prepared document.
 let port, paired;
 const generations = new Map();
+const openedTabs = new Map();
+const reconnectAlarm = "sage-native-reconnect";
+const allowedChromeInternalPages = new Set([
+  "chrome://newtab/",
+  "chrome://history/",
+  "chrome://downloads/",
+  "chrome://bookmarks/",
+]);
 
 chrome.tabs.onUpdated.addListener((id, change) => {
-  if (change.status === "loading" || change.url) generations.set(id, (generations.get(id) || 0) + 1);
+  if (paired?.tabId === id && (change.status === "loading" || change.url))
+    generations.set(id, (generations.get(id) || 0) + 1);
 });
 chrome.tabs.onRemoved.addListener(id => {
   generations.delete(id);
-  if (paired?.tabId === id) { port?.disconnect(); port = undefined; paired = undefined; }
+  if (paired?.tabId === id) paired = undefined;
+  for (const [key, record] of openedTabs) if (record.tabId === id) openedTabs.delete(key);
 });
-chrome.action.onClicked.addListener(async tab => {
-  port?.disconnect(); port = undefined; paired = undefined;
-  if (!Number.isInteger(tab.id) || !/^https?:/.test(tab.url || "")) return;
-  generations.set(tab.id, (generations.get(tab.id) || 0) + 1);
-  paired = { tabId: tab.id, windowId: tab.windowId, origin: new URL(tab.url).origin };
+chrome.runtime.onStartup?.addListener(connect);
+chrome.runtime.onInstalled?.addListener(connect);
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === reconnectAlarm && !port) connect();
+});
+
+function connect() {
+  if (port) return port;
   const connection = chrome.runtime.connectNative("com.ivanpadeliya.sage.browser");
   port = connection;
+  chrome.alarms.clear(reconnectAlarm);
   // Each connection owns its queue and revocation records. Stop is handled
   // outside that queue, including while an earlier Chrome API is awaiting.
-  const state = { queue: Promise.resolve(), pending: 0, records: new Map(), usedGrants: new Map() };
+  const state = { queue: Promise.resolve(), pending: 0, records: new Map(), usedGrants: new Map(), openedTabs };
   connection.onMessage.addListener(request => {
     if (port !== connection) return;
+    if (paired) chrome.action.setTitle({ title: "Connected to Sage for the paired tab" });
+    else chrome.action.setTitle({ title: "Connected to Sage; page access is not paired" });
     try {
       const id = request.request_id, expiry = request.expires_at_unix_ms;
       if (typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id) || !Number.isSafeInteger(expiry)) throw Error("Invalid browser request identity");
@@ -46,7 +62,7 @@ chrome.action.onClicked.addListener(async tab => {
       record ||= { expiry, cancelled: false };
       record.active = true; record.admitted = true;
       state.records.set(id, record); state.pending++;
-      state.queue = state.queue.then(() => handle(request, connection, record, state.usedGrants))
+      state.queue = state.queue.then(() => handle(request, connection, record, state))
         .finally(() => { record.active = false; state.pending--; }).catch(() => {});
     } catch (_) {
       // A revocation that cannot be retained closes its whole authority scope.
@@ -57,12 +73,43 @@ chrome.action.onClicked.addListener(async tab => {
   connection.onDisconnect.addListener(() => {
     const message = chrome.runtime.lastError?.message;
     if (port !== connection) return;
-    port = undefined; paired = undefined;
+    port = undefined; paired = undefined; openedTabs.clear();
     chrome.action.setBadgeText({ text: "" });
-    chrome.action.setTitle({ title: message || "Pair this tab with Sage" });
+    chrome.action.setTitle({ title: message ? `${message}; reconnecting to Sage` : "Sage disconnected; reconnecting" });
+    // MV3 may stop a disconnected service worker before a JS timer fires.
+    // An alarm wakes only the connection; it never replays an operation or
+    // restores page access from the retired native session.
+    chrome.alarms.create(reconnectAlarm, { delayInMinutes: 0.5 });
   });
+  connection.postMessage({
+    type: "sage_browser_companion_hello",
+    protocol_version: 1,
+    supported_features: ["browser_tab_opening_v2"],
+  });
+  return connection;
+}
+
+// A navigation-only native connection grants no access to existing pages.
+// Page access still begins only after an explicit toolbar click below.
+chrome.action.onClicked.addListener(async tab => {
+  connect();
+  if (!Number.isInteger(tab.id) || !/^https?:/.test(tab.url || "")) {
+    paired = undefined;
+    await chrome.action.setBadgeText({ text: "" });
+    await chrome.action.setTitle({ title: "Open a regular web page to pair with Sage" });
+    return;
+  }
+  await chrome.action.setBadgeText({ text: "" });
+  await chrome.action.setTitle({ title: "Pairing this tab with Sage…" });
+  generations.set(tab.id, (generations.get(tab.id) || 0) + 1);
+  paired = { tabId: tab.id, windowId: tab.windowId, origin: new URL(tab.url).origin };
+  connect();
   await chrome.action.setBadgeText({ text: "ON" });
 });
+
+// Re-establish the native connection whenever Chrome wakes this worker,
+// including after Sage registration or a prior worker suspension.
+connect();
 
 export function sameTarget(a, b) {
   const fields = ["tab_id", "window_id", "frame_id", "document_id", "navigation_generation", "origin", "url"];
@@ -83,23 +130,159 @@ async function binding() {
     navigation_generation: generation, origin: session.origin, url: tab.url };
 }
 
-async function handle(request, replyPort, record, usedGrants) {
+const tabControlOperations = new Set([
+  "zoom_in", "reset_zoom", "mute", "unmute", "enter_fullscreen", "exit_fullscreen", "scroll_to_top",
+  "reload", "go_back", "go_forward",
+]);
+const navigationTabControlOperations = new Set(["reload", "go_back", "go_forward"]);
+const presetZoomFactors = [0.25, 1 / 3, 0.5, 2 / 3, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
+
+function expectedTabControlState(operation, before) {
+  const nextZoomFactor = before?.kind === "zoom" && Number.isFinite(before.factor)
+    ? presetZoomFactors.find(factor => factor > before.factor + 0.005)
+    : undefined;
+  if (operation === "zoom_in" && before?.kind === "zoom"
+    && Number.isFinite(before.factor) && before.factor >= 0.25 && before.factor < 5
+    && Number.isFinite(before.default_factor) && before.default_factor >= 0.25 && before.default_factor <= 5
+    && Number.isFinite(nextZoomFactor)) {
+    return { kind: "zoom", factor: Math.round(nextZoomFactor * 1000) / 1000,
+      default_factor: before.default_factor };
+  }
+  if (operation === "reset_zoom" && before?.kind === "zoom"
+    && Number.isFinite(before.default_factor) && before.default_factor >= 0.25 && before.default_factor <= 5) {
+    return { kind: "zoom", factor: before.default_factor, default_factor: before.default_factor };
+  }
+  if (operation === "mute" && before?.kind === "muted") return { kind: "muted", muted: true };
+  if (operation === "unmute" && before?.kind === "muted") return { kind: "muted", muted: false };
+  if (operation === "enter_fullscreen" && before?.kind === "fullscreen")
+    return { kind: "fullscreen", fullscreen: true };
+  if (operation === "exit_fullscreen" && before?.kind === "fullscreen" && before.fullscreen === true)
+    return { kind: "fullscreen", fullscreen: false };
+  if (operation === "scroll_to_top" && before?.kind === "scroll_position"
+    && Number.isFinite(before.scroll_x) && Math.abs(before.scroll_x) <= 10_000_000
+    && Number.isFinite(before.scroll_y) && before.scroll_y >= 0 && before.scroll_y <= 10_000_000)
+    return { kind: "scroll_position", scroll_x: before.scroll_x, scroll_y: 0 };
+  if (navigationTabControlOperations.has(operation) && before?.kind === "navigation"
+    && Number.isSafeInteger(before.navigation_generation) && before.navigation_generation > 0
+    && before.navigation_generation < Number.MAX_SAFE_INTEGER)
+    return { kind: "navigation", navigation_generation: before.navigation_generation + 1 };
+  throw Error("Current browser tab state cannot safely perform this control");
+}
+
+async function observeTabControlState(target, operation) {
+  if (!tabControlOperations.has(operation)) throw Error("Unsupported browser tab control");
+  if (navigationTabControlOperations.has(operation))
+    return { kind: "navigation", navigation_generation: target.navigation_generation };
+  if (operation === "scroll_to_top") {
+    const position = await dom(target, "scroll_position", {});
+    if (!Number.isFinite(position.scroll_x) || Math.abs(position.scroll_x) > 10_000_000
+      || !Number.isFinite(position.scroll_y) || position.scroll_y < 0 || position.scroll_y > 10_000_000)
+      throw Error("The paired page returned an invalid scroll position");
+    return { kind: "scroll_position", scroll_x: position.scroll_x, scroll_y: position.scroll_y };
+  }
+  if (operation === "zoom_in" || operation === "reset_zoom") {
+    const [factor, settings] = await Promise.all([
+      chrome.tabs.getZoom(target.tab_id), chrome.tabs.getZoomSettings(target.tab_id),
+    ]);
+    const defaultFactor = settings?.defaultZoomFactor;
+    if (!Number.isFinite(factor) || factor < 0.25 || factor > 5
+      || !Number.isFinite(defaultFactor) || defaultFactor < 0.25 || defaultFactor > 5)
+      throw Error("Chrome returned an invalid tab zoom state");
+    return { kind: "zoom", factor: Math.round(factor * 1000) / 1000,
+      default_factor: Math.round(defaultFactor * 1000) / 1000 };
+  }
+  if (operation === "mute" || operation === "unmute") {
+    const tab = await chrome.tabs.get(target.tab_id);
+    return { kind: "muted", muted: tab.mutedInfo?.muted === true };
+  }
+  const window = await chrome.windows.get(target.window_id, { populate: false });
+  return { kind: "fullscreen", fullscreen: window.state === "fullscreen" };
+}
+
+async function waitForTabNavigation(target, minimumGeneration, checkAlive) {
+  const deadline = Date.now() + 350;
+  while (Date.now() <= deadline) {
+    checkAlive();
+    const generation = generations.get(target.tab_id) || 0;
+    if (generation >= minimumGeneration) {
+      const tab = await chrome.tabs.get(target.tab_id);
+      checkAlive();
+      if (!tab || tab.id !== target.tab_id || tab.windowId !== target.window_id)
+        throw Error("Browser tab identity changed during navigation");
+      return generation;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw Error("Chrome did not start the requested navigation in time; completion is unverified");
+}
+
+async function readTabNavigation(payload) {
+  const target = payload.browser_target || {};
+  const minimumGeneration = payload.minimum_navigation_generation;
+  const operation = payload.operation;
+  if (!navigationTabControlOperations.has(operation)
+    || !Number.isSafeInteger(target.tab_id) || target.tab_id < 0
+    || !Number.isSafeInteger(target.window_id) || target.window_id < 0
+    || !Number.isSafeInteger(target.navigation_generation) || target.navigation_generation < 1
+    || !Number.isSafeInteger(minimumGeneration) || minimumGeneration <= target.navigation_generation
+    || minimumGeneration > Number.MAX_SAFE_INTEGER)
+    throw Error("Prepared browser navigation readback is invalid");
+  const generation = generations.get(target.tab_id) || 0;
+  if (generation < minimumGeneration)
+    throw Error("The browser tab has not reached the prepared navigation generation");
+  const tab = await chrome.tabs.get(target.tab_id);
+  if (!tab || tab.id !== target.tab_id || tab.windowId !== target.window_id)
+    throw Error("The browser tab changed before navigation readback");
+  if (paired?.tabId === target.tab_id && paired.windowId === target.window_id) {
+    const candidateUrl = tab.pendingUrl || tab.url;
+    let candidateOrigin;
+    try {
+      const parsed = new URL(candidateUrl);
+      if (["http:", "https:"].includes(parsed.protocol)) candidateOrigin = parsed.origin;
+    } catch {}
+    if (candidateOrigin !== paired.origin) {
+      paired = undefined;
+      await chrome.action.setBadgeText({ text: "" });
+      await chrome.action.setTitle({ title: "Pair this tab with Sage" });
+    }
+  }
+  return {
+    tab_id: tab.id,
+    window_id: tab.windowId,
+    state: { kind: "navigation", navigation_generation: generation },
+  };
+}
+
+async function handle(request, replyPort, record, state) {
   if (replyPort !== port) return;
   const response = { request_id: request.request_id, success: false, data: {} };
+  const payload = request.payload || {};
+  const openTabRequest = request.operation === "execute" && payload.action?.type === "open_browser_tab";
+  const verifyTabRequest = request.operation === "observe_open_tab";
+  const navigationReadbackRequest = request.operation === "tab_navigation_readback";
+  const requiresPair = !openTabRequest && !verifyTabRequest && !navigationReadbackRequest;
+  const usedGrants = state.usedGrants;
   let dispatched = false;
   const checkAlive = () => {
     if (record.cancelled || replyPort !== port) throw Error(dispatched
       ? "Stop was requested after a browser operation was dispatched; the page may have changed"
       : "Browser request cancelled before dispatch");
-    if (!paired || request.expires_at_unix_ms <= Date.now()) throw Error(dispatched
+    if ((requiresPair && !paired) || request.expires_at_unix_ms <= Date.now()) throw Error(dispatched
       ? "Browser request expired after a browser operation was dispatched; the page may have changed"
-      : "Browser request is stale or unpaired");
+      : requiresPair ? "Browser request is stale or unpaired" : "Browser request is stale");
   };
   try {
     checkAlive();
+    if (openTabRequest) {
+      response.data = await createApprovedTab(request, payload, state, checkAlive, () => { dispatched = true; });
+    } else if (verifyTabRequest) {
+      response.data = await verifyCreatedTab(request, payload, state, checkAlive);
+    } else if (navigationReadbackRequest) {
+      response.data = await readTabNavigation(payload);
+      checkAlive();
+    } else {
     const target = await binding();
     checkAlive();
-    const payload = request.payload || {};
     if (request.operation === "binding") response.data = target;
     else if (request.operation === "discover_interface") {
       const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -158,6 +341,21 @@ async function handle(request, replyPort, record, usedGrants) {
       if (!sameTarget(target, after) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
         throw Error("The paired document changed during search preparation");
       response.data = { ...resolved, browser_target: after };
+    }
+    else if (request.operation === "prepare_tab_control") {
+      if (!sameTarget(target, payload.browser_target)) throw Error("Paired tab changed before control preparation");
+      if (!tabControlOperations.has(payload.operation)) throw Error("Unsupported browser tab control");
+      const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      checkAlive();
+      if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired tab must be active to prepare a control");
+      const before = await observeTabControlState(target, payload.operation);
+      const after = expectedTabControlState(payload.operation, before);
+      checkAlive();
+      const targetAfter = await binding();
+      const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+        throw Error("Paired tab changed during control preparation");
+      response.data = { browser_target: targetAfter, state: before, expected_state: after };
     }
     else if (request.operation === "prepare_scroll") {
       if (!sameTarget(target, payload.browser_target)) throw Error("Paired document changed before scroll preparation");
@@ -257,12 +455,26 @@ async function handle(request, replyPort, record, usedGrants) {
       if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
         throw Error("Browser document or active tab changed during scroll readback");
       response.data = { ...observed, browser_target: targetAfter };
+    } else if (request.operation === "tab_control_readback") {
+      if (!sameTarget(target, payload.browser_target)) throw Error("Prepared browser tab-control target is stale");
+      if (!tabControlOperations.has(payload.operation)) throw Error("Unsupported browser tab control readback");
+      const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      checkAlive();
+      if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired tab must be active for control verification");
+      const observed = await observeTabControlState(target, payload.operation);
+      checkAlive();
+      const targetAfter = await binding();
+      const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+        throw Error("Paired tab changed during tab-control readback");
+      response.data = { browser_target: targetAfter, state: observed };
     } else if (request.operation === "execute") {
       const action = payload.action || {}, grant = payload.capability || {};
       if (!sameTarget(target, payload.browser_target)) throw Error("Approved browser target is stale; prepare the action again");
       for (const [id, expiry] of usedGrants) if (expiry <= Date.now()) usedGrants.delete(id);
       const requiredOperations = action.type === "inspect_browser_page" ? ["observe"] : action.type === "navigate_url"
         ? ["network", "control"]
+        : action.type === "browser_tab_control" ? ["observe", "control"]
         : action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "follow_browser_link" || action.type === "scroll_browser_page" || action.type === "activate_browser_control" || action.type === "search_browser_page"
           ? ["observe", "control", "network"]
           : [];
@@ -295,7 +507,7 @@ async function handle(request, replyPort, record, usedGrants) {
           || preparedLinkUrl.username || preparedLinkUrl.password || preparedLinkUrl.search || preparedLinkUrl.hash
           || preparedLinkUrl.href === target.url)
           throw Error("Prepared link differs from the approved same-origin destination");
-      } else if (action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "activate_browser_control" || action.type === "inspect_browser_page") {
+      } else if (action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "browser_tab_control" || action.type === "activate_browser_control" || action.type === "inspect_browser_page") {
         const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         checkAlive();
         if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired tab must be active before changing a control");
@@ -303,7 +515,7 @@ async function handle(request, replyPort, record, usedGrants) {
       usedGrants.set(grant.id, Date.parse(grant.expires_at));
       if (!sameTarget(await binding(), target)) throw Error("Browser target changed before dispatch");
       checkAlive();
-      dispatched = action.type !== "inspect_browser_page";
+      dispatched = action.type !== "inspect_browser_page" && action.type !== "browser_tab_control";
       if (action.type === "inspect_browser_page") {
         const reference = await dom(target, "reference", { include_page_text: true, reference_kind: "page" });
         const discovered = await dom(target, "discover", {});
@@ -354,6 +566,51 @@ async function handle(request, replyPort, record, usedGrants) {
         if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
           throw Error("Browser document or active tab changed while scrolling");
         response.data = { ...changed, browser_target: targetAfter };
+      } else if (action.type === "browser_tab_control") {
+        const operation = action.operation;
+        if (!tabControlOperations.has(operation)) throw Error("Unsupported browser tab control");
+        const before = payload.browser_tab_control_before;
+        const current = await observeTabControlState(target, operation);
+        if (!before || JSON.stringify(current) !== JSON.stringify(before))
+          throw Error("Browser tab state changed after preparation; prepare the action again");
+        const expected = expectedTabControlState(operation, before);
+        if (!sameTarget(await binding(), target)) throw Error("Browser target changed before dispatch");
+        checkAlive();
+        dispatched = true;
+        if (operation === "zoom_in" || operation === "reset_zoom") {
+          await chrome.tabs.setZoom(target.tab_id, expected.factor);
+        } else if (operation === "mute" || operation === "unmute") {
+          await chrome.tabs.update(target.tab_id, { muted: expected.muted });
+        } else if (operation === "reload") {
+          await chrome.tabs.reload(target.tab_id);
+        } else if (operation === "go_back") {
+          await chrome.tabs.goBack(target.tab_id);
+        } else if (operation === "go_forward") {
+          await chrome.tabs.goForward(target.tab_id);
+        } else if (operation === "scroll_to_top") {
+          const result = await dom(target, "scroll_to_top", {
+            start_x: before.scroll_x,
+            start_y: before.scroll_y,
+          });
+          if (!Number.isFinite(result.scroll_x) || !Number.isFinite(result.scroll_y)
+            || Math.abs(result.scroll_x - expected.scroll_x) > 1 || result.scroll_y > 1)
+            throw Error("The paired page did not reach the top during scrolling");
+        } else {
+          await chrome.windows.update(target.window_id, {
+            state: expected.fullscreen ? "fullscreen" : "normal",
+          });
+        }
+        checkAlive();
+        if (navigationTabControlOperations.has(operation)) {
+          const generation = await waitForTabNavigation(target, expected.navigation_generation, checkAlive);
+          response.data = { navigation_generation: generation };
+        } else {
+          const targetAfter = await binding();
+          const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+          if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+            throw Error("Paired tab changed while applying the tab control");
+          response.data = { browser_target: targetAfter, expected_state: expected };
+        }
       } else {
         const operation = action.type === "set_browser_control" ? "set_control"
           : action.type === "fill_browser_field" ? "set_text" : "select_option";
@@ -366,11 +623,117 @@ async function handle(request, replyPort, record, usedGrants) {
         response.data = { ...changed, browser_target: targetAfter };
       }
     } else throw Error("Unknown browser operation");
+    }
     checkAlive();
     response.success = true;
   } catch (error) { response.error = String(error.message || error).slice(0, 4000); }
   if (request.operation === "execute") response.effect_state = dispatched ? "dispatched" : "not_dispatched";
   if (replyPort === port) replyPort.postMessage(response);
+}
+
+function validateApprovedTab(action, grant, usedGrants) {
+  if (action.type !== "open_browser_tab" || action.application !== "com.google.Chrome")
+    throw Error("Only an explicit Chrome new-tab action is supported");
+  if (action.new_window !== undefined && typeof action.new_window !== "boolean")
+    throw Error("Chrome window placement must be an explicit boolean");
+  if (typeof action.url !== "string" || action.url.length > 4096) throw Error("Browser URL exceeds its bound");
+  const destination = new URL(action.url);
+  const internalPage = allowedChromeInternalPages.has(action.url);
+  if (destination.href !== action.url || destination.username || destination.password || destination.hash
+    || (internalPage
+      ? destination.protocol !== "chrome:"
+      : destination.protocol !== "https:" || !destination.hostname.includes(".")
+        || /(?:^|\.)(?:localhost|local|internal)$/.test(destination.hostname)
+        || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(destination.hostname) || destination.hostname.includes(":")))
+    throw Error("Only a public HTTPS address or fixed local Chrome page can be opened");
+  const origin = internalPage ? action.url : destination.origin;
+  const required = internalPage ? ["control"] : ["control", "network"];
+  if (!grant || grant.domain !== "browser" || grant.policy_version !== 2 || grant.remaining_uses !== 0 || grant.revoked || !grant.id
+    || !Number.isFinite(Date.parse(grant.expires_at)) || Date.parse(grant.expires_at) <= Date.now()
+    || grant.resource?.kind !== "browser_origin" || grant.resource.origin !== origin
+    || usedGrants.has(grant.id) || required.some(operation => !grant.operations?.includes(operation)))
+    throw Error("Browser capability does not match the approved Chrome destination");
+  for (const operation of grant.operations) if (!required.includes(operation))
+    throw Error("Browser capability exceeds the Chrome navigation contract");
+  usedGrants.set(grant.id, Date.parse(grant.expires_at));
+  return destination;
+}
+
+async function createApprovedTab(request, payload, state, checkAlive, markDispatched) {
+  const grant = payload.capability || {};
+  const destination = validateApprovedTab(payload.action || {}, grant, state.usedGrants);
+  if (state.openedTabs.size >= 256) {
+    for (const [id, item] of state.openedTabs) if (item.expiresAt <= Date.now()) state.openedTabs.delete(id);
+    if (state.openedTabs.size >= 256) throw Error("Open-tab verification capacity is full; no tab was created");
+  }
+  checkAlive();
+  const started = performance.now();
+  markDispatched();
+  const newWindow = payload.action.new_window === true;
+  let created;
+  if (newWindow) {
+    const window = await chrome.windows.create({ url: destination.href, focused: true, incognito: false, type: "normal" });
+    checkAlive();
+    if (!Number.isSafeInteger(window?.id) || window.id <= 0 || !Array.isArray(window.tabs) || window.tabs.length !== 1
+      || window.tabs[0]?.windowId !== window.id)
+      throw Error("Chrome accepted the request but did not return a verifiable new window and tab");
+    created = window.tabs[0];
+  } else {
+    created = await chrome.tabs.create({ url: destination.href, active: true });
+  }
+  checkAlive();
+  if (!Number.isSafeInteger(created?.id) || created.id <= 0 || !Number.isSafeInteger(created?.windowId) || created.windowId <= 0)
+    throw Error("Chrome accepted the request but did not return a verifiable tab identity");
+  const createdAddress = created.pendingUrl || created.url;
+  if (createdAddress && createdAddress !== destination.href)
+    throw Error("Chrome created the tab at a different address; no retry was attempted");
+  state.openedTabs.set(request.request_id, {
+    tabId: created.id,
+    windowId: created.windowId,
+    newWindow,
+    url: destination.href,
+    createdAt: Date.now(),
+    expiresAt: Math.min(Date.parse(grant.expires_at), request.expires_at_unix_ms),
+  });
+  return { binding_id: request.request_id, dispatch_ms: Math.max(0, Math.round(performance.now() - started)) };
+}
+
+async function verifyCreatedTab(request, payload, state, checkAlive) {
+  const id = payload.binding_id;
+  const expectedUrl = payload.url;
+  if (typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id))
+    throw Error("Open-tab verification identity is invalid");
+  const record = state.openedTabs.get(id);
+  if (!record || record.expiresAt <= Date.now() || record.url !== expectedUrl || record.newWindow !== (payload.new_window === true))
+    throw Error("The created-tab receipt is stale or does not match the requested URL");
+  // Consume this readback before querying Chrome. A failure must never turn
+  // into a second navigation or an unbounded inspection retry.
+  state.openedTabs.delete(id);
+  checkAlive();
+  if (record.newWindow) {
+    const window = await chrome.windows.get(record.windowId, { populate: false });
+    checkAlive();
+    if (window.id !== record.windowId || window.type !== "normal" || window.incognito)
+      throw Error("The created Chrome window identity changed before verification");
+  }
+  const tab = await chrome.tabs.get(record.tabId);
+  checkAlive();
+  if (tab.id !== record.tabId || tab.windowId !== record.windowId)
+    throw Error("The created tab identity changed before address verification");
+  const observedUrl = tab.pendingUrl || tab.url;
+  if (typeof observedUrl !== "string" || !observedUrl)
+    throw Error("Chrome did not expose the new tab address; the action remains unverified");
+  if (observedUrl !== record.url)
+    throw Error("The created tab address differs from the approved URL; no retry was attempted");
+  return {
+    binding_id: id,
+    tab_id: tab.id,
+    window_id: tab.windowId,
+    url: observedUrl,
+    new_tab: true,
+    new_window: record.newWindow,
+    navigation_verified_ms: Math.max(0, Date.now() - record.createdAt),
+  };
 }
 
 async function waitForNavigation(tabId, expected, previous, checkAlive) {
@@ -843,6 +1206,20 @@ export async function pageOperation(origin, operation, payload) {
         || Math.abs(delta) > pixels + 2)
         throw Error("The browser page did not move within the approved scroll bound");
       return { ...before, scroll_y_after: after.scroll_y };
+    }
+    if (operation === "scroll_to_top") {
+      const startX = Number(payload.start_x), startY = Number(payload.start_y);
+      if (!Number.isFinite(startX) || Math.abs(startX) > 10_000_000
+        || !Number.isFinite(startY) || startY < 0 || startY > 10_000_000)
+        throw Error("Prepared browser scroll position is invalid");
+      const before = scrollPosition();
+      if (Math.abs(before.scroll_x - startX) > 1 || Math.abs(before.scroll_y - startY) > 1)
+        throw Error("The prepared browser scroll position changed; prepare the action again");
+      window.scrollTo({ left: startX, top: 0, behavior: "instant" });
+      const after = scrollPosition();
+      if (Math.abs(after.scroll_x - startX) > 1 || after.scroll_y > 1)
+        throw Error("The paired page did not reach the top");
+      return after;
     }
     if (operation === "discover") {
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);

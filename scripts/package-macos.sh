@@ -63,6 +63,7 @@ swift_package_build() {
 default_output_root="$repository_root/dist/macos/$architecture"
 if [ "$configuration" = debug ]; then default_output_root="$default_output_root/development"; fi
 output_root=${SAGE_MACOS_OUTPUT_ROOT:-$default_output_root}
+mkdir -p "$output_root"
 application=${SAGE_MACOS_APP_DIR:-$output_root/$package_name.app}
 contents="$application/Contents"
 disk_image=${SAGE_MACOS_DMG_PATH:-$output_root/Sage-1.0.1-macos-$architecture-preview.dmg}

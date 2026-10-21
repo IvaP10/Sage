@@ -104,12 +104,12 @@ struct SetupView: View {
                 description("In Privacy & Security, find Accessibility or Device Control and Data Access, then enable this copy of Sage. You may need to restart it afterward. Switch to an app window, then return here to check its controls.")
                 checkControl(.appControls, title: "Check app controls")
             }
-            SettingsCard(title: "Browser pairing", systemImage: "globe") {
-                description("Opening a website in a new tab works with Accessibility access and task approval. Pair a page to work with its controls.")
-                description("In Chrome, open a page you want to use, then click the installed Sage extension to pair that page. The extension must be installed separately. Pairing can expire when the tab or browser changes.")
-                BrowserCompanionSetup()
+            SettingsCard(title: "Browser companion", systemImage: "globe") {
+                description("The Chrome companion opens and verifies a new tab for the destination you request. This needs the companion connection; opening a new tab does not need Accessibility access or page pairing.")
+                description("To use a page’s controls, open that page in Chrome and click the companion’s toolbar button to pair it. Pairing can expire when the tab or browser changes.")
+                BrowserCompanionSetup(model: model)
                 description("This check asks the paired page for a fresh connection binding. It does not read page text or navigate.")
-                checkControl(.browser, title: "Check browser connection")
+                checkControl(.browser, title: "Check paired page")
             }
         case .files:
             SettingsCard(title: "Choose a document folder", systemImage: "folder") {

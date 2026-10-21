@@ -8,11 +8,81 @@ const source = (await readFile(new URL("background.js", import.meta.url), "utf8"
   .replaceAll("export async function", "async function")
   .replaceAll("export function", "function");
 
-async function browser() {
+function pageOperationChrome(event) {
+  return {
+    tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event },
+    alarms: { onAlarm: event, async clear() {}, async create() {} },
+    runtime: { connectNative() { return { onMessage: event, onDisconnect: event, postMessage() {} }; } },
+  };
+}
+
+test("companion has no host-wide content access and declares URL metadata only for tab readback", async () => {
+  const manifest = JSON.parse(await readFile(new URL("manifest.json", import.meta.url), "utf8"));
+  assert.deepEqual([...manifest.permissions].sort(), ["activeTab", "alarms", "nativeMessaging", "scripting", "tabs"]);
+  assert.equal(manifest.host_permissions, undefined);
+  assert.equal(manifest.optional_host_permissions, undefined);
+  assert.equal(manifest.content_scripts, undefined);
+});
+
+test("worker startup and native disconnect reconnect the same host without restoring page access or replaying requests", async () => {
+  const listeners = {}, alarms = new Map(), ports = [], tabReads = [];
+  const event = (target, name) => ({ addListener: callback => { target[name] = callback; } });
+  const chrome = {
+    tabs: { onUpdated: event(listeners, "updated"), onRemoved: event(listeners, "removed"),
+      async get(id) { tabReads.push(id); throw Error("An unpaired connection cannot read tabs"); } },
+    action: { onClicked: event(listeners, "clicked"), async setBadgeText() {}, async setTitle() {} },
+    alarms: { onAlarm: event(listeners, "alarm"),
+      async clear(name) { alarms.delete(name); }, async create(name, options) { alarms.set(name, options); } },
+    runtime: { onStartup: event(listeners, "startup"), onInstalled: event(listeners, "installed"),
+      connectNative(host) {
+        assert.equal(host, "com.ivanpadeliya.sage.browser");
+        const events = {}, sent = [];
+        const port = { events, sent, onMessage: event(events, "message"), onDisconnect: event(events, "disconnect"),
+          postMessage(message) { sent.push(message); }, disconnect() {} };
+        ports.push(port);
+        return port;
+      } },
+  };
+  vm.runInNewContext(source, { chrome, URL, Date, TextEncoder, performance, setTimeout, clearTimeout });
+  assert.equal(ports.length, 1);
+  assert.equal(ports[0].sent[0].type, "sage_browser_companion_hello");
+  listeners.startup();
+  assert.equal(ports.length, 1, "an existing native port is never duplicated");
+  ports[0].events.disconnect();
+  assert.equal(alarms.get("sage-native-reconnect").delayInMinutes, 0.5);
+  listeners.alarm({ name: "unrelated" });
+  assert.equal(ports.length, 1);
+  listeners.alarm({ name: "sage-native-reconnect" });
+  assert.equal(ports.length, 2);
+  assert.equal(alarms.size, 0);
+  assert.equal(ports[1].sent.length, 1, "reconnect sends only the handshake, never an earlier operation");
+  const request = { request_id: randomUUID(), operation: "binding", payload: {}, expires_at_unix_ms: Date.now() + 5000 };
+  ports[0].events.message(request);
+  assert.equal(ports[0].sent.length, 1, "retired native ports cannot admit requests");
+  ports[1].events.message(request);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(ports[1].sent.at(-1).success, false, "reconnecting does not pair a page");
+  assert.equal(tabReads.length, 0);
+});
+
+async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialMuted = false, initialFullscreen = false, initialScrollX = 0, initialScrollY = 0, historyBackUrl = "https://example.com/previous", historyForwardUrl = "https://example.com/next" } = {}) {
   const listeners = {};
   const event = name => ({ addListener: callback => { listeners[name] = callback; } });
   const tab = { id: 7, windowId: 4, url: "https://example.com/start", status: "complete" };
-  let document = "initial-document", mutations = 0, referenceReads = 0, discoveryReads = 0, textChanges = 0, fieldValue = "", selectedOption = "", selectChanges = 0, linkClicks = 0, activeTabId = 7, nextIdentity, nextReference, nextDiscovery, nextUpdate;
+  let document = "initial-document", mutations = 0, referenceReads = 0, discoveryReads = 0, textChanges = 0, fieldValue = "", selectedOption = "", selectChanges = 0, linkClicks = 0, activeTabId = 7, nextIdentity, nextReference, nextDiscovery, nextUpdate, createdTabCount = 0, createdAddressOverride, readbackAddressOverride;
+  let zoomFactor = initialZoom, defaultZoomFactor = defaultZoom, muted = initialMuted, fullscreen = initialFullscreen;
+  let scrollX = initialScrollX, scrollY = initialScrollY;
+  function navigateForTest(url) {
+    mutations++;
+    document = `document-navigation-${mutations}`;
+    tab.url = url;
+    tab.status = "loading";
+    listeners.updated(tab.id, { status: "loading", url });
+    tab.status = "complete";
+    listeners.updated(tab.id, { status: "complete" });
+  }
+  const createdTabs = new Map();
+  let createdWindowCount = 0, tabCreateCalls = 0, invalidCreatedWindow = false, readbackWindowOverride;
   const domOperations = [];
   let activationAnchor, activationClicks = 0, activationVisible = false;
   let searchDestination = "https://example.com/search?q=rust+tutorials";
@@ -21,21 +91,58 @@ async function browser() {
   const waiters = new Map();
   const port = { onMessage: event("message"), onDisconnect: event("disconnect"), disconnect() {},
     postMessage(value) {
+      if (value.type === "sage_browser_companion_hello") return;
       replies.push(value);
       const key = `${value.request_id}:${value.operation || "result"}`;
       waiters.get(key)?.(value); waiters.delete(key);
     } };
   const chrome = {
     tabs: { onUpdated: event("updated"), onRemoved: event("removed"),
-      async get() { return { ...tab }; },
+      async get(id) { return id === tab.id ? { ...tab, mutedInfo: { muted } } : { ...createdTabs.get(id), ...(readbackAddressOverride ? { url: readbackAddressOverride, pendingUrl: readbackAddressOverride } : {}), ...(readbackWindowOverride ? { windowId: readbackWindowOverride } : {}) }; },
+      async getZoom(id) { assert.equal(id, tab.id); return zoomFactor; },
+      async getZoomSettings(id) { assert.equal(id, tab.id); return { defaultZoomFactor }; },
+      async setZoom(id, factor) { assert.equal(id, tab.id); zoomFactor = factor; },
+      async reload(id) { assert.equal(id, tab.id); navigateForTest(tab.url); },
+      async goBack(id) { assert.equal(id, tab.id); navigateForTest(historyBackUrl); },
+      async goForward(id) { assert.equal(id, tab.id); navigateForTest(historyForwardUrl); },
+      async create(options) {
+        tabCreateCalls++;
+        createdTabCount++;
+        const address = createdAddressOverride || options.url;
+        const opened = { id: 20 + createdTabCount, windowId: 9, url: address, pendingUrl: address, active: options.active };
+        createdTabs.set(opened.id, opened);
+        return { ...opened };
+      },
       async query() { return activeTabId === 0 ? [] : [{ id: activeTabId }]; },
       async update(id, change) {
-        assert.equal(id, tab.id); mutations++; Object.assign(tab, change); document = `document-${mutations}`;
-        listeners.updated(tab.id, { status: "loading" });
-        const barrier = nextUpdate; nextUpdate = undefined; if (barrier) await barrier();
+        assert.equal(id, tab.id); Object.assign(tab, change);
+        if (Object.hasOwn(change, "muted")) muted = change.muted;
+        if (Object.hasOwn(change, "url")) {
+          mutations++; document = `document-${mutations}`;
+          listeners.updated(tab.id, { status: "loading" });
+          const barrier = nextUpdate; nextUpdate = undefined; if (barrier) await barrier();
+        }
       } },
+    windows: {
+      async create(options) {
+        createdWindowCount++;
+        assert.equal(options.type, "normal");
+        assert.equal(options.incognito, false);
+        createdTabCount++;
+        const address = createdAddressOverride || options.url;
+        const opened = { id: 20 + createdTabCount, windowId: 100 + createdWindowCount, url: address, pendingUrl: address, active: true };
+        createdTabs.set(opened.id, opened);
+        return { id: opened.windowId, type: "normal", incognito: false, tabs: invalidCreatedWindow ? [] : [{ ...opened }] };
+      },
+      async get(id, options) {
+        assert.equal(options.populate, false, "verification does not read other window tabs");
+        return { id, type: "normal", incognito: false, state: fullscreen ? "fullscreen" : "normal" };
+      },
+      async update(id, options) { assert.equal(id, tab.windowId); fullscreen = options.state === "fullscreen"; return { id, state: options.state }; },
+    },
     action: { onClicked: event("clicked"), async setBadgeText() {}, async setTitle() {} },
-    runtime: { connectNative() { return port; } },
+    runtime: { onStartup: event("startup"), onInstalled: event("installed"), connectNative() { return port; } },
+    alarms: { onAlarm: event("alarm"), async clear() {}, async create() {} },
     scripting: { async executeScript(request) {
       const barrier = nextIdentity; nextIdentity = undefined; if (barrier) await barrier();
       if (request.args?.[1] === "reference") {
@@ -62,6 +169,17 @@ async function browser() {
         selectedOption = request.args[2].option_label;
         selectChanges++;
         return [{ frameId: 0, documentId: document, result: { option_sha256: digest(selectedOption), changed: true } }];
+      }
+      if (request.args?.[1] === "scroll_position") {
+        domOperations.push("scroll_position");
+        return [{ frameId: 0, documentId: document, result: { scroll_x: scrollX, scroll_y: scrollY } }];
+      }
+      if (request.args?.[1] === "scroll_to_top") {
+        domOperations.push("scroll_to_top");
+        assert.ok(Math.abs(scrollX - request.args[2].start_x) <= 1);
+        assert.ok(Math.abs(scrollY - request.args[2].start_y) <= 1);
+        scrollY = 0;
+        return [{ frameId: 0, documentId: document, result: { scroll_x: scrollX, scroll_y: scrollY } }];
       }
       if (request.args?.[1] === "resolve_link") {
         return [{ frameId: 0, documentId: document, result: { url: "https://example.com/deadlines" } }];
@@ -104,8 +222,8 @@ async function browser() {
       return [{ frameId: 0, documentId: document, result: { url: tab.url, origin: new URL(tab.url).origin } }];
     } },
   };
-  vm.runInNewContext(source, { chrome, URL, Date, TextEncoder, setTimeout, clearTimeout });
-  await listeners.clicked(tab);
+  vm.runInNewContext(source, { chrome, URL, Date, TextEncoder, performance, setTimeout, clearTimeout });
+  if (pair) await listeners.clicked(tab);
   function waitFor(id, operation = "result") {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { waiters.delete(`${id}:${operation}`); reject(Error("Browser reply timed out")); }, 2000);
@@ -127,7 +245,19 @@ async function browser() {
   return {
     get mutations() { return mutations; }, get referenceReads() { return referenceReads; }, get discoveryReads() { return discoveryReads; }, get textChanges() { return textChanges; }, get selectChanges() { return selectChanges; }, get linkClicks() { return linkClicks; }, get domOperations() { return domOperations; }, referencePayloads, replies, start,
     get activationClicks() { return activationClicks; },
+    get createdTabCount() { return createdTabCount; },
+    get createdWindowCount() { return createdWindowCount; },
+    get tabCreateCalls() { return tabCreateCalls; },
+    invalidateCreatedWindow() { invalidCreatedWindow = true; },
+    setReadbackWindow(value) { readbackWindowOverride = value; },
+    setCreatedAddress(value) { createdAddressOverride = value; },
+    setReadbackAddress(value) { readbackAddressOverride = value; },
     setActiveTab(id) { activeTabId = id; },
+    setZoom(factor) { zoomFactor = factor; },
+    setMuted(value) { muted = value; },
+    setFullscreen(value) { fullscreen = value; },
+    setScrollPosition(x, y) { scrollX = x; scrollY = y; },
+    get scrollY() { return scrollY; },
     setSearchDestination(url) { searchDestination = url; },
     holdIdentity() { return barrier(value => { nextIdentity = value; }); },
     holdReference() { return barrier(value => { nextReference = value; }); },
@@ -141,11 +271,148 @@ async function browser() {
     },
   };
 }
-function grant(id = "one-use") {
+function grant(id = "one-use", operations = ["network", "control"]) {
   return { id, domain: "browser", policy_version: 2, remaining_uses: 0, revoked: false,
     expires_at: new Date(Date.now() + 5000).toISOString(),
-    resource: { kind: "browser_origin", origin: "https://example.com" }, operations: ["network", "control"] };
+    resource: { kind: "browser_origin", origin: "https://example.com" }, operations };
 }
+function browserOpenGrant(url, id = "browser-open-once") {
+  return { id, domain: "browser", policy_version: 2, remaining_uses: 0, revoked: false,
+    expires_at: new Date(Date.now() + 5000).toISOString(),
+    resource: { kind: "browser_origin", origin: url.startsWith("chrome://") ? url : new URL(url).origin },
+    operations: url.startsWith("chrome://") ? ["control"] : ["control", "network"] };
+}
+
+test("approved new-tab open creates once and verifies the exact Chrome tab without reading an existing page", async () => {
+  const b = await browser({ pair: false });
+  const url = "https://www.google.com/search?q=YouTube";
+  const payload = { action: { type: "open_browser_tab", application: "com.google.Chrome", url },
+    capability: browserOpenGrant(url) };
+  const opened = await b.request("execute", payload);
+  assert.equal(opened.success, true, opened.error);
+  assert.equal(opened.effect_state, "dispatched");
+  assert.equal(b.createdTabCount, 1);
+  assert.equal(b.referenceReads, 0);
+  assert.equal(b.mutations, 0);
+  const observed = await b.request("observe_open_tab", { binding_id: opened.data.binding_id, url });
+  assert.equal(observed.success, true, observed.error);
+  assert.equal(observed.data.url, url);
+  assert.equal(observed.data.new_tab, true);
+  assert.equal(observed.data.tab_id, 21);
+  assert.equal(b.createdTabCount, 1);
+  assert.equal((await b.request("observe_open_tab", { binding_id: opened.data.binding_id, url })).success, false);
+  assert.equal(b.createdTabCount, 1);
+});
+
+test("only fixed local Chrome utility pages open without network authority", async () => {
+  for (const url of ["chrome://newtab/", "chrome://history/", "chrome://downloads/", "chrome://bookmarks/"]) {
+    const b = await browser({ pair: false });
+    const opened = await b.request("execute", {
+      action: { type: "open_browser_tab", application: "com.google.Chrome", url },
+      capability: browserOpenGrant(url),
+    });
+    assert.equal(opened.success, true, opened.error);
+    assert.equal(opened.effect_state, "dispatched");
+    const observed = await b.request("observe_open_tab", { binding_id: opened.data.binding_id, url });
+    assert.equal(observed.success, true, observed.error);
+    assert.equal(observed.data.url, url);
+    assert.equal(b.referenceReads, 0);
+  }
+  const b = await browser({ pair: false });
+  const denied = await b.request("execute", {
+    action: { type: "open_browser_tab", application: "com.google.Chrome", url: "chrome://settings/" },
+    capability: browserOpenGrant("chrome://settings/"),
+  });
+  assert.equal(denied.success, false);
+  assert.equal(denied.effect_state, "not_dispatched");
+  assert.equal(b.createdTabCount, 0);
+});
+
+test("a requested new Chrome window is created once and its own window and tab are verified", async () => {
+  const b = await browser({ pair: false });
+  const url = "https://www.youtube.com/";
+  const opened = await b.request("execute", {
+    action: { type: "open_browser_tab", application: "com.google.Chrome", url, new_window: true },
+    capability: browserOpenGrant(url),
+  });
+  assert.equal(opened.success, true, opened.error);
+  assert.equal(opened.effect_state, "dispatched");
+  const readback = await b.request("observe_open_tab", { binding_id: opened.data.binding_id, url, new_window: true });
+  assert.equal(readback.success, true, readback.error);
+  assert.equal(readback.data.new_window, true);
+  assert.equal(readback.data.window_id, 101);
+  assert.equal(readback.data.tab_id, 21);
+  assert.equal(b.createdWindowCount, 1);
+  assert.equal(b.tabCreateCalls, 0, "window creation never falls back to a new tab");
+  assert.equal(b.referenceReads, 0);
+  assert.equal(b.mutations, 0);
+});
+
+test("window placement cannot be weakened and a moved tab cannot verify the new window", async () => {
+  const url = "https://www.youtube.com/";
+  for (const mode of ["missing_window", "moved_tab", "weakened_placement"]) {
+    const b = await browser({ pair: false });
+    if (mode === "missing_window") b.invalidateCreatedWindow();
+    const opened = await b.request("execute", {
+      action: { type: "open_browser_tab", application: "com.google.Chrome", url, new_window: true },
+      capability: browserOpenGrant(url),
+    });
+    if (mode === "missing_window") {
+      assert.equal(opened.success, false);
+      assert.equal(opened.effect_state, "dispatched");
+    } else {
+      assert.equal(opened.success, true, opened.error);
+      if (mode === "moved_tab") b.setReadbackWindow(999);
+      const observed = await b.request("observe_open_tab", {
+        binding_id: opened.data.binding_id, url, new_window: mode !== "weakened_placement",
+      });
+      assert.equal(observed.success, false);
+    }
+    assert.equal(b.createdWindowCount, 1);
+    assert.equal(b.tabCreateCalls, 0);
+  }
+  const malformed = await browser({ pair: false });
+  const denied = await malformed.request("execute", {
+    action: { type: "open_browser_tab", application: "com.google.Chrome", url, new_window: "true" },
+    capability: browserOpenGrant(url),
+  });
+  assert.equal(denied.effect_state, "not_dispatched");
+  assert.equal(malformed.createdWindowCount, 0);
+});
+
+test("unsafe or mismatched approved destinations fail closed and are never retried", async () => {
+  const url = "https://www.google.com/search?q=YouTube";
+  for (const action of [
+    { type: "open_browser_tab", application: "com.apple.Safari", url },
+    { type: "open_browser_tab", application: "com.google.Chrome", url: "http://127.0.0.1/" },
+  ]) {
+    const b = await browser();
+    const result = await b.request("execute", { action, capability: browserOpenGrant(url, `reject-${action.application}-${action.url}`) });
+    assert.equal(result.success, false);
+    assert.equal(result.effect_state, "not_dispatched");
+    assert.equal(b.createdTabCount, 0);
+  }
+  const createdWrong = await browser();
+  createdWrong.setCreatedAddress("https://www.google.com/search?q=other");
+  const rejectedAfterDispatch = await createdWrong.request("execute", {
+    action: { type: "open_browser_tab", application: "com.google.Chrome", url },
+    capability: browserOpenGrant(url, randomUUID()),
+  });
+  assert.equal(rejectedAfterDispatch.success, false);
+  assert.equal(rejectedAfterDispatch.effect_state, "dispatched");
+  assert.equal(createdWrong.createdTabCount, 1);
+
+  const changedAfterCreation = await browser();
+  changedAfterCreation.setReadbackAddress("https://www.google.com/search?q=other");
+  const opened = await changedAfterCreation.request("execute", {
+    action: { type: "open_browser_tab", application: "com.google.Chrome", url },
+    capability: browserOpenGrant(url, randomUUID()),
+  });
+  assert.equal(opened.success, true, opened.error);
+  const failedReadback = await changedAfterCreation.request("observe_open_tab", { binding_id: opened.data.binding_id, url });
+  assert.equal(failedReadback.success, false);
+  assert.equal(changedAfterCreation.createdTabCount, 1);
+});
 function textGrant(id = "text-one-use") {
   return { ...grant(id), operations: ["observe", "control", "network"] };
 }
@@ -306,7 +573,7 @@ function runPageReference(elements, selectedText = "selected") {
   };
   const event = { addListener() {} };
   const context = {
-    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    chrome: pageOperationChrome(event),
     document,
     location: { origin: "https://example.com", href: "https://example.com/article" },
     NodeFilter: { SHOW_TEXT: 4 },
@@ -370,7 +637,7 @@ function pageGuidance() {
   }
   const event = { addListener() {} };
   const context = {
-    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    chrome: pageOperationChrome(event),
     window, document, location: { origin: "https://example.com", href: "https://example.com/editor" },
     crypto: webcrypto,
     MouseEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
@@ -444,7 +711,7 @@ async function runPageDiscovery(elements) {
   };
   const event = { addListener() {} };
   const context = {
-    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    chrome: pageOperationChrome(event),
     document,
     location: { origin: "https://example.com", href: "https://example.com/app" },
     NodeFilter: { SHOW_TEXT: 4, SHOW_ELEMENT: 1 },
@@ -490,7 +757,7 @@ async function runPageField({ type = "text", role, tag = "INPUT", form, name, au
   class Event { constructor(type, options) { this.type = type; Object.assign(this, options); } }
   const event = { addListener() {} };
   const context = {
-    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    chrome: pageOperationChrome(event),
     document: { querySelectorAll() { return Array.from({ length: duplicates }, () => element); } },
     location: { origin: "https://example.com", href: "https://example.com/app" },
     HTMLInputElement, HTMLTextAreaElement, InputEvent, Event, URL, TextEncoder, Uint8Array, crypto: webcrypto,
@@ -520,7 +787,7 @@ async function runPageSelect({ label = "Country", options = [
   };
   const event = { addListener() {} };
   const context = {
-    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    chrome: pageOperationChrome(event),
     document: { querySelectorAll() { return [select]; } },
     location: { origin: "https://example.com", href: "https://example.com/form" },
     Event, TextEncoder, Uint8Array, crypto: webcrypto,
@@ -547,7 +814,7 @@ async function runPageLink({ label = "Application deadline", href = "https://exa
   };
   const event = { addListener() {} };
   const context = {
-    chrome: { tabs: { onUpdated: event, onRemoved: event }, action: { onClicked: event }, runtime: {} },
+    chrome: pageOperationChrome(event),
     document: { querySelectorAll() { return Array.from({ length: duplicates }, () => anchor); } },
     location: { origin: "https://example.com", href: "https://example.com/start" },
     Event, URL, TextEncoder, Uint8Array, crypto: webcrypto,
@@ -846,6 +1113,115 @@ test("link preparation and follow bind the visible link destination and verify t
   });
   assert.equal(replay.success, false);
   assert.equal(b.linkClicks, 1);
+});
+
+test("paired browser tab controls dispatch only from prepared state and read the state back", async () => {
+  for (const [operation, options, expected] of [
+    ["zoom_in", { initialZoom: 1, defaultZoom: 1 }, { kind: "zoom", factor: 1.1, default_factor: 1 }],
+    ["zoom_in", { initialZoom: 1.1, defaultZoom: 1.25 }, { kind: "zoom", factor: 1.25, default_factor: 1.25 }],
+    ["reset_zoom", { initialZoom: 1.5, defaultZoom: 1 }, { kind: "zoom", factor: 1, default_factor: 1 }],
+    ["mute", { initialMuted: false }, { kind: "muted", muted: true }],
+    ["unmute", { initialMuted: true }, { kind: "muted", muted: false }],
+    ["enter_fullscreen", { initialFullscreen: false }, { kind: "fullscreen", fullscreen: true }],
+    ["exit_fullscreen", { initialFullscreen: true }, { kind: "fullscreen", fullscreen: false }],
+    ["scroll_to_top", { initialScrollX: 12, initialScrollY: 1200 }, { kind: "scroll_position", scroll_x: 12, scroll_y: 0 }],
+  ]) {
+    const b = await browser(options);
+    const target = (await b.request("binding")).data;
+    const prepared = await b.request("prepare_tab_control", { browser_target: target, operation });
+    assert.equal(prepared.success, true, `${operation}: ${prepared.error}`);
+    const dispatched = await b.request("execute", {
+      action: { type: "browser_tab_control", operation },
+      capability: grant(`tab-control-${operation}`, ["observe", "control"]),
+      browser_target: target,
+      browser_tab_control_before: prepared.data.state,
+    });
+    assert.equal(dispatched.success, true, `${operation}: ${dispatched.error}`);
+    assert.equal(dispatched.effect_state, "dispatched");
+    const readback = await b.request("tab_control_readback", { browser_target: target, operation });
+    assert.equal(readback.success, true, `${operation}: ${readback.error}`);
+    assert.equal(JSON.stringify(readback.data.state), JSON.stringify(expected), operation);
+    if (operation === "scroll_to_top") {
+      assert.equal(b.scrollY, 0);
+      assert.equal(b.domOperations.filter(value => value === "scroll_to_top").length, 1);
+    }
+  }
+});
+
+test("reload and history controls use tab metadata, verify a navigation, and unpair after an origin change", async () => {
+  for (const [operation, options, shouldRemainPaired] of [
+    ["reload", {}, true],
+    ["go_back", { historyBackUrl: "https://example.com/previous" }, true],
+    ["go_forward", { historyForwardUrl: "https://other.example/next" }, false],
+  ]) {
+    const b = await browser(options);
+    const target = (await b.request("binding")).data;
+    const prepared = await b.request("prepare_tab_control", { browser_target: target, operation });
+    assert.equal(prepared.success, true, `${operation}: ${prepared.error}`);
+    assert.deepEqual(JSON.parse(JSON.stringify(prepared.data.state)), {
+      kind: "navigation", navigation_generation: target.navigation_generation,
+    });
+    const dispatched = await b.request("execute", {
+      action: { type: "browser_tab_control", operation },
+      capability: grant(`navigation-${operation}`, ["observe", "control"]),
+      browser_target: target,
+      browser_tab_control_before: prepared.data.state,
+    });
+    assert.equal(dispatched.success, true, `${operation}: ${dispatched.error}`);
+    assert.equal(dispatched.effect_state, "dispatched");
+    const readback = await b.request("tab_navigation_readback", {
+      browser_target: target,
+      operation,
+      minimum_navigation_generation: prepared.data.expected_state.navigation_generation,
+    });
+    assert.equal(readback.success, true, `${operation}: ${readback.error}`);
+    assert.ok(readback.data.state.navigation_generation >= prepared.data.expected_state.navigation_generation);
+    assert.equal(b.referenceReads, 0, "navigation verification reads tab metadata only");
+    if (shouldRemainPaired) {
+      const current = await b.request("binding");
+      assert.equal(current.success, true, `${operation}: same-origin reload should preserve pairing`);
+      assert.ok(current.data.navigation_generation > target.navigation_generation);
+    } else {
+      const unpaired = await b.request("binding");
+      assert.equal(unpaired.success, false, "cross-origin history navigation clears the page pairing");
+    }
+  }
+});
+
+test("a changed browser tab-control precondition is rejected before dispatch", async () => {
+  const b = await browser();
+  const target = (await b.request("binding")).data;
+  const prepared = await b.request("prepare_tab_control", { browser_target: target, operation: "mute" });
+  assert.equal(prepared.success, true, prepared.error);
+  b.setMuted(true);
+  const rejected = await b.request("execute", {
+    action: { type: "browser_tab_control", operation: "mute" },
+    capability: grant("stale-tab-control", ["observe", "control"]),
+    browser_target: target,
+    browser_tab_control_before: prepared.data.state,
+  });
+  assert.equal(rejected.success, false);
+  assert.equal(rejected.effect_state, "not_dispatched");
+  assert.equal(b.mutations, 0);
+
+  const scrolling = await browser({ initialScrollY: 500 });
+  const scrollTarget = (await scrolling.request("binding")).data;
+  const scrollPrepared = await scrolling.request("prepare_tab_control", {
+    browser_target: scrollTarget,
+    operation: "scroll_to_top",
+  });
+  assert.equal(scrollPrepared.success, true, scrollPrepared.error);
+  scrolling.setScrollPosition(0, 700);
+  const staleScroll = await scrolling.request("execute", {
+    action: { type: "browser_tab_control", operation: "scroll_to_top" },
+    capability: grant("stale-scroll-control", ["observe", "control"]),
+    browser_target: scrollTarget,
+    browser_tab_control_before: scrollPrepared.data.state,
+  });
+  assert.equal(staleScroll.success, false);
+  assert.equal(staleScroll.effect_state, "not_dispatched");
+  assert.equal(scrolling.scrollY, 700);
+  assert.equal(scrolling.domOperations.filter(value => value === "scroll_to_top").length, 0);
 });
 
 test("unsupported operations, other origins, expired and revoked grants do not dispatch", async () => {

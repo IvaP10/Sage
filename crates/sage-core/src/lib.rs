@@ -15,6 +15,7 @@ pub mod contracts;
 pub mod decisions;
 #[cfg(debug_assertions)]
 pub mod development_profile;
+pub mod direct_answers;
 pub mod document_cache;
 pub mod document_worker_process;
 pub mod domain;

@@ -64,8 +64,9 @@ impl ApplicationTarget {
         target.validate()?;
         let action_matches = match &proposal.action {
             crate::domain::Action::OpenApplication { application }
-            | crate::domain::Action::InspectApplication { application }
+            | crate::domain::Action::OpenUserFolder { application, .. }
             | crate::domain::Action::OpenBrowserTab { application, .. }
+            | crate::domain::Action::InspectApplication { application }
             | crate::domain::Action::SetApplicationControl { application, .. }
             | crate::domain::Action::ActivateApplicationControl { application, .. }
             | crate::domain::Action::SetApplicationToggle { application, .. }

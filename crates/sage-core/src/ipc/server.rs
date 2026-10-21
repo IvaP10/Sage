@@ -33,7 +33,7 @@ const SAGE_PEER_PAIRING_FEATURE: &str = "sage_peer_pairing_v1";
 const MODEL_CONFIGURATION_FEATURE: &str = "model_configuration_v1";
 const SETUP_CHECKS_FEATURE: &str = "setup_checks_v1";
 const SETUP_CANCELLATION_FEATURE: &str = "setup_checks_v2";
-const BROWSER_TAB_OPENING_FEATURE: &str = "browser_tab_opening_v1";
+const BROWSER_TAB_OPENING_FEATURE: &str = "browser_tab_opening_v2";
 const NATIVE_READINESS_FEATURE: &str = "native_readiness_v1";
 const APPLICATION_INSPECTION_FEATURE: &str = "application_inspection_v1";
 
@@ -104,6 +104,26 @@ fn requires_native_file_stream_feature(operation: &str) -> bool {
     matches!(operation, "run_stream_procedure" | "run_file_stream_copy")
 }
 
+fn unavailable_intent_detail(
+    intent: &crate::intent::CompiledIntent,
+    browser_tab_opening_available: bool,
+) -> &'static str {
+    if !browser_tab_opening_available
+        && intent
+            .steps
+            .iter()
+            .any(|step| matches!(step.action, crate::domain::Action::OpenBrowserTab { .. }))
+    {
+        if intent.direct_browser_launch().is_some() {
+            "Chrome will open first. Its Sage companion must connect before the URL can be sent."
+        } else {
+            "The Sage Chrome companion is not connected with verified new-tab support. No URL will be sent."
+        }
+    } else {
+        "A required action is unavailable on this device or its native connection is offline."
+    }
+}
+
 fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<String> {
     let mut negotiated = Vec::new();
     // The exact package identity participates in the authenticated feature
@@ -127,7 +147,7 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
     {
         negotiated.push(SETUP_CANCELLATION_FEATURE.to_owned());
     }
-    if client_kind == wire::ClientKind::Macos as i32
+    if client_kind == wire::ClientKind::Browser as i32
         && cfg!(target_os = "macos")
         && client_features
             .iter()
@@ -289,7 +309,7 @@ fn runtime_build_negotiation_accepts_only_this_exact_native_package() {
     let expected = runtime_build_feature();
     let native = wire::ClientKind::Macos as i32;
     assert_eq!(
-        negotiate_features(native, &[expected.clone()]),
+        negotiate_features(native, std::slice::from_ref(&expected)),
         if cfg!(target_os = "macos") {
             vec![expected.clone()]
         } else {
@@ -815,12 +835,6 @@ pub(super) async fn prepare_preview(
     let Some(wire::core_event::Event::IntentPreview(preview)) = &mut event.event else {
         return None;
     };
-    let can_suggest = !input.voice_input
-        && preview.status != "unavailable"
-        && crate::context::should_capture_live_reference(&input.text, false, false);
-    if !matches!(preview.status.as_str(), "ready" | "preparing") && !can_suggest {
-        return None;
-    }
     let scopes = input
         .folder_roots
         .iter()
@@ -830,6 +844,21 @@ pub(super) async fn prepare_preview(
         })
         .collect::<Vec<_>>();
     let intent = crate::intent::preparation(&input.text, &scopes);
+    let is_browser_intent = intent.as_ref().is_some_and(|intent| {
+        intent
+            .steps
+            .iter()
+            .any(|step| matches!(step.action, crate::domain::Action::OpenBrowserTab { .. }))
+    });
+    let can_suggest = !input.voice_input
+        && preview.status != "unavailable"
+        && crate::context::should_capture_live_reference(&input.text, false, false);
+    if !matches!(preview.status.as_str(), "ready" | "preparing")
+        && !can_suggest
+        && !is_browser_intent
+    {
+        return None;
+    }
     let prediction = async {
         if !can_suggest {
             return None;
@@ -904,45 +933,78 @@ pub(super) async fn prepare_preview(
         Ok(Ok(0)) if preview.routine_suggestions.is_empty() => return None,
         Ok(Ok(0)) => {}
         Ok(Ok(count)) => {
-            preview.status = "prepared".into();
             let located = if count == 1 {
                 "The app is located.".into()
             } else {
                 format!("{count} apps are located.")
             };
-            preview.detail = if preview.compiled_locally {
-                format!(
-                    "{located} Send when ready. Access and app identity are checked before opening."
-                )
+            let requires_browser_tab_verification = intent
+                .steps
+                .iter()
+                .any(|step| matches!(step.action, crate::domain::Action::OpenBrowserTab { .. }));
+            let browser_ready = if requires_browser_tab_verification {
+                match timeout(Duration::from_secs(2), core.current_availability()).await {
+                    Ok(availability) => Some(availability.browser_tab_opening),
+                    Err(_) => None,
+                }
             } else {
-                format!("{located} Finish your request and send when ready. Nothing has opened.")
+                Some(true)
             };
-            #[cfg(target_os = "macos")]
-            if input.voice_input
-                && count == 1
-                && let Some((prefix_intent, prefix)) =
-                    crate::intent::streamed_action_prefix(&input.text, &scopes)
-                && matches!(
-                    prefix_intent.steps.first().map(|step| &step.action),
-                    Some(crate::domain::Action::OpenApplication { .. })
-                )
-                && prefix_intent.steps.first().map(|step| &step.action)
-                    == intent.steps.first().map(|step| &step.action)
-            {
-                preview.streamed_prefix = prefix.clone();
-                preview.detail = format!(
-                    "{located} Sage can request approval for “{prefix}” while you finish speaking. The app will open only after you approve."
-                );
+            match browser_ready {
+                Some(false) => {
+                    preview.status = "unavailable".into();
+                    preview.detail = unavailable_intent_detail(&intent, false).into();
+                }
+                None => {
+                    preview.status = "preparing".into();
+                    preview.detail = "Sage could not confirm browser verification readiness. No URL has been sent; send again to retry the readiness check.".into();
+                }
+                Some(true) => {
+                    preview.status = "prepared".into();
+                    preview.detail = if preview.compiled_locally {
+                        format!(
+                            "{located} Send when ready. Access and app identity are checked before opening."
+                        )
+                    } else {
+                        format!(
+                            "{located} Finish your request and send when ready. Nothing has opened."
+                        )
+                    };
+                    #[cfg(target_os = "macos")]
+                    if input.voice_input
+                        && count == 1
+                        && let Some((prefix_intent, prefix)) =
+                            crate::intent::streamed_action_prefix(&input.text, &scopes)
+                        && matches!(
+                            prefix_intent.steps.first().map(|step| &step.action),
+                            Some(crate::domain::Action::OpenApplication { .. })
+                        )
+                        && prefix_intent.steps.first().map(|step| &step.action)
+                            == intent.steps.first().map(|step| &step.action)
+                    {
+                        preview.streamed_prefix = prefix.clone();
+                        preview.detail = format!(
+                            "{located} Sage can request approval for “{prefix}” while you finish speaking. The app will open only after you approve."
+                        );
+                    }
+                }
             }
         }
         Err(_) | Ok(Err(CoreError::Busy(_) | CoreError::Timeout(_))) => {
             preview.status = "preparing".into();
-            preview.detail =
-                "App preparation did not finish. You can send your request to retry.".into();
+            preview.detail = if is_browser_intent {
+                "Sage could not confirm Chrome and tab-verification readiness. No URL has been sent; send again to retry.".into()
+            } else {
+                "App preparation did not finish. You can send your request to retry.".into()
+            };
         }
         Ok(Err(_)) => {
             preview.status = "unavailable".into();
-            preview.detail = "An app could not be located or verified. Check that it is installed and connected, then send to retry.".into();
+            preview.detail = if is_browser_intent {
+                "Sage could not prepare Chrome for a verified new tab. No URL was sent. Check that Chrome is installed and the native client is connected, then retry.".into()
+            } else {
+                "An app could not be located or verified. Check that it is installed and connected, then send to retry.".into()
+            };
         }
     }
     event.event_id = Uuid::new_v4().to_string();
@@ -1321,7 +1383,11 @@ pub(super) async fn handle_command(
             };
             if prepared_intent.as_ref().is_some_and(|intent| {
                 intent.steps.iter().any(|step| {
-                    matches!(step.action, crate::domain::Action::OpenApplication { .. })
+                    matches!(
+                        step.action,
+                        crate::domain::Action::OpenApplication { .. }
+                            | crate::domain::Action::OpenUserFolder { .. }
+                    )
                 })
             }) {
                 status = "preparing";
@@ -1331,7 +1397,16 @@ pub(super) async fn handle_command(
                 && !core.intent_available(compiled).await
             {
                 status = "unavailable";
-                detail = "A required action is unavailable on this device or its native connection is offline.".into();
+                let requires_browser_open = compiled.steps.iter().any(|step| {
+                    matches!(step.action, crate::domain::Action::OpenBrowserTab { .. })
+                });
+                let browser_tab_opening_available = !requires_browser_open
+                    || (core.adapters.available("browser").await
+                        && core
+                            .adapters
+                            .supports_feature("browser", BROWSER_TAB_OPENING_FEATURE)
+                            .await);
+                detail = unavailable_intent_detail(compiled, browser_tab_opening_available).into();
             }
             if input.allow_interrupt
                 && let Some(reflex) = crate::intent::reflex(&input.text)
@@ -1782,6 +1857,7 @@ fn snapshot_event(snapshot: crate::events::StateSnapshot) -> wire::CoreEvent {
         occurred_at_unix_ms: Utc::now().timestamp_millis(),
         event: Some(wire::core_event::Event::StateSnapshot(
             wire::StateSnapshot {
+                browser_tab_opening_connected: snapshot.browser_tab_opening_connected,
                 tasks: snapshot.tasks.into_iter().map(task_to_wire).collect(),
                 pending_approvals: snapshot
                     .pending_approvals
@@ -2116,6 +2192,18 @@ fn task_to_wire(task: Task) -> wire::TaskUpdate {
         .map(|action| crate::intent::summary(&action.proposal.action))
         .unwrap_or_default();
     wire::TaskUpdate {
+        read_scope_roots: task
+            .contract
+            .as_ref()
+            .map(|contract| {
+                contract
+                    .resources
+                    .iter()
+                    .filter(|scope| scope.effects.contains(&crate::contracts::Effect::Read))
+                    .map(|scope| scope.root.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
         intent_revision,
         intent_change_summary,
         routine_summary: if task.compiled_routine.is_some() {
@@ -2265,6 +2353,185 @@ mod protocol_v2_tests {
     use super::*;
     use crate::{model::UnconfiguredModelProvider, secrets::SecretBytes};
 
+    #[test]
+    fn manual_retry_receives_original_read_folders_without_other_authority() {
+        use crate::contracts::{Effect, ResourceScope, RunContract};
+        use prost::Message;
+        use std::collections::BTreeSet;
+
+        let mut task = Task::new("Read sample.txt");
+        let mut contract = RunContract::local(task.id);
+        contract.resources = vec![
+            ResourceScope {
+                root: "/tmp/read-folder".into(),
+                effects: BTreeSet::from([Effect::Read]),
+            },
+            ResourceScope {
+                root: "/tmp/create-folder".into(),
+                effects: BTreeSet::from([Effect::Create]),
+            },
+            ResourceScope {
+                root: "/tmp/read-create-folder".into(),
+                effects: BTreeSet::from([Effect::Read, Effect::Create]),
+            },
+        ];
+        contract
+            .data_destinations
+            .insert("https://provider.example".into());
+        task.contract = Some(contract);
+        let update = task_to_wire(task);
+        let decoded = wire::TaskUpdate::decode(update.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            decoded.read_scope_roots,
+            ["/tmp/read-folder", "/tmp/read-create-folder"]
+        );
+        assert!(decoded.actions.is_empty());
+    }
+
+    #[test]
+    fn browser_search_preview_explains_missing_companion_without_claiming_dispatch() {
+        let intent = crate::intent::preparation("Open Chrome and search YouTube", &[]).unwrap();
+        assert_eq!(
+            unavailable_intent_detail(&intent, false),
+            "Chrome will open first. Its Sage companion must connect before the URL can be sent."
+        );
+        assert_eq!(
+            unavailable_intent_detail(&intent, true),
+            "A required action is unavailable on this device or its native connection is offline."
+        );
+    }
+
+    async fn browser_preview_for_accessibility(accessibility_allowed: bool) -> wire::IntentPreview {
+        use crate::{application_target::ApplicationTarget, execution::bridge::AdapterEndpoint};
+        use tokio::sync::mpsc;
+
+        let (_data, core) = crate::preparation::tests::core();
+        let session = Uuid::new_v4().to_string();
+        let (requests, mut receiver) = mpsc::channel(8);
+        let (cancellations, _cancelled) = mpsc::channel(8);
+        core.adapters
+            .register(
+                "native",
+                &session,
+                wire::ClientKind::Macos as i32,
+                AdapterEndpoint {
+                    requests,
+                    cancellations: Some(cancellations),
+                    terminate: tokio::sync::watch::channel(false).0,
+                },
+                &[NATIVE_READINESS_FEATURE.into()],
+            )
+            .await
+            .unwrap();
+        let browser_session = Uuid::new_v4().to_string();
+        let (browser_requests, _browser_receiver) = mpsc::channel(8);
+        core.adapters
+            .register(
+                "browser",
+                &browser_session,
+                wire::ClientKind::Browser as i32,
+                AdapterEndpoint {
+                    requests: browser_requests,
+                    cancellations: None,
+                    terminate: tokio::sync::watch::channel(false).0,
+                },
+                &[BROWSER_TAB_OPENING_FEATURE.into()],
+            )
+            .await
+            .unwrap();
+
+        let input = wire::UpdateIntent {
+            stream_id: Uuid::new_v4().to_string(),
+            revision: 1,
+            text: "Open Chrome and search YouTube".into(),
+            ..Default::default()
+        };
+        let event = wire::CoreEvent {
+            event_id: Uuid::new_v4().to_string(),
+            occurred_at_unix_ms: Utc::now().timestamp_millis(),
+            event: Some(wire::core_event::Event::IntentPreview(
+                wire::IntentPreview {
+                    status: "preparing".into(),
+                    compiled_locally: true,
+                    steps: vec!["Open Chrome and search YouTube".into()],
+                    ..Default::default()
+                },
+            )),
+        };
+        let preview_core = core.clone();
+        let preview_input = input.clone();
+        let pending =
+            tokio::spawn(
+                async move { prepare_preview(&preview_core, &preview_input, event).await },
+            );
+
+        let identity = timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .expect("application identity request");
+        assert_eq!(identity.operation, "application_identity");
+        let code_digests = vec!["ab".repeat(20)];
+        let target = ApplicationTarget {
+            platform: "macos".into(),
+            bundle_path: "/Applications/Google Chrome.app".into(),
+            identifier: "com.google.Chrome".into(),
+            code_digest: ApplicationTarget::code_set_digest(&code_digests),
+            code_digests,
+            signer: "Google LLC".into(),
+        };
+        core.adapters
+            .complete(
+                &session,
+                wire::AdapterResult {
+                    request_id: identity.request_id,
+                    success: true,
+                    json: "{}".into(),
+                    application_target: Some(target.to_wire()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let readiness = timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .expect("native readiness request");
+        assert_eq!(readiness.operation, "readiness");
+        core.adapters
+            .complete(
+                &session,
+                wire::AdapterResult {
+                    request_id: readiness.request_id,
+                    success: true,
+                    json: serde_json::json!({
+                        "accessibility_allowed": accessibility_allowed
+                    })
+                    .to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let event = pending.await.unwrap().expect("prepared preview event");
+        let Some(wire::core_event::Event::IntentPreview(preview)) = event.event else {
+            panic!("expected browser intent preview")
+        };
+        preview
+    }
+
+    #[tokio::test]
+    async fn browser_preview_uses_companion_without_accessibility_readiness() {
+        let without_accessibility = browser_preview_for_accessibility(false).await;
+        assert_eq!(without_accessibility.status, "prepared");
+        assert!(without_accessibility.detail.contains("Send when ready"));
+
+        let with_accessibility = browser_preview_for_accessibility(true).await;
+        assert_eq!(with_accessibility.status, "prepared");
+        assert!(with_accessibility.detail.contains("Send when ready"));
+    }
+
     #[tokio::test]
     async fn package_build_identity_survives_the_full_authenticated_handshake() {
         let data = tempfile::tempdir().unwrap();
@@ -2286,7 +2553,7 @@ mod protocol_v2_tests {
                 &mut client,
                 wire::ClientKind::Macos,
                 &[7; 32],
-                &[build.clone()],
+                std::slice::from_ref(&build),
             ),
         )
         .await
@@ -2503,6 +2770,23 @@ mod protocol_v2_tests {
             negotiate_features(wire::ClientKind::Macos as i32, &feature),
             if cfg!(target_os = "macos") {
                 vec![APPLICATION_TEXT_ENTRY_FEATURE.to_owned()]
+            } else {
+                Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn verified_browser_tab_creation_is_negotiated_only_from_the_browser_companion() {
+        let feature = vec![BROWSER_TAB_OPENING_FEATURE.to_owned()];
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Macos as i32, &feature),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Browser as i32, &feature),
+            if cfg!(target_os = "macos") {
+                feature
             } else {
                 Vec::new()
             }

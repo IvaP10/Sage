@@ -8,7 +8,7 @@ use chrono::Utc;
 use prost::Message;
 use sage_protocol::sage::ipc::v2 as wire;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
 
@@ -114,6 +114,7 @@ impl Drop for PendingGuard<'_> {
 
 pub struct AdapterBridge {
     sessions: Mutex<HashMap<String, Session>>,
+    session_changes: watch::Sender<()>,
     requests: SyncMutex<Requests>,
     store: crate::storage::LocalStore,
 }
@@ -122,6 +123,7 @@ impl AdapterBridge {
     pub fn new(store: crate::storage::LocalStore) -> Self {
         Self {
             sessions: Default::default(),
+            session_changes: watch::channel(()).0,
             requests: Default::default(),
             store,
         }
@@ -164,6 +166,7 @@ impl AdapterBridge {
                 features: negotiated_features.iter().cloned().collect(),
             },
         );
+        self.session_changes.send_replace(());
         Ok(())
     }
 
@@ -172,6 +175,7 @@ impl AdapterBridge {
             .lock()
             .await
             .retain(|_, value| value.id != session);
+        self.session_changes.send_replace(());
         let mut requests = self.requests.lock().expect("adapter request lock poisoned");
         requests
             .pending
@@ -364,6 +368,28 @@ impl AdapterBridge {
             })
     }
 
+    pub(crate) async fn wait_for_feature(
+        &self,
+        domain: &str,
+        feature: &str,
+        maximum_wait: Duration,
+    ) -> bool {
+        let mut changes = self.session_changes.subscribe();
+        timeout(maximum_wait, async {
+            loop {
+                if self.supports_feature(domain, feature).await {
+                    return;
+                }
+                if changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_ok()
+            && self.supports_feature(domain, feature).await
+    }
+
     pub async fn request(
         &self,
         domain: &str,
@@ -417,7 +443,7 @@ impl AdapterBridge {
                 session.features.contains("application_text_entry_v1"),
                 session.features.contains("application_activation_v1"),
                 session.features.contains("application_toggle_v1"),
-                session.features.contains("browser_tab_opening_v1"),
+                session.features.contains("browser_tab_opening_v2"),
                 session.features.contains("application_inspection_v1"),
             )
         };
@@ -430,13 +456,13 @@ impl AdapterBridge {
                 "The native adapter did not negotiate application_inspection_v1".into(),
             ));
         }
-        if domain == "native"
-            && (operation == "observe_browser_tab"
-                || (operation == "execute" && payload["action"]["type"] == "open_browser_tab"))
+        if domain == "browser"
+            && operation == "execute"
+            && payload["action"]["type"] == "open_browser_tab"
             && !supports_browser_tab
         {
             return Err(CoreError::ExecutorUnavailable(
-                "The native adapter did not negotiate browser_tab_opening_v1".into(),
+                "The Chrome companion did not negotiate verified new-tab support".into(),
             ));
         }
         if domain == "native"
@@ -529,7 +555,11 @@ impl AdapterBridge {
         if let Some(target) = &browser_target {
             target.validate()?;
         }
-        if domain == "browser" && operation == "execute" && browser_target.is_none() {
+        if domain == "browser"
+            && operation == "execute"
+            && payload["action"]["type"] != "open_browser_tab"
+            && browser_target.is_none()
+        {
             return Err(CoreError::CapabilityRejected(
                 "Missing prepared browser target".into(),
             ));
@@ -551,7 +581,6 @@ impl AdapterBridge {
             && matches!(
                 operation,
                 "execute"
-                    | "observe_browser_tab"
                     | "observe_application"
                     | "observe_application_control"
                     | "prepare_application_text_entry"
@@ -655,7 +684,6 @@ impl AdapterBridge {
                 && matches!(
                     operation,
                     "application_identity"
-                        | "observe_browser_tab"
                         | "observe_application"
                         | "observe_application_control"
                         | "prepare_application_text_entry"
@@ -1009,6 +1037,14 @@ impl PlatformController for AdapterBridge {
             }
         }
         let data = self.request("native", "execute", payload).await?;
+        if let Action::OpenUserFolder { folder, .. } = &proposal.action {
+            let expected_folder = format!("{folder:?}").to_ascii_lowercase();
+            if data["folder_opened"] != true || data["folder"] != expected_folder {
+                return Err(CoreError::VerificationFailed(
+                    "Finder did not confirm opening the requested standard folder".into(),
+                ));
+            }
+        }
         if matches!(proposal.action, Action::InspectApplication { .. }) {
             let observation = &data["observation"];
             if observation["active_application"] != target.identifier
@@ -1064,16 +1100,37 @@ impl Executor for BrowserExecutor {
                 "Browser worker session changed".into(),
             ));
         }
-        let target: crate::browser_target::BrowserTarget =
-            serde_json::from_str(action.proposal.metadata.get("browser_target").ok_or_else(
-                || CoreError::CapabilityRejected("Browser target was not prepared".into()),
-            )?)?;
-        target.validate()?;
-        let mut payload = json!({
-            "action": action.proposal.action,
-            "capability": capability,
-            "browser_target": target,
-        });
+        let is_tab_open = matches!(action.proposal.action, Action::OpenBrowserTab { .. });
+        if is_tab_open
+            && action.proposal.metadata.get("browser_open_session")
+                != self.0.session_id("browser").await.as_ref()
+        {
+            return Err(CoreError::CapabilityRejected(
+                "Chrome companion session changed during approval".into(),
+            ));
+        }
+        if is_tab_open
+            && action.proposal.metadata.get("browser_open_native_session")
+                != self.0.session_id("native").await.as_ref()
+        {
+            return Err(CoreError::CapabilityRejected(
+                "Native signed-application session changed during approval".into(),
+            ));
+        }
+        let mut payload = if is_tab_open {
+            json!({"action":action.proposal.action,"capability":capability})
+        } else {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(action.proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::CapabilityRejected("Browser target was not prepared".into()),
+                )?)?;
+            target.validate()?;
+            json!({
+                "action": action.proposal.action,
+                "capability": capability,
+                "browser_target": target,
+            })
+        };
         if let Some(url) = action.proposal.metadata.get("browser_link_url") {
             payload["browser_link_url"] = json!(url);
         }
@@ -1083,6 +1140,9 @@ impl Executor for BrowserExecutor {
         }
         if let Some(start_y) = action.proposal.metadata.get("browser_scroll_start_y") {
             payload["browser_scroll_start_y"] = json!(start_y);
+        }
+        if let Some(before) = action.proposal.metadata.get("browser_tab_control_before") {
+            payload["browser_tab_control_before"] = serde_json::from_str(before)?;
         }
         if matches!(
             action.proposal.action,
@@ -1149,7 +1209,10 @@ impl Observer for PlatformObserver {
                 }],
             });
         }
-        if let Action::OpenBrowserTab { url, .. } = &proposal.action {
+        if let Action::OpenBrowserTab {
+            url, new_window, ..
+        } = &proposal.action
+        {
             let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
             let binding_id = receipt.transient_data["binding_id"]
                 .as_str()
@@ -1157,24 +1220,42 @@ impl Observer for PlatformObserver {
                 .ok_or_else(|| {
                     CoreError::VerificationFailed("The browser opening receipt is missing".into())
                 })?;
-            let session = proposal
-                .metadata
-                .get("application_browser_session")
-                .ok_or_else(|| {
-                    CoreError::VerificationFailed("The native browser session is missing".into())
-                })?;
+            let browser_session =
+                proposal
+                    .metadata
+                    .get("browser_open_session")
+                    .ok_or_else(|| {
+                        CoreError::VerificationFailed(
+                            "The Chrome companion session is missing".into(),
+                        )
+                    })?;
             let value = self
                 .0
                 .request_in_session(
+                    "browser",
+                    browser_session,
+                    "observe_open_tab",
+                    json!({"binding_id":binding_id,"url":url,"new_window":new_window}),
+                )
+                .await?;
+            let native_session = proposal
+                .metadata
+                .get("browser_open_native_session")
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("The native identity session is missing".into())
+                })?;
+            let identity = self
+                .0
+                .request_in_session(
                     "native",
-                    session,
-                    "observe_browser_tab",
-                    json!({"application_target":target,"binding_id":binding_id,"url":url}),
+                    native_session,
+                    "observe_application",
+                    json!({"application_target":target}),
                 )
                 .await?;
             let observed: crate::application_target::ApplicationTarget =
-                serde_json::from_value(value["application_target"].clone())?;
-            let process_id = value["observed_process_id"]
+                serde_json::from_value(identity["application_target"].clone())?;
+            let process_id = identity["observed_process_id"]
                 .as_u64()
                 .and_then(|pid| u32::try_from(pid).ok())
                 .filter(|pid| *pid > 0)
@@ -1187,9 +1268,19 @@ impl Observer for PlatformObserver {
                     CoreError::VerificationFailed("The new tab address is missing".into())
                 })?
                 .to_owned();
+            let tab_id = value["tab_id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("Chrome omitted the created tab identity".into())
+                })?;
+            let observed_window_id = value["window_id"].as_u64().filter(|id| *id > 0);
             if observed != target
                 || value["binding_id"] != binding_id
                 || value["new_tab"] != true
+                || value["tab_id"] != tab_id
+                || value["new_window"] != *new_window
+                || (*new_window && observed_window_id.is_none())
                 || !crate::browser_launch::matches_destination(url, &observed_url)
             {
                 return Err(CoreError::VerificationFailed(
@@ -1204,7 +1295,8 @@ impl Observer for PlatformObserver {
                     "native_browser_tab",
                 ),
                 summary: format!(
-                    "Verified a new tab at {observed_url}; website rendering is separate"
+                    "Verified a new {} at {observed_url}; website rendering is separate",
+                    if *new_window { "Chrome window" } else { "tab" }
                 ),
                 evidence: vec![Evidence::OpenedBrowserTab {
                     target: observed,
@@ -1213,14 +1305,24 @@ impl Observer for PlatformObserver {
                     observed_url,
                     binding_id: binding_id.into(),
                     new_tab: true,
+                    new_window: *new_window,
+                    window_id: observed_window_id.unwrap_or(0),
                     dispatch_ms: receipt.transient_data["dispatch_ms"].as_u64().unwrap_or(0),
-                    navigation_verified_ms: value["navigation_verified_ms"].as_u64().unwrap_or(0),
+                    navigation_verified_ms: value["navigation_verified_ms"].as_u64().ok_or_else(
+                        || {
+                            CoreError::VerificationFailed(
+                                "Chrome omitted tab-address readback timing".into(),
+                            )
+                        },
+                    )?,
                 }],
             });
         }
         if matches!(
             proposal.action,
-            Action::OpenApplication { .. } | Action::InspectApplication { .. }
+            Action::OpenApplication { .. }
+                | Action::OpenUserFolder { .. }
+                | Action::InspectApplication { .. }
         ) {
             let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
             let value = self
@@ -1655,6 +1757,114 @@ impl Observer for PlatformObserver {
                     target: observed_target,
                     scroll_x,
                     scroll_y,
+                }],
+            });
+        }
+        if let ExpectedOutcome::BrowserTabControlled {
+            target,
+            operation,
+            after,
+            ..
+        } = &proposal.expected_outcome
+        {
+            if operation.is_navigation() {
+                let minimum_navigation_generation = match after {
+                    crate::domain::BrowserTabState::Navigation {
+                        navigation_generation,
+                    } => *navigation_generation,
+                    _ => {
+                        return Err(CoreError::VerificationFailed(
+                            "Browser navigation has no expected generation".into(),
+                        ));
+                    }
+                };
+                let value = self
+                    .0
+                    .request(
+                        "browser",
+                        "tab_navigation_readback",
+                        json!({
+                            "browser_target": target,
+                            "operation": operation,
+                            "minimum_navigation_generation": minimum_navigation_generation,
+                        }),
+                    )
+                    .await?;
+                let tab_id = value["tab_id"]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        CoreError::VerificationFailed(
+                            "Browser omitted the navigated tab identity".into(),
+                        )
+                    })?;
+                let window_id = value["window_id"]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        CoreError::VerificationFailed(
+                            "Browser omitted the navigated window identity".into(),
+                        )
+                    })?;
+                let state: crate::domain::BrowserTabState =
+                    serde_json::from_value(value["state"].clone()).map_err(|_| {
+                        CoreError::VerificationFailed(
+                            "Browser omitted its navigation generation".into(),
+                        )
+                    })?;
+                if tab_id != target.tab_id || window_id != target.window_id {
+                    return Err(CoreError::VerificationFailed(
+                        "Browser navigation readback belongs to another tab".into(),
+                    ));
+                }
+                return Ok(Observation {
+                    observed_at: Utc::now(),
+                    provenance: Provenance::external(
+                        ProvenanceSource::Browser,
+                        "paired_browser_tab_navigation_metadata",
+                    ),
+                    summary: "Verified a navigation generation for the requested Chrome tab using tab metadata only".into(),
+                    evidence: vec![Evidence::BrowserTabNavigation {
+                        tab_id,
+                        window_id,
+                        operation: *operation,
+                        state,
+                    }],
+                });
+            }
+            let value = self
+                .0
+                .request(
+                    "browser",
+                    "tab_control_readback",
+                    json!({"browser_target":target,"operation":operation}),
+                )
+                .await?;
+            let observed_target: crate::browser_target::BrowserTarget =
+                serde_json::from_value(value["browser_target"].clone())?;
+            observed_target.validate()?;
+            let state: crate::domain::BrowserTabState =
+                serde_json::from_value(value["state"].clone()).map_err(|_| {
+                    CoreError::VerificationFailed(
+                        "Browser omitted its tab-control state readback".into(),
+                    )
+                })?;
+            if observed_target != *target {
+                return Err(CoreError::VerificationFailed(
+                    "The paired browser tab changed before tab-control readback".into(),
+                ));
+            }
+            return Ok(Observation {
+                observed_at: Utc::now(),
+                provenance: Provenance::external(
+                    ProvenanceSource::Browser,
+                    "paired_browser_tab_control_state",
+                ),
+                summary: "Read the tab-control state from the same active paired browser tab"
+                    .into(),
+                evidence: vec![Evidence::BrowserTabState {
+                    target: observed_target,
+                    state,
                 }],
             });
         }

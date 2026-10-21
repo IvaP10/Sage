@@ -291,14 +291,17 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
         Action::DeleteFile { path } => ExpectedOutcome::Condition {
             condition: Condition::FileAbsent { path: path.clone() },
         },
-        Action::OpenApplication { .. } | Action::InspectApplication { .. } => {
-            ExpectedOutcome::SignedApplication {
-                target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
-            }
-        }
-        Action::OpenBrowserTab { url, .. } => ExpectedOutcome::OpenedBrowserTab {
+        Action::OpenApplication { .. }
+        | Action::OpenUserFolder { .. }
+        | Action::InspectApplication { .. } => ExpectedOutcome::SignedApplication {
+            target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+        },
+        Action::OpenBrowserTab {
+            url, new_window, ..
+        } => ExpectedOutcome::OpenedBrowserTab {
             target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
             url: url.clone(),
+            new_window: *new_window,
         },
         Action::SetApplicationControl {
             control_id, value, ..
@@ -508,6 +511,42 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
                 pixels: *pixels,
             }
         }
+        Action::BrowserTabControl { operation } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            let before: crate::domain::BrowserTabState = serde_json::from_str(
+                proposal
+                    .metadata
+                    .get("browser_tab_control_before")
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction("Prepared browser tab state is unavailable".into())
+                    })?,
+            )?;
+            let after: crate::domain::BrowserTabState = serde_json::from_str(
+                proposal
+                    .metadata
+                    .get("browser_tab_control_after")
+                    .ok_or_else(|| {
+                        CoreError::InvalidAction("Expected browser tab state is unavailable".into())
+                    })?,
+            )?;
+            if proposal.target_resource != target.origin
+                || operation.expected_state(&before).as_ref() != Some(&after)
+            {
+                return Err(CoreError::InvalidAction(
+                    "Browser tab-control preparation is stale or invalid".into(),
+                ));
+            }
+            ExpectedOutcome::BrowserTabControlled {
+                target,
+                operation: *operation,
+                before,
+                after,
+            }
+        }
         Action::NavigateUrl {
             url,
             new_tab: false,
@@ -545,13 +584,29 @@ impl Verifier {
                     && [page_sha256,snapshot_sha256].iter().all(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())))),
             ExpectedOutcome::BrowserInspected { target } => target.validate().is_ok() && observation.evidence.iter().any(|evidence|
                 matches!(evidence, Evidence::BrowserInspection { target: observed, snapshot_sha256 } if observed == target && crate::features::valid_lower_hex_digest(snapshot_sha256))),
+            ExpectedOutcome::BrowserTabControlled { target, operation, after, .. } => target.validate().is_ok() && observation.evidence.iter().any(|evidence| {
+                if operation.is_navigation() {
+                    matches!(evidence, Evidence::BrowserTabNavigation { tab_id, window_id, operation: observed_operation, state }
+                        if *tab_id == target.tab_id && *window_id == target.window_id
+                            && observed_operation == operation && browser_tab_state_matches(state, after))
+                } else {
+                    matches!(evidence, Evidence::BrowserTabState { target: observed, state }
+                        if observed == target && browser_tab_state_matches(state, after))
+                }
+            }),
             ExpectedOutcome::SignedApplication { target } => target.validate().is_ok() && observation.evidence.iter().any(
                 |evidence| matches!(evidence, Evidence::SignedApplication { target: observed, process_id } if observed == target && *process_id > 0)),
-            ExpectedOutcome::OpenedBrowserTab { target, url } => target.validate().is_ok() && observation.evidence.iter().any(
-                |evidence| matches!(evidence, Evidence::OpenedBrowserTab { target: observed, process_id, requested_url, observed_url, binding_id, new_tab, .. }
+            ExpectedOutcome::OpenedBrowserTab { target, url, new_window: expected_window } => target.validate().is_ok() && observation.evidence.iter().any(
+                |evidence| matches!(evidence, Evidence::OpenedBrowserTab { target: observed, process_id, requested_url, observed_url, binding_id, new_tab, new_window, window_id, .. }
                     if observed == target && *process_id > 0 && requested_url == url && *new_tab
+                    && new_window == expected_window && (!*expected_window || *window_id > 0)
                     && uuid::Uuid::parse_str(binding_id).is_ok_and(|id| id.get_version_num() == 4)
                     && crate::browser_launch::matches_destination(url, observed_url))),
+            // Launch Services returning a signed Chrome process proves only
+            // that Sage sent a URL request. It does not prove that Chrome
+            // created or selected the requested tab, so this evidence must
+            // leave the dispatched action uncertain rather than completed.
+            ExpectedOutcome::BrowserUrlDispatched { .. } => false,
             ExpectedOutcome::ApplicationControlValue { target, control_id, value } => {
                 target.validate().is_ok()
                     && observation.evidence.iter().any(|evidence| matches!(
@@ -866,6 +921,67 @@ impl Verifier {
         } else {
             Err(CoreError::VerificationFailed(observation.summary.clone()))
         }
+    }
+}
+
+fn browser_tab_state_matches(
+    observed: &crate::domain::BrowserTabState,
+    expected: &crate::domain::BrowserTabState,
+) -> bool {
+    match (observed, expected) {
+        (
+            crate::domain::BrowserTabState::Zoom {
+                factor: observed_factor,
+                default_factor: observed_default,
+            },
+            crate::domain::BrowserTabState::Zoom {
+                factor: expected_factor,
+                default_factor: expected_default,
+            },
+        ) => {
+            observed_factor.is_finite()
+                && observed_default.is_finite()
+                && (observed_factor - expected_factor).abs() <= 0.005
+                && (observed_default - expected_default).abs() <= 0.005
+        }
+        (
+            crate::domain::BrowserTabState::Muted { muted: observed },
+            crate::domain::BrowserTabState::Muted { muted: expected },
+        ) => observed == expected,
+        (
+            crate::domain::BrowserTabState::Fullscreen {
+                fullscreen: observed,
+            },
+            crate::domain::BrowserTabState::Fullscreen {
+                fullscreen: expected,
+            },
+        ) => observed == expected,
+        (
+            crate::domain::BrowserTabState::ScrollPosition {
+                scroll_x: observed_x,
+                scroll_y: observed_y,
+            },
+            crate::domain::BrowserTabState::ScrollPosition {
+                scroll_x: expected_x,
+                scroll_y: expected_y,
+            },
+        ) => {
+            observed_x.is_finite()
+                && observed_y.is_finite()
+                && expected_x.is_finite()
+                && expected_y.is_finite()
+                && (observed_x - expected_x).abs() <= 1.0
+                && (observed_y - expected_y).abs() <= 1.0
+        }
+        (
+            crate::domain::BrowserTabState::Navigation {
+                navigation_generation: observed,
+            },
+            crate::domain::BrowserTabState::Navigation {
+                navigation_generation: expected,
+            },
+        ) => *observed >= *expected,
+        _ => false,
     }
 }
 
@@ -1456,6 +1572,94 @@ mod tests {
                         true
                     )
                 )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stale_url_dispatch_hint_cannot_weaken_tab_verification() {
+        let target = crate::preparation::tests::target();
+        let url = "https://www.google.com/search?q=youtube".to_owned();
+        let binding_id = uuid::Uuid::new_v4().to_string();
+        let mut proposal = ActionProposal {
+            id: uuid::Uuid::new_v4(),
+            task_id: uuid::Uuid::new_v4(),
+            action: Action::OpenBrowserTab {
+                application: target.identifier.clone(),
+                url: url.clone(),
+                new_window: false,
+            },
+            expected_outcome: ExpectedOutcome::UserAnswered,
+            target_resource: target.identifier.clone(),
+            provenance: crate::domain::Provenance::user(),
+            metadata: std::collections::BTreeMap::from([
+                (
+                    "application_target".into(),
+                    serde_json::to_string(&target).unwrap(),
+                ),
+                (
+                    "browser_tab_verification_mode".into(),
+                    "url_dispatch".into(),
+                ),
+            ]),
+        };
+        bind_required_outcome(&mut proposal).unwrap();
+        let expected = ExpectedOutcome::OpenedBrowserTab {
+            target: target.clone(),
+            url: url.clone(),
+            new_window: false,
+        };
+        assert_eq!(proposal.expected_outcome, expected);
+        let legacy_dispatch_outcome = ExpectedOutcome::BrowserUrlDispatched {
+            target: target.clone(),
+            url: url.clone(),
+        };
+        let observation = Observation {
+            observed_at: chrono::Utc::now(),
+            provenance: crate::domain::Provenance::external(
+                crate::domain::ProvenanceSource::OperatingSystem,
+                "signed_browser_url_dispatch",
+            ),
+            summary: "Sage sent the URL to Chrome, but could not verify that a new selected tab opened. Check Chrome before retrying.".into(),
+            evidence: vec![Evidence::BrowserUrlDispatched {
+                target: target.clone(),
+                process_id: 123,
+                requested_url: url.clone(),
+                binding_id: binding_id.clone(),
+                dispatch_ms: 4,
+            }],
+        };
+        assert!(matches!(
+            Verifier.verify(&legacy_dispatch_outcome, &observation),
+            Err(CoreError::VerificationFailed(message))
+                if message.contains("could not verify that a new selected tab opened")
+        ));
+        assert!(
+            Verifier
+                .verify(
+                    &ExpectedOutcome::OpenedBrowserTab {
+                        target: target.clone(),
+                        url: url.clone(),
+                        new_window: false,
+                    },
+                    &observation,
+                )
+                .is_err(),
+            "URL dispatch alone must not claim an independently inspected tab"
+        );
+        let wrong_url = Observation {
+            evidence: vec![Evidence::BrowserUrlDispatched {
+                target,
+                process_id: 123,
+                requested_url: "https://www.google.com/search?q=wrong".into(),
+                binding_id,
+                dispatch_ms: 4,
+            }],
+            ..observation
+        };
+        assert!(
+            Verifier
+                .verify(&legacy_dispatch_outcome, &wrong_url)
                 .is_err()
         );
     }

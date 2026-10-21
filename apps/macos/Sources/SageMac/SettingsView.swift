@@ -27,7 +27,7 @@ struct SettingsView: View {
                     connectionCard
                     ModelConnectionsSettings(model: model)
                     SettingsCard(title: "Browser companion", systemImage: "globe") {
-                        BrowserCompanionSetup()
+                        BrowserCompanionSetup(model: model)
                     }
                     screenObservationCard
                     interactionModeCard

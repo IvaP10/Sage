@@ -368,6 +368,8 @@ message StateSnapshot {
   KnowledgeState knowledge = 6;
   bool storage_locked = 7;
   repeated QuestionRequest pending_questions = 8;
+  // Current authenticated companion capability; this does not read a page.
+  bool browser_tab_opening_connected = 9;
 }
 
 // Deprecated v2 compatibility snapshot field. Sage always returns it empty.
@@ -403,6 +405,9 @@ message TaskUpdate {
   uint64 intent_revision = 19;
   string intent_change_summary = 20;
   string routine_summary = 21;
+  // Original broker-validated read scopes, retained for an explicit manual
+  // retry. Action grants, write scopes and provider releases are not replayed.
+  repeated string read_scope_roots = 22;
 }
 
 // Broker-derived execution evidence; model text cannot assign these counts.

@@ -973,6 +973,7 @@ pub(crate) fn write_working_memory(db: &rusqlite::Transaction<'_>, task: &Task) 
         }
         let application = match &state.proposal.action {
             crate::domain::Action::OpenApplication { application }
+            | crate::domain::Action::OpenUserFolder { application, .. }
             | crate::domain::Action::ClickElement { application, .. }
             | crate::domain::Action::TypeText { application, .. } => Some(application),
             _ => None,

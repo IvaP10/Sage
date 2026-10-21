@@ -1,0 +1,17 @@
+{
+  "section": "HARD",
+  "total_commands": 50,
+  "full_intent_compiled": 0,
+  "partial_intent_only": 0,
+  "direct_answers": 0,
+  "unsupported_by_deterministic_routes": 50,
+  "feature_schema_invalid": 0,
+  "deterministic_resolution_count": 0,
+  "deterministic_resolution_percent": 0.0,
+  "full_intent_coverage_percent": 0.0,
+  "route_latency_p50_us": 36,
+  "route_latency_p95_us": 46,
+  "route_latency_max_us": 79,
+  "commands_under_500ms": 50,
+  "commands_under_500ms_percent": 100.0
+}

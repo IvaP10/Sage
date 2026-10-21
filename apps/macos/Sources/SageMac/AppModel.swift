@@ -92,6 +92,8 @@ final class AppModel {
 
     var connectionState: ConnectionState = .starting
     var tasks: [Sage_Ipc_V2_TaskUpdate] = []
+    private(set) var browserCompanionConnected = false
+    private(set) var browserConnectionCheckedAt: Date?
     var timeline: [Sage_Ipc_V2_AgentEvent] = []
     enum UserDecision: Identifiable {
         case approval(Sage_Ipc_V2_ApprovalRequest)
@@ -288,6 +290,7 @@ final class AppModel {
     @ObservationIgnored private var historyRefresh: PresentationRefreshCoordinator?
     @ObservationIgnored private var responsePresentation: Task<Void, Never>?
     @ObservationIgnored private var pendingResponseText: [String: String] = [:]
+    @ObservationIgnored private var receivedTaskSnapshot = false
 
     init() {
         setup.onStartCheck = { [weak self] component, id, folder, revision in
@@ -614,6 +617,19 @@ final class AppModel {
     }
 
     func stop() {
+        let coreIsIdle = connectionState == .connected
+            && receivedTaskSnapshot
+            && !storageLocked
+            && !isSubmitting
+            && !voiceStreamActive
+            && pendingDecision == nil
+            && setup.ledger.active == nil
+            && !modelConfigurationBusy
+            && !worldModelBusy
+            && !peerDiscoveryBusy
+            && !peerPairingBusy
+            && !resolvingDecision
+            && tasks.allSatisfy { isFinished($0.status) }
         started = false
         modelConfigurationRequestID = nil
         modelConfigurationBusy = false
@@ -638,7 +654,7 @@ final class AppModel {
         voiceInput.stop()
         voiceOverlay.hide()
         client.disconnect()
-        supervisor.detach()
+        supervisor.detach(stopIfIdle: coreIsIdle)
     }
 
     private func resetStreamedVoiceState() {
@@ -1181,6 +1197,7 @@ final class AppModel {
               !task.request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let request = task.request
         newTask()
+        taskFolders = task.readScopeRoots
         submit(requestOverride: request)
     }
 
@@ -2367,9 +2384,12 @@ final class AppModel {
             unconfirmedRequest = nil
             requestSnapshot()
         case .stateSnapshot(let snapshot):
+            receivedTaskSnapshot = true
             snapshotRefresh?.received()
             refreshNotice = nil
             storageLocked = snapshot.storageLocked
+            browserCompanionConnected = snapshot.browserTabOpeningConnected
+            browserConnectionCheckedAt = Date()
             historyAccess.receivedSnapshot(storageLocked: snapshot.storageLocked)
             if !snapshot.storageLocked, modelConfiguration?.storageLocked != false {
                 refreshModelConfiguration()
@@ -2518,7 +2538,7 @@ final class AppModel {
             }
             resolvingDecision = false
             isSubmitting = false
-            errorMessage = error.message
+            if error.taskID.isEmpty { errorMessage = error.message }
             requestSnapshot()
         case .knowledgeState(let state):
             historyRefresh?.received()

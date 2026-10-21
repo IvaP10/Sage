@@ -1517,6 +1517,9 @@ nonisolated struct Sage_Ipc_V2_StateSnapshot: Sendable {
 
   var pendingQuestions: [Sage_Ipc_V2_QuestionRequest] = []
 
+  /// Current authenticated companion capability; this does not read a page.
+  var browserTabOpeningConnected: Bool = false
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -1659,6 +1662,13 @@ nonisolated struct Sage_Ipc_V2_TaskUpdate: @unchecked Sendable {
   var routineSummary: String {
     get {_storage._routineSummary}
     set {_uniqueStorage()._routineSummary = newValue}
+  }
+
+  /// Original broker-validated read scopes, retained for an explicit manual
+  /// retry. Action grants, write scopes and provider releases are not replayed.
+  var readScopeRoots: [String] {
+    get {_storage._readScopeRoots}
+    set {_uniqueStorage()._readScopeRoots = newValue}
   }
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -4755,7 +4765,7 @@ nonisolated extension Sage_Ipc_V2_ProviderConnectionResult: SwiftProtobuf.Messag
 
 nonisolated extension Sage_Ipc_V2_StateSnapshot: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".StateSnapshot"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tasks\0\u{3}pending_approvals\0\u{3}core_version\0\u{3}protocol_version\0\u{3}provider_settings\0\u{1}knowledge\0\u{3}storage_locked\0\u{3}pending_questions\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tasks\0\u{3}pending_approvals\0\u{3}core_version\0\u{3}protocol_version\0\u{3}provider_settings\0\u{1}knowledge\0\u{3}storage_locked\0\u{3}pending_questions\0\u{3}browser_tab_opening_connected\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4771,6 +4781,7 @@ nonisolated extension Sage_Ipc_V2_StateSnapshot: SwiftProtobuf.Message, SwiftPro
       case 6: try { try decoder.decodeSingularMessageField(value: &self._knowledge) }()
       case 7: try { try decoder.decodeSingularBoolField(value: &self.storageLocked) }()
       case 8: try { try decoder.decodeRepeatedMessageField(value: &self.pendingQuestions) }()
+      case 9: try { try decoder.decodeSingularBoolField(value: &self.browserTabOpeningConnected) }()
       default: break
       }
     }
@@ -4805,6 +4816,9 @@ nonisolated extension Sage_Ipc_V2_StateSnapshot: SwiftProtobuf.Message, SwiftPro
     if !self.pendingQuestions.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.pendingQuestions, fieldNumber: 8)
     }
+    if self.browserTabOpeningConnected != false {
+      try visitor.visitSingularBoolField(value: self.browserTabOpeningConnected, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4817,6 +4831,7 @@ nonisolated extension Sage_Ipc_V2_StateSnapshot: SwiftProtobuf.Message, SwiftPro
     if lhs._knowledge != rhs._knowledge {return false}
     if lhs.storageLocked != rhs.storageLocked {return false}
     if lhs.pendingQuestions != rhs.pendingQuestions {return false}
+    if lhs.browserTabOpeningConnected != rhs.browserTabOpeningConnected {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4874,7 +4889,7 @@ nonisolated extension Sage_Ipc_V2_ProviderSettings: SwiftProtobuf.Message, Swift
 
 nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".TaskUpdate"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}task_id\0\u{1}request\0\u{1}status\0\u{1}summary\0\u{3}completed_actions\0\u{3}total_actions\0\u{3}current_action\0\u{3}final_outcome\0\u{3}undo_available\0\u{3}conversation_id\0\u{3}message_id\0\u{1}actions\0\u{3}execution_facts\0\u{3}control_scope_id\0\u{3}continued_task_id\0\u{3}undo_state\0\u{3}undo_summary\0\u{3}undo_action_id\0\u{3}intent_revision\0\u{3}intent_change_summary\0\u{3}routine_summary\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}task_id\0\u{1}request\0\u{1}status\0\u{1}summary\0\u{3}completed_actions\0\u{3}total_actions\0\u{3}current_action\0\u{3}final_outcome\0\u{3}undo_available\0\u{3}conversation_id\0\u{3}message_id\0\u{1}actions\0\u{3}execution_facts\0\u{3}control_scope_id\0\u{3}continued_task_id\0\u{3}undo_state\0\u{3}undo_summary\0\u{3}undo_action_id\0\u{3}intent_revision\0\u{3}intent_change_summary\0\u{3}routine_summary\0\u{3}read_scope_roots\0")
 
   fileprivate class _StorageClass {
     var _taskID: String = String()
@@ -4898,6 +4913,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
     var _intentRevision: UInt64 = 0
     var _intentChangeSummary: String = String()
     var _routineSummary: String = String()
+    var _readScopeRoots: [String] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -4929,6 +4945,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
       _intentRevision = source._intentRevision
       _intentChangeSummary = source._intentChangeSummary
       _routineSummary = source._routineSummary
+      _readScopeRoots = source._readScopeRoots
     }
   }
 
@@ -4968,6 +4985,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
         case 19: try { try decoder.decodeSingularUInt64Field(value: &_storage._intentRevision) }()
         case 20: try { try decoder.decodeSingularStringField(value: &_storage._intentChangeSummary) }()
         case 21: try { try decoder.decodeSingularStringField(value: &_storage._routineSummary) }()
+        case 22: try { try decoder.decodeRepeatedStringField(value: &_storage._readScopeRoots) }()
         default: break
         }
       }
@@ -5043,6 +5061,9 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
       if !_storage._routineSummary.isEmpty {
         try visitor.visitSingularStringField(value: _storage._routineSummary, fieldNumber: 21)
       }
+      if !_storage._readScopeRoots.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._readScopeRoots, fieldNumber: 22)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -5073,6 +5094,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
         if _storage._intentRevision != rhs_storage._intentRevision {return false}
         if _storage._intentChangeSummary != rhs_storage._intentChangeSummary {return false}
         if _storage._routineSummary != rhs_storage._routineSummary {return false}
+        if _storage._readScopeRoots != rhs_storage._readScopeRoots {return false}
         return true
       }
       if !storagesAreEqual {return false}

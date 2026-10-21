@@ -3,14 +3,14 @@ import SwiftUI
 
 enum SageTheme {
     static let accent = adaptive("SageAccent", light: (0.16, 0.43, 0.47), dark: (0.55, 0.79, 0.81))
-    static let canvas = adaptive("SageCanvas", light: (0.97, 0.97, 0.98), dark: (0.091, 0.095, 0.108))
-    static let sidebar = adaptive("SageSidebar", light: (0.94, 0.94, 0.95), dark: (0.065, 0.069, 0.079))
-    static let card = adaptive("SageCard", light: (1, 1, 1), dark: (0.132, 0.138, 0.154))
+    static let canvas = adaptive("SageCanvas", light: (0.97, 0.97, 0.98), dark: (0.076, 0.080, 0.084))
+    static let sidebar = adaptive("SageSidebar", light: (0.94, 0.94, 0.95), dark: (0.060, 0.064, 0.068))
+    static let card = adaptive("SageCard", light: (1, 1, 1), dark: (0.125, 0.129, 0.137))
     static let inputFill = card
-    static let inputFocusedFill = adaptive("SageInputFocused", light: (1, 1, 1), dark: (0.146, 0.152, 0.169))
+    static let inputFocusedFill = adaptive("SageInputFocused", light: (1, 1, 1), dark: (0.137, 0.141, 0.149))
     static let hoverFill = adaptive("SageHover", light: (0, 0, 0), dark: (1, 1, 1)).opacity(0.045)
-    static let selectionFill = adaptive("SageSelection", light: (0, 0, 0), dark: (1, 1, 1)).opacity(0.075)
-    static let userBubble = adaptive("SageUserBubble", light: (0.91, 0.92, 0.94), dark: (0.16, 0.17, 0.19))
+    static let selectionFill = adaptive("SageSelection", light: (0, 0, 0), dark: (1, 1, 1)).opacity(0.085)
+    static let userBubble = adaptive("SageUserBubble", light: (0.91, 0.92, 0.94), dark: (0.133, 0.137, 0.145))
     static let stroke = adaptive("SageStroke", light: (0, 0, 0), dark: (1, 1, 1)).opacity(0.075)
     static let strongStroke = adaptive("SageStrongStroke", light: (0, 0, 0), dark: (1, 1, 1)).opacity(0.16)
     static let primaryAction = adaptive("SagePrimaryAction", light: (0.12, 0.13, 0.15), dark: (0.92, 0.94, 0.96))

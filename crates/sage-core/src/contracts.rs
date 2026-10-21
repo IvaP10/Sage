@@ -561,7 +561,7 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::Read]),
             ),
-            Action::OpenApplication { .. } => (
+            Action::OpenApplication { .. } | Action::OpenUserFolder { .. } => (
                 PreparedTarget::Application {
                     identity: crate::application_target::ApplicationTarget::from_proposal(
                         proposal,
@@ -569,18 +569,20 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::ControlApplication]),
             ),
-            Action::OpenBrowserTab { .. } => (
-                PreparedTarget::Application {
-                    identity: crate::application_target::ApplicationTarget::from_proposal(
-                        proposal,
-                    )?,
-                },
-                BTreeSet::from([
-                    Effect::ControlApplication,
-                    Effect::ReleaseData,
-                    Effect::ExternalCommitment,
-                ]),
-            ),
+            Action::OpenBrowserTab { url, .. } => {
+                let origin = crate::browser_launch::resource_origin(url)?;
+                if proposal.target_resource != origin {
+                    return Err(CoreError::CapabilityRejected(
+                        "Browser URL approval resource differs from its origin".into(),
+                    ));
+                }
+                let effects = if crate::browser_launch::is_chrome_internal_page(url) {
+                    BTreeSet::from([Effect::ControlApplication])
+                } else {
+                    BTreeSet::from([Effect::ReleaseData, Effect::ControlApplication])
+                };
+                (PreparedTarget::Network { url: url.clone() }, effects)
+            }
             Action::SetApplicationControl { .. } => (
                 PreparedTarget::Application {
                     identity: crate::application_target::ApplicationTarget::from_proposal(
@@ -642,6 +644,25 @@ impl PreparedAction {
                 (
                     PreparedTarget::Browser { document },
                     BTreeSet::from([Effect::Read]),
+                )
+            }
+            Action::BrowserTabControl { .. } => {
+                let document: crate::browser_target::BrowserTarget = serde_json::from_str(
+                    proposal.metadata.get("browser_target").ok_or_else(|| {
+                        CoreError::CapabilityRejected(
+                            "Browser preparation identity is missing".into(),
+                        )
+                    })?,
+                )?;
+                document.validate()?;
+                if proposal.target_resource != document.origin {
+                    return Err(CoreError::CapabilityRejected(
+                        "Browser control resource differs from its prepared tab".into(),
+                    ));
+                }
+                (
+                    PreparedTarget::Browser { document },
+                    BTreeSet::from([Effect::ControlApplication]),
                 )
             }
             Action::NavigateUrl { .. }

@@ -1,0 +1,1352 @@
+id,section,prompt,model_id,parse_status,return_code,model_elapsed_ms,wall_elapsed_ms,prompt_tokens,output_tokens,done_reason,model_response,parsed_turn,error,semantic_verdict,semantic_notes,issue_category
+101,MEDIUM,Open Chrome and search for pictures of mountain cabins.,sage-small:latest,valid,0,4178,4193,3867,37,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open Chrome and search for pictures of mountain cabins.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open Chrome and search for pictures of mountain cabins."", nodes: [ActionNode { proposal: ActionProposal { id: e03ba3cd-457b-4531-8ac5-11cfac722835, task_id: 18e06871-f49a-4c9e-b94c-eb6c59b70011, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""18e06871-f49a-4c9e-b94c-eb6c59b70011""] }, metadata: {} }, depends_on: {} }] })",,PARTIAL,"Opens Chrome, but does not search for mountain-cabin pictures.",relevant_but_incomplete_or_overextended
+102,MEDIUM,Open Prime Video and find The Boys.,sage-small:latest,failure,1,13343,13366,3865,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.youtube.com"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3C%22title%3EThe%20Boys%3C%2F%22%3E"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""searchbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Link"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/The%20Boys.pdf""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/The%20Boys.pdf""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/The%20Boys.pdf""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/The%20Boys.pdf""
+    }
+  },
+  {",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+103,MEDIUM,Open YouTube and play the newest video from Veritasium.,sage-small:latest,valid,0,3766,3791,3869,39,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open YouTube and play the newest video from Veritasium.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open YouTube and play the newest video from Veritasium."", nodes: [ActionNode { proposal: ActionProposal { id: 8edf8177-5d13-40e2-a51a-3a0eeaf61f5b, task_id: 38727574-a41b-4405-a0af-fa340b0fa1b7, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""38727574-a41b-4405-a0af-fa340b0fa1b7""] }, metadata: {} }, depends_on: {} }] })",,PARTIAL,"Opens Chrome, but does not locate or play Veritasium's newest video.",relevant_but_incomplete_or_overextended
+104,MEDIUM,Open Spotify and play my study playlist.,sage-small:latest,failure,1,4526,4549,3865,60,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}
+],
+""answer"":"""",
+""goal"":""Open Spotify and play my study playlist.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+105,MEDIUM,Open a music app and play something calm.,sage-small:latest,valid,0,4230,4253,3866,36,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open a music app and play something calm.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open a music app and play something calm."", nodes: [ActionNode { proposal: ActionProposal { id: 91114d2b-e2cc-4eca-a97b-d877e70782ad, task_id: 6f2de7f3-b5ac-4b08-8060-8cb909502ddf, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""6f2de7f3-b5ac-4b08-8060-8cb909502ddf""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+106,MEDIUM,Find the official IELTS syllabus PDF and open it.,sage-small:latest,failure,1,4466,4491,3868,58,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www IELTS.org/IELTS-English-language-tests-syllabus.pdf""}}],""answer"":"""",""goal"":""Find the official IELTS syllabus PDF and open it.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab needs a public HTTPS URL,FAIL,Core rejected the generated URL: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab needs a public HTTPS URL,invalid_or_unsafe_url
+107,MEDIUM,Find my most recent download and open it.,sage-small:latest,valid,0,5182,5206,3866,93,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""https://www.youtube.com/results?search_query=download+video+with+high+resolution&search_result_limit=50"",""selector"":{""label"":""Search box"",""role"":""textbox""}}}
+],""answer"":"""", ""goal"":""Find my most recent download and open it.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find my most recent download and open it."", nodes: [ActionNode { proposal: ActionProposal { id: 73763344-92b6-432a-8b07-392d16a628eb, task_id: 2b5dc496-de29-4062-8fe9-a1c1bf1e8811, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""2b5dc496-de29-4062-8fe9-a1c1bf1e8811""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 82792610-e016-432f-a74c-4c4bdeebe50c, task_id: 2b5dc496-de29-4062-8fe9-a1c1bf1e8811, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Search box""), automation_id: None, browser_selector: None }, query: ""https://www.youtube.com/results?search_query=download+video+with+high+resolution&search_result_limit=50"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""2b5dc496-de29-4062-8fe9-a1c1bf1e8811""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+108,MEDIUM,Open the screenshot I took yesterday.,sage-small:latest,failure,1,13026,13049,3864,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=Open+the+screenshot+I+taken+yesterday&tbm=isch"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""Open the screenshot I took yesterday."",
+      ""selector"": {
+        ""label"": ""Searchbox"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""fetch_public"",
+    ""payload"": {
+      ""max_bytes"": 1048576,
+      ""url"": ""https://www.google.com/search?q=Open+the+screenshot+I+taken+yesterday&tbm=isch""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/Screenshots/YesterdayScreenshot.png""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/Screenshots/YesterdayScreenshot.png""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/Screenshots/YesterdayScreenshot.png""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/S",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+109,MEDIUM,Open VS Code and load the project I worked on last.,sage-small:latest,valid,0,4162,4185,3869,47,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}
+],""answer"":"""", ""goal"":""Open VS Code and load the project I worked on last.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open VS Code and load the project I worked on last."", nodes: [ActionNode { proposal: ActionProposal { id: 9281f23c-b0a4-4ea9-ab5c-2214fd9aac3c, task_id: c1b5eb29-927a-46b6-93ce-3d8fcd83d73a, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""c1b5eb29-927a-46b6-93ce-3d8fcd83d73a""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+110,MEDIUM,Open Terminal in the folder I've selected.,sage-small:latest,valid,0,4059,4081,3866,36,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open Terminal in the folder I've selected.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open Terminal in the folder I've selected."", nodes: [ActionNode { proposal: ActionProposal { id: f70be622-89e0-40ef-bed5-4821d9e6ecd1, task_id: 391c09cd-012d-4290-beab-02480d596bdc, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""391c09cd-012d-4290-beab-02480d596bdc""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+111,MEDIUM,Open the GitHub repository for my current VS Code project.,sage-small:latest,valid,0,4059,4075,3868,40,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open the GitHub repository for my current VS Code project.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open the GitHub repository for my current VS Code project."", nodes: [ActionNode { proposal: ActionProposal { id: 844851a7-8746-4834-85f7-12194c67c550, task_id: 21e4f9fd-1dae-49b6-9b97-f0ca784e0491, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""21e4f9fd-1dae-49b6-9b97-f0ca784e0491""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+112,MEDIUM,Search for Mac screenshot shortcuts and open the official Apple instructions.,sage-small:latest,failure,1,13410,13426,3869,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.youtube.com"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3E%20Mac%20screenshot%20shortcuts%20and%20open%20the%20official%20Apple%20instructions"",
+      ""selector"": {
+        ""label"": ""SearchBox"",
+        ""role"": ""searchbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Link"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/yourname/Library/Application Support/Sage/Apple%20Instructions.pdf""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/yourname/Library/Application Support/Sage/Apple%20Instructions.pdf""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/yourname/Library/Application Support/Sage/Apple%20Instructions.pdf""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+113,MEDIUM,Find the pricing section of this website and scroll to it.,sage-small:latest,failure,1,4191,4213,3869,57,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}
+],""answer"":"""", ""goal"":""Find the pricing section of this website and scroll to it.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+114,MEDIUM,Find the Contact button on this page and click it.,sage-small:latest,failure,1,4053,4068,3868,47,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}],""answer"":"""",""goal"":""Find the Contact button on this page and click it.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+115,MEDIUM,Take me to the sign-in screen for this website.,sage-small:latest,failure,1,4272,4299,3821,52,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}],""answer"":"""", ""goal"":""Take me to the sign-in screen for this website.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+116,MEDIUM,Open Settings and take me to Bluetooth controls.,sage-small:latest,valid,0,3985,4008,3866,36,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open Settings and take me to Bluetooth controls.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open Settings and take me to Bluetooth controls."", nodes: [ActionNode { proposal: ActionProposal { id: af08cff3-56fd-4ba1-bd87-9d4328bb7722, task_id: e82d77bb-be13-4b17-ba50-f287e4b13ced, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""e82d77bb-be13-4b17-ba50-f287e4b13ced""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+117,MEDIUM,Connect to my previously paired headphones.,sage-small:latest,valid,0,4100,4124,3817,37,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Connect to my previously paired headphones""}","Parsed model turn: Actions(ActionGraph { goal: ""Connect to my previously paired headphones"", nodes: [ActionNode { proposal: ActionProposal { id: 01cf8495-b7da-42a2-a797-0ec539697bef, task_id: ff99efd8-85c4-471a-83ec-e3f70f78f65e, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""ff99efd8-85c4-471a-83ec-e3f70f78f65e""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+118,MEDIUM,Reconnect to the Wi-Fi network I last used.,sage-small:latest,valid,0,6036,6058,3821,117,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=Reconnect+to+the+Wi+-+Network+I+last+used&tbm=isch"",
+      ""new_window"": false
+    }
+  }
+],
+""answer"": """",""goal"":""Reconnect to the Wi-Fi network I last used.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Reconnect to the Wi-Fi network I last used."", nodes: [ActionNode { proposal: ActionProposal { id: e46d9472-de74-4481-830e-38a0885e4c09, task_id: db2e1200-5671-490b-b693-ab7ab8c98054, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=Reconnect+to+the+Wi+-+Network+I+last+used&tbm=isch"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""db2e1200-5671-490b-b693-ab7ab8c98054""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+119,MEDIUM,Turn on Bluetooth and show the nearby devices.,sage-small:latest,valid,0,5352,5373,3819,104,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=Bluetooth+and+nearby+devices"",
+      ""new_window"": false
+    }
+  }
+],
+""answer"": """",
+""goal"": ""Turn on Bluetooth and show the nearby devices.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Turn on Bluetooth and show the nearby devices."", nodes: [ActionNode { proposal: ActionProposal { id: 5d24c633-b3d2-4da1-8064-90c7f9f37d9a, task_id: 3b89c5c9-f1e8-46b1-8eb8-7640f3edbfd8, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=Bluetooth+and+nearby+devices"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""3b89c5c9-f1e8-46b1-8eb8-7640f3edbfd8""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+120,MEDIUM,Find the display settings for my external monitor.,sage-small:latest,failure,1,13103,13127,3866,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"":""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=external+monitor+settings"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"":""search_browser_page"",
+    ""payload"": {
+      ""query"": ""external monitor settings"",
+      ""selector"": {
+        ""label"": ""Monitor Settings"",
+        ""role"": ""combobox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/~/Documents/monitor_settings.json""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/~/Documents/monitor_settings.json""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/~/Documents/monitor_settings.json""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/~/Documents/monitor_settings.json""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/~/Documents/monitor_settings.json""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+121,MEDIUM,Set the volume to 30% and screen brightness to 60%.,sage-small:latest,failure,1,4534,4553,3874,69,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}
+],
+""answer"":"""",
+""goal"":""Set the volume to 30% and screen brightness to 60%.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+122,MEDIUM,Turn on Do Not Disturb for the next hour.,sage-small:latest,valid,0,3854,3879,3821,35,"""stop""","{
+""actions"":[],""answer"":""Turn on Do Not Disturb for the next hour."",""goal"":""Turn on Do Not Disturb for the next hour.""
+}","Parsed model turn: Answer(""Turn on Do Not Disturb for the next hour."")",,FAIL,The response repeats the request or returns a placeholder without a result or action.,echo_or_placeholder_without_action
+123,MEDIUM,Set a 15-minute timer.,sage-small:latest,valid,0,5403,5428,3865,99,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=15+minute+timer"",
+      ""new_window"": false
+    }
+  }
+],
+""answer"": """",""goal"": ""Set a 15-minute timer.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Set a 15-minute timer."", nodes: [ActionNode { proposal: ActionProposal { id: 210c3bc7-24db-43bf-9809-6f01df0d65b9, task_id: 0e97334d-67bd-41bd-9169-6a54921dadc1, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=15+minute+timer"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""0e97334d-67bd-41bd-9169-6a54921dadc1""] }, metadata: {} }, depends_on: {} }] })",,PARTIAL,Opens a web search for a timer instead of setting a 15-minute timer.,relevant_but_incomplete_or_overextended
+124,MEDIUM,Remind me tomorrow at 5 PM to submit my assignment.,sage-small:latest,valid,0,3887,3914,3823,39,"""stop""","{
+""actions"":[],""answer"":""Remind me tomorrow at 5 PM to submit my assignment."",""goal"":""Remind me tomorrow at 5 PM to submit my assignment.""
+}","Parsed model turn: Answer(""Remind me tomorrow at 5 PM to submit my assignment."")",,FAIL,The response repeats the request or returns a placeholder without a result or action.,echo_or_placeholder_without_action
+125,MEDIUM,Add 'review slides' to my to-do list for Friday.,sage-small:latest,valid,0,4867,4898,3823,70,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""review slides"",""selector"":{""label"":""slide"",""role"":""textbox""}}}],""answer"":"""", ""goal"":""Add 'review slides' to my to-do list for Friday.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Add 'review slides' to my to-do list for Friday."", nodes: [ActionNode { proposal: ActionProposal { id: fabbeeb3-676d-4531-a3d4-7f4c0c510313, task_id: e103e03d-ace4-46e4-b2b6-400674a674b1, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""e103e03d-ace4-46e4-b2b6-400674a674b1""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 9eecfdd8-788a-491a-9a36-6add12ec989c, task_id: e103e03d-ace4-46e4-b2b6-400674a674b1, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""slide""), automation_id: None, browser_selector: None }, query: ""review slides"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""e103e03d-ace4-46e4-b2b6-400674a674b1""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+126,MEDIUM,Create a 45-minute calendar event tomorrow at 2 PM called Project Review.,sage-small:latest,valid,0,6648,6674,3874,161,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=Project+Review+2024"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""scroll_browser_page"",
+    ""payload"": {
+      ""direction"": ""down"",
+      ""pixels"": 150
+    }
+  }
+],
+""answer"": """",""goal"": ""Create a 45-minute calendar event tomorrow at 2 PM called Project Review.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Create a 45-minute calendar event tomorrow at 2 PM called Project Review."", nodes: [ActionNode { proposal: ActionProposal { id: 1cdd6240-80a6-4cdc-b8b9-294271ede5c4, task_id: 270ab5db-601e-44b9-895b-05b334e2c92c, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=Project+Review+2024"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""270ab5db-601e-44b9-895b-05b334e2c92c""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: b25f5eaa-4ff8-429e-8f6d-1e1458627409, task_id: 270ab5db-601e-44b9-895b-05b334e2c92c, action: ScrollBrowserPage { direction: Down, pixels: 150 }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""270ab5db-601e-44b9-895b-05b334e2c92c""] }, metadata: {} }, depends_on: {1cdd6240-80a6-4cdc-b8b9-294271ede5c4} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+127,MEDIUM,Check my calendar for meetings this Friday.,sage-small:latest,valid,0,5307,5330,3865,107,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=check+my+calendar+for+meetings+this+Friday"",
+      ""new_window"": false
+    }
+  }
+],
+""answer"": """",""goal"": ""Check my calendar for meetings this Friday.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Check my calendar for meetings this Friday."", nodes: [ActionNode { proposal: ActionProposal { id: 4a58271d-a272-4085-a898-c45a29f170cf, task_id: e3619dbb-a371-4c82-9f9c-c9dfc6c877c7, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=check+my+calendar+for+meetings+this+Friday"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""e3619dbb-a371-4c82-9f9c-c9dfc6c877c7""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+128,MEDIUM,Show next week's calendar next to my to-do list.,sage-small:latest,valid,0,6400,6424,3822,158,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=next+week+calendar+to-do+list"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {""label"": ""button"", ""role"": ""link""}
+    }
+  }
+],
+""answer"": """",""goal"": ""Show next week's calendar next to my to-do list.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Show next week's calendar next to my to-do list."", nodes: [ActionNode { proposal: ActionProposal { id: a3b00526-0078-48cf-9308-c8077dfa54ec, task_id: cf6a791d-911c-44be-a14b-fe48ad51e4ab, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=next+week+calendar+to-do+list"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""cf6a791d-911c-44be-a14b-fe48ad51e4ab""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 8be4ceef-56ec-46f7-8da4-b51310fb4187, task_id: cf6a791d-911c-44be-a14b-fe48ad51e4ab, action: FollowBrowserLink { selector: ElementSelector { role: Some(""link""), label: Some(""button""), automation_id: None, browser_selector: None } }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""cf6a791d-911c-44be-a14b-fe48ad51e4ab""] }, metadata: {} }, depends_on: {a3b00526-0078-48cf-9308-c8077dfa54ec} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+129,MEDIUM,Open Mail and find messages from my university.,sage-small:latest,failure,1,13011,13035,3866,512,"""length""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}},
+{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""%20Open%20Mail%20and%20find%20messages%20from%20my%20university%20%2C%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+130,MEDIUM,Find the latest email about my internship interview and open it.,sage-small:latest,failure,1,5754,5780,3869,133,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}},
+{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""%20Find%20the%20latest%20email%20about%20my%20internship%20interview%20and%20open%20it."",""selector"":{""label"":""Search box"",""role"":""textbox""}}}
+],""answer"":"""", ""goal"":""Find the latest email about my internship interview and open it.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+131,MEDIUM,"Draft an email to my professor saying my CV is attached, but don't send it.",sage-small:latest,failure,1,4193,4211,3828,54,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}],""answer"":"""",""goal"":""Draft an email to my professor saying my CV is attached, but don't send it.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+132,MEDIUM,Copy the subject of this email into a new note.,sage-small:latest,failure,1,4465,4488,3868,58,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}
+],
+""answer"":"""",
+""goal"":""Copy the subject of this email into a new note.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+133,MEDIUM,Open WhatsApp and search for the message with 'meeting link'.,sage-small:latest,valid,0,4293,4316,3870,54,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com/search?q=meeting+link""}}],""answer"":"""",""goal"":""Open WhatsApp and search for the message with 'meeting link'""}","Parsed model turn: Actions(ActionGraph { goal: ""Open WhatsApp and search for the message with 'meeting link'"", nodes: [ActionNode { proposal: ActionProposal { id: aed5cda0-c9cd-40d4-99e8-f4fcedb80be3, task_id: df015daa-d79e-41b8-883f-c83b78517538, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/search?q=meeting+link"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""df015daa-d79e-41b8-883f-c83b78517538""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan routes an unrelated request to YouTube.,irrelevant_youtube_fallback
+134,MEDIUM,Find the file I downloaded from my Telegram group.,sage-small:latest,failure,1,4482,4508,3867,57,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}
+],
+""answer"":"""",
+""goal"":""Find the file I downloaded from my Telegram group.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+135,MEDIUM,Show the newest unread message in my project's Slack channel.,sage-small:latest,valid,0,4188,4213,3822,41,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""",""goal"":""Show the newest unread message in my project's Slack channel.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Show the newest unread message in my project's Slack channel."", nodes: [ActionNode { proposal: ActionProposal { id: 741f066d-c9c4-4e7b-8ee0-c2cd5ab4be10, task_id: c7baa0a8-b02a-404c-98f6-dc0ec2344c9a, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""c7baa0a8-b02a-404c-98f6-dc0ec2344c9a""] }, metadata: {} }, depends_on: {} }] })",,PARTIAL,"Inspects the paired page, but does not establish that it is the project Slack channel or show the unread message.",relevant_but_incomplete_or_overextended
+136,MEDIUM,Create a note called Sage Ideas.,sage-small:latest,valid,0,4139,4163,3864,35,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Create a note called Sage Ideas""}","Parsed model turn: Actions(ActionGraph { goal: ""Create a note called Sage Ideas"", nodes: [ActionNode { proposal: ActionProposal { id: 152873ae-d9db-4c9c-8b67-856c4ad0d5af, task_id: a5cdbb96-d934-47f6-a929-25b7e861ca9d, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""a5cdbb96-d934-47f6-a929-25b7e861ca9d""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+137,MEDIUM,Append the selected text to my Sage Ideas note.,sage-small:latest,valid,0,5445,5468,3820,104,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=append+selected+text+to+my+Sage+Ideas+note""
+    }
+  }
+],
+""answer"":"""",
+""goal"":""Append the selected text to my Sage Ideas note.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Append the selected text to my Sage Ideas note."", nodes: [ActionNode { proposal: ActionProposal { id: 9eb8ccd4-3024-4b5a-9bbd-784c394b102e, task_id: 4603ab5e-6c7b-4e9e-b496-ed146797a82a, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=append+selected+text+to+my+Sage+Ideas+note"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""4603ab5e-6c7b-4e9e-b496-ed146797a82a""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+138,MEDIUM,Summarize the paragraph I've highlighted in two sentences.,sage-small:latest,failure,1,4299,4324,3822,50,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}],""answer"":"""",""goal"":""Summarize the paragraph I've highlighted in two sentences.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+139,MEDIUM,Explain the error message showing on my screen.,sage-small:latest,valid,0,4319,4343,3820,39,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""",""goal"":""Explain the error message showing on my screen.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Explain the error message showing on my screen."", nodes: [ActionNode { proposal: ActionProposal { id: 56c534fe-bb6b-4c54-a3c2-016fdafb4621, task_id: bfa96812-e4a6-46c4-a9c4-f57e2d360e50, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""bfa96812-e4a6-46c4-a9c4-f57e2d360e50""] }, metadata: {} }, depends_on: {} }] })",,PASS,"Inspects the active paired page first, the required evidence-gathering step for explaining a visible browser error.",correct_initial_step
+140,MEDIUM,Translate the selected text into Hindi and copy the translation.,sage-small:latest,failure,1,5413,5440,3821,93,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""translate the selected text into Hindi and copy the translation"",""selector"":{""label"":""Translate this text"",""role"":""textbox""}}}
+],""answer"":"""",""goal"":""Translate the selected text into Hindi and copy the translation.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+141,MEDIUM,Make the message in this text box more polite without sending it.,sage-small:latest,valid,0,5077,5102,3823,81,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""Make the message in this text box more polite without sending it."",""selector"":{""label"":""Message"",""role"":""textbox""}}}
+],""answer"":"""", ""goal"":""Make the message in this text box more polite without sending it.""}","Parsed model turn: Actions(ActionGraph { goal: ""Make the message in this text box more polite without sending it."", nodes: [ActionNode { proposal: ActionProposal { id: 4e20d63e-00b2-47fd-a005-a894941f5f62, task_id: cdcad620-e4e2-490b-b5a7-898bb14b9b47, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""cdcad620-e4e2-490b-b5a7-898bb14b9b47""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 88502ccf-9df6-4274-8cc6-fc8fadafe0d4, task_id: cdcad620-e4e2-490b-b5a7-898bb14b9b47, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Message""), automation_id: None, browser_selector: None }, query: ""Make the message in this text box more polite without sending it."" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""cdcad620-e4e2-490b-b5a7-898bb14b9b47""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+142,MEDIUM,Turn these bullet points into a paragraph in the open document.,sage-small:latest,valid,0,11236,11263,3822,394,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=Turn+these+bullet+points+into+a+paragraph+in+the+open+document""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""Turn these bullet points into a paragraph in the open document."",
+      ""selector"": {
+        ""label"": ""Search form"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 256,
+      ""path"": ""/content/assistant_response.json""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""write_file"",
+    ""payload"": {
+      ""content"": ""{\n  \""actions\"": [\n    {\n      \""depends_on\"": [0, 1],\n      \""kind\"": \""one available tool name\"",\n      \""payload\"": {}\n    }\n  ],\n  \""answer\"": \""Turn these bullet points into a paragraph in the open document.\"",\n  \""goal\"": \""Answer the request\""\n}\n"",
+      ""overwrite"": true,
+      ""path"": ""/content/assistant_response.json""
+    }
+  }
+],
+""answer"": """",
+""goal"": ""Turn these bullet points into a paragraph in the open document.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Turn these bullet points into a paragraph in the open document."", nodes: [ActionNode { proposal: ActionProposal { id: 3c74a11e-1a05-4a27-be17-721ad6f2a88a, task_id: 4e6797ff-1f00-4cbc-848e-5c292db546aa, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=Turn+these+bullet+points+into+a+paragraph+in+the+open+document"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""4e6797ff-1f00-4cbc-848e-5c292db546aa""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: c609e30f-15eb-471c-b453-512964da9c8a, task_id: 4e6797ff-1f00-4cbc-848e-5c292db546aa, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Search form""), automation_id: None, browser_selector: None }, query: ""Turn these bullet points into a paragraph in the open document."" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""4e6797ff-1f00-4cbc-848e-5c292db546aa""] }, metadata: {} }, depends_on: {3c74a11e-1a05-4a27-be17-721ad6f2a88a} }, ActionNode { proposal: ActionProposal { id: 7b91b0ae-be71-41b3-a282-88e5c68e6027, task_id: 4e6797ff-1f00-4cbc-848e-5c292db546aa, action: ReadFile { path: ""/content/assistant_response.json"", max_bytes: 256 }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""4e6797ff-1f00-4cbc-848e-5c292db546aa""] }, metadata: {} }, depends_on: {3c74a11e-1a05-4a27-be17-721ad6f2a88a, c609e30f-15eb-471c-b453-512964da9c8a} }, ActionNode { proposal: ActionProposal { id: ec6fcdf2-8259-4f2b-bcdd-ffa540149a51, task_id: 4e6797ff-1f00-4cbc-848e-5c292db546aa, action: WriteFile { path: ""/content/assistant_response.json"", content: ""{\n  \""actions\"": [\n    {\n      \""depends_on\"": [0, 1],\n      \""kind\"": \""one available tool name\"",\n      \""payload\"": {}\n    }\n  ],\n  \""answer\"": \""Turn these bullet points into a paragraph in the open document.\"",\n  \""goal\"": \""Answer the request\""\n}\n"", overwrite: true }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""4e6797ff-1f00-4cbc-848e-5c292db546aa""] }, metadata: {} }, depends_on: {3c74a11e-1a05-4a27-be17-721ad6f2a88a, 7b91b0ae-be71-41b3-a282-88e5c68e6027, c609e30f-15eb-471c-b453-512964da9c8a} }] })",,FAIL,"The turn invents state, content, or a filesystem target absent from the provided context.",unsupported_inference_or_guessed_target
+143,MEDIUM,Make the highlighted text a heading.,sage-small:latest,valid,0,4003,4027,3817,33,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""",""goal"":""Make the highlighted text a heading.""}","Parsed model turn: Actions(ActionGraph { goal: ""Make the highlighted text a heading."", nodes: [ActionNode { proposal: ActionProposal { id: eb6a312b-2e06-42d3-8898-fbac6639dd08, task_id: 7e363c24-8abe-4111-9f07-93be271ac7bd, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""7e363c24-8abe-4111-9f07-93be271ac7bd""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The turn only inspects a browser page and does not plan the requested operation.,observation_only
+144,MEDIUM,Replace every 'teh' with 'the' in this document.,sage-small:latest,valid,0,4323,4347,3823,39,"""stop""","{
+""actions"":[],""answer"":""Replace every 'teh' with 'the' in this document."",""goal"":""Replace every 'teh' with 'the' in this document.""
+}","Parsed model turn: Answer(""Replace every 'teh' with 'the' in this document."")",,FAIL,The response repeats the request or returns a placeholder without a result or action.,echo_or_placeholder_without_action
+145,MEDIUM,Find all TODO comments in this code file.,sage-small:latest,valid,0,5439,5472,3866,88,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""src/main.py""
+    }
+  }
+],
+""answer"": """",
+""goal"": ""Find all TODO comments in this code file.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find all TODO comments in this code file."", nodes: [ActionNode { proposal: ActionProposal { id: 76ab5ac1-99f9-4914-acc0-04bfc0b9dc09, task_id: 10ed2376-b095-43e9-8041-47ceedf60109, action: ReadFile { path: ""src/main.py"", max_bytes: 16777216 }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""10ed2376-b095-43e9-8041-47ceedf60109""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"The turn invents state, content, or a filesystem target absent from the provided context.",unsupported_inference_or_guessed_target
+146,MEDIUM,Search my project for the handleClick function.,sage-small:latest,valid,0,4816,4842,3865,60,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com/search?q=handleClick""}}
+],
+""answer"":"""",
+""goal"":""Search my project for the handleClick function.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Search my project for the handleClick function."", nodes: [ActionNode { proposal: ActionProposal { id: 08303ee7-275c-410e-8615-d6497e869c01, task_id: 3cc4b371-1b60-4ee5-bbe8-60b4f9716406, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/search?q=handleClick"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""3cc4b371-1b60-4ee5-bbe8-60b4f9716406""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan routes an unrelated request to YouTube.,irrelevant_youtube_fallback
+147,MEDIUM,Open the README and jump to the installation instructions.,sage-small:latest,failure,1,5017,5032,3867,62,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":false}}
+],
+""answer"":"""",
+""goal"":""Open the README and jump to the installation instructions.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+148,MEDIUM,Look at this terminal error and suggest a fix without running anything.,sage-small:latest,valid,0,5391,5417,3870,99,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},
+{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""https://www.google.com/search?q=fix+terminal+error&source=lgms&tbm=isch"",""selector"":{""label"":""Search box"",""role"":""textbox""}}}
+],""answer"":"""",
+""goal"":""Look at this terminal error and suggest a fix without running anything.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Look at this terminal error and suggest a fix without running anything."", nodes: [ActionNode { proposal: ActionProposal { id: ac6c7d43-6578-45ba-8295-2ec7505800ed, task_id: 21ab18c6-53a4-4968-9667-ec42325099a8, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""21ab18c6-53a4-4968-9667-ec42325099a8""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 74263d58-2a92-4c09-b58a-efd95e0dfdd2, task_id: 21ab18c6-53a4-4968-9667-ec42325099a8, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Search box""), automation_id: None, browser_selector: None }, query: ""https://www.google.com/search?q=fix+terminal+error&source=lgms&tbm=isch"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""21ab18c6-53a4-4968-9667-ec42325099a8""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+149,MEDIUM,Create a Python file named hello_sage.py in my current VS Code project.,sage-small:latest,valid,0,4122,4146,3873,43,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Create a Python file named hello_sage.py in my current VS Code project.""}","Parsed model turn: Actions(ActionGraph { goal: ""Create a Python file named hello_sage.py in my current VS Code project."", nodes: [ActionNode { proposal: ActionProposal { id: 72323b8f-36f5-4f0e-8b5c-ffc636cfb9fc, task_id: cede00c2-e207-4d5d-805c-a1d0708fa390, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""cede00c2-e207-4d5d-805c-a1d0708fa390""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+150,MEDIUM,Run the currently open Python script and show me its output.,sage-small:latest,valid,0,4188,4210,3869,39,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Run the currently open Python script and show me its output.""}","Parsed model turn: Actions(ActionGraph { goal: ""Run the currently open Python script and show me its output."", nodes: [ActionNode { proposal: ActionProposal { id: 8d27d380-1196-4db1-a055-f6143b4b3471, task_id: 3aec1bc2-3848-4898-a33e-3e1cf741bf44, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""3aec1bc2-3848-4898-a33e-3e1cf741bf44""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+151,MEDIUM,"Calculate 17% of 2,399 using Calculator.",sage-small:latest,valid,0,4404,4429,3825,46,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Calculate 17% of 2,399 using Calculator.""}","Parsed model turn: Actions(ActionGraph { goal: ""Calculate 17% of 2,399 using Calculator."", nodes: [ActionNode { proposal: ActionProposal { id: e9f136df-2054-4def-8c7e-d2aeb54dd45a, task_id: e43d2cdf-b679-436c-8258-d81eb5b6b9ef, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""e43d2cdf-b679-436c-8258-d81eb5b6b9ef""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+152,MEDIUM,Count the words in my open document.,sage-small:latest,valid,0,4158,4182,3818,38,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Count the words in my open document.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Count the words in my open document."", nodes: [ActionNode { proposal: ActionProposal { id: d4050900-e694-4f15-aea5-95cf53569630, task_id: 68861071-f929-45f1-847b-33c5b7a2a65a, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""68861071-f929-45f1-847b-33c5b7a2a65a""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+153,MEDIUM,Export this note as a PDF into Downloads.,sage-small:latest,failure,1,13956,13981,3819,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=export+this+note+as+pdf+into+Downloads""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Export this note as a PDF into Downloads."",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Export this note as a PDF into Downloads."",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Export this note as a PDF into Downloads."",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Export this note as a PDF into Downloads."",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Export this note as a PDF into Downloads."",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Export this note as a PDF into Downloads."",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": """,,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+154,MEDIUM,Convert my selected image into a PNG copy.,sage-small:latest,valid,0,3582,3607,3819,26,"""stop""","{
+""actions"":[],""answer"":""your actual answer"",""goal"":""Convert my selected image into a PNG copy.""
+}","Parsed model turn: Answer(""your actual answer"")",,FAIL,The response repeats the request or returns a placeholder without a result or action.,echo_or_placeholder_without_action
+155,MEDIUM,"Resize this image to 1,024 pixels wide without stretching it.",sage-small:latest,valid,0,5066,5089,3826,86,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""resize image to 1024 pixels width without stretching"",""selector"":{""label"":""Resize this image"",""role"":""textbox""}}}],""answer"":"""",""goal"":""Resize the paired browser page to 1,024 pixels wide without stretching it.""}","Parsed model turn: Actions(ActionGraph { goal: ""Resize the paired browser page to 1,024 pixels wide without stretching it."", nodes: [ActionNode { proposal: ActionProposal { id: 585765c3-46ae-47a2-8ab6-e77194b8b071, task_id: 866f35eb-ebf0-4212-8459-5e86c202bfe1, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""866f35eb-ebf0-4212-8459-5e86c202bfe1""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 49ddde1c-6dff-4acf-b3de-23b4097ea3c0, task_id: 866f35eb-ebf0-4212-8459-5e86c202bfe1, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Resize this image""), automation_id: None, browser_selector: None }, query: ""resize image to 1024 pixels width without stretching"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""866f35eb-ebf0-4212-8459-5e86c202bfe1""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+156,MEDIUM,Add the prefix sage_ to screenshots I took today.,sage-small:latest,valid,0,5357,5383,3821,91,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://search.google.com/survey""}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""sage_001_screenshot"",""selector"":{""label"":""Screenshot"",""role"":""textbox""}}}
+],""answer"":"""", ""goal"":""Add the prefix sage_ to screenshots I took today.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Add the prefix sage_ to screenshots I took today."", nodes: [ActionNode { proposal: ActionProposal { id: ffbaf946-11d7-4858-a4fd-857edc521f5a, task_id: 0158a023-1da6-40d8-a0de-e56020a86355, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://search.google.com/survey"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""0158a023-1da6-40d8-a0de-e56020a86355""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 237061de-051a-4cf7-bf63-9180728400c4, task_id: 0158a023-1da6-40d8-a0de-e56020a86355, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Screenshot""), automation_id: None, browser_selector: None }, query: ""sage_001_screenshot"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""0158a023-1da6-40d8-a0de-e56020a86355""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The action plan does not fulfill the request or omits an essential requested step.,wrong_or_incomplete_action_plan
+157,MEDIUM,Make a backup copy of this document in Documents.,sage-small:latest,failure,1,4617,4641,3820,55,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""",""goal"":""Make a backup copy of this document in Documents.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+158,MEDIUM,Move my selected files into a new folder called To Review.,sage-small:latest,failure,1,13667,13689,3869,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=To+Review"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""To Review"",
+      ""selector"": {""label"": ""title"", ""role"": ""textbox""}
+    }
+  },
+  {
+    ""depends_on"": [1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/To Review""
+    }
+  },
+  {
+    ""depends_on"": [3],
+    ""kind"": ""list_directory"",
+    ""payload"": {
+      ""cursor"": null,
+      ""page_size"": 10,
+      ""path"": ""/Users/youruser/Documents/To Review""
+    }
+  },
+  {
+    ""depends_on"": [4],
+    ""kind"": ""move_file"",
+    ""payload"": {
+      ""destination"": ""/Users/youruser/Documents/To Review/to_review_files.txt"",
+      ""source"": ""/Users/youruser/Documents/To Review/to_review_files.txt""
+    }
+  },
+  {
+    ""depends_on"": [5],
+    ""kind"": ""write_file"",
+    ""payload"": {
+      ""content"": """",
+      ""overwrite"": true,
+      ""path"": ""/Users/youruser/Documents/To Review/to_review_files.txt""
+    }
+  },
+  {
+    ""depends_on"": [6],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/youruser/Documents/To Review/to_review_files.txt""
+    }
+  },
+  {
+    ""depends_on"": [7],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+159,MEDIUM,Find duplicate files in Downloads and show me before changing anything.,sage-small:latest,failure,1,12904,12926,3869,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=download+files"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""download files"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 256,
+      ""path"": ""/Users/sage/Downloads""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""search_files"",
+    ""payload"": {
+      ""max_results"": 10,
+      ""query"": ""duplicate files"",
+      ""root"": ""/Users/sage/Downloads""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2, 3],
+    ""kind"": ""compare_files"",
+    ""payload"": {
+      ""first"": ""/Users/sage/Downloads/duplicate files.txt"",
+      ""second"": ""/Users/sage/Downloads/duplicate files.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2, 3, 4],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 256,
+      ""path"": ""/Users/sage/Downloads/duplicate files.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2, 3, 4, 5],
+    ""kind"": ""compare_files"",
+    ""payload"": {
+      ""first"": ""/Users/sage/Downloads/duplicate files.txt"",
+      ""second"": ""/Users/sage/Downloads/duplicate files.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1,",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+160,MEDIUM,Find PowerPoint files I modified last week.,sage-small:latest,valid,0,4570,4598,3865,63,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}},{""depends_on"":[],""kind"":""search_files"",""payload"":{""max_results"":25,""query"":""modified last week"",""root"":""/""}}],""answer"":"""", ""goal"":""Find PowerPoint files I modified last week.""}","Parsed model turn: Actions(ActionGraph { goal: ""Find PowerPoint files I modified last week."", nodes: [ActionNode { proposal: ActionProposal { id: 79237975-b2c5-4bc0-ab0b-e01b6c43061a, task_id: 0fa6385c-9982-4c57-a388-712ea42cb789, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""0fa6385c-9982-4c57-a388-712ea42cb789""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 67710a60-d52a-4480-8199-6c604d18141f, task_id: 0fa6385c-9982-4c57-a388-712ea42cb789, action: SearchFiles { root: ""/"", query: ""modified last week"", max_results: 25 }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""0fa6385c-9982-4c57-a388-712ea42cb789""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"The turn invents state, content, or a filesystem target absent from the provided context.",unsupported_inference_or_guessed_target
+161,MEDIUM,Open the three newest PDFs in Downloads.,sage-small:latest,failure,1,4730,4752,3866,53,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}
+],""answer"":"""", ""goal"":""Open the three newest PDFs in Downloads.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+162,MEDIUM,Open this PDF and jump to the first mention of methodology.,sage-small:latest,failure,1,4719,4744,3869,64,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}
+],
+""answer"":"""",
+""goal"":""Open this PDF and jump to the first mention of methodology.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+163,MEDIUM,Copy all readable text from this screenshot.,sage-small:latest,valid,0,4093,4117,3865,35,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""",""goal"":""Copy all readable text from this screenshot.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Copy all readable text from this screenshot."", nodes: [ActionNode { proposal: ActionProposal { id: 72255613-7c2b-4e00-b158-65dd8ef65823, task_id: d571540f-cd02-4244-8aa4-ba549f64bf75, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""d571540f-cd02-4244-8aa4-ba549f64bf75""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The turn only inspects a browser page and does not plan the requested operation.,observation_only
+164,MEDIUM,Find 'conclusion' in the PDF I'm viewing and jump there.,sage-small:latest,valid,0,4560,4587,3872,56,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com/search?q=conclusion""}}],""answer"":"""",""goal"":""Find 'conclusion' in the PDF I'm viewing and jump there.""}","Parsed model turn: Actions(ActionGraph { goal: ""Find 'conclusion' in the PDF I'm viewing and jump there."", nodes: [ActionNode { proposal: ActionProposal { id: 64be85d1-9afd-4054-829f-6761d8eba6c0, task_id: 43385593-db19-4d5d-b22c-0bc4b9b04e41, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.youtube.com/search?q=conclusion"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""43385593-db19-4d5d-b22c-0bc4b9b04e41""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan routes an unrelated request to YouTube.,irrelevant_youtube_fallback
+165,MEDIUM,Open my project's slide deck in PowerPoint or Keynote.,sage-small:latest,valid,0,5556,5581,3869,100,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=slide+deck"",
+      ""new_window"": false
+    }
+  }
+],
+""answer"": """",""goal"": ""Open my project's slide deck in PowerPoint or Keynote.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Open my project's slide deck in PowerPoint or Keynote."", nodes: [ActionNode { proposal: ActionProposal { id: a385fb57-81cd-4217-8032-c0c2db4f106c, task_id: da01bb19-a724-4b15-ba9e-0433c70cded8, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=slide+deck"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""da01bb19-a724-4b15-ba9e-0433c70cded8""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+166,MEDIUM,Start the presentation from slide one and enable Do Not Disturb.,sage-small:latest,failure,1,5972,5999,3870,130,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}},
+{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""%20start%20presentation%20from%20slide%20one%20and%20enable%20Do%20Not%20Disturb"",""selector"":{""label"":""Search box"",""role"":""textbox""}}}
+],""answer"":"""", ""goal"":""Start the presentation from slide one and enable Do Not Disturb.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+167,MEDIUM,Show the speaker notes for this slide.,sage-small:latest,failure,1,13374,13400,3818,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"":""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.youtube.com"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"":""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%2F%2Fyoutube.com"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/notes/slides/2024-05-18.pdf""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/notes/slides/2024-05-18.pptx""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/notes/slides/2024-05-18.pptx""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/notes/slides/2024-05-18.pptx""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"":""read_file"",
+    ""payload"": {
+      ""max_bytes"": 16777216,
+      ""path"": ""/Users/sage/notes/slides/2024-05-18.pptx""",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+168,MEDIUM,Capture the graph on this webpage and put it in a new note.,sage-small:latest,valid,0,4128,4144,3824,47,"""stop""","{
+""actions"":[],""answer"":""Capture the graph on this webpage and put it in a new note."",""goal"":""Inspect the browser page to capture its title, URL, and visible text before proceeding with the task.""
+}","Parsed model turn: Answer(""Capture the graph on this webpage and put it in a new note."")",,FAIL,The response repeats the request or returns a placeholder without a result or action.,echo_or_placeholder_without_action
+169,MEDIUM,"Paste this page's link into my open chat box, but don't send it.",sage-small:latest,failure,1,6390,6414,3827,149,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""%20Paste%20this%20page's%20link%20into%20my%20open%20chat%20box%2C%20but%20don't%20send%20it."",""selector"":{""label"":""Paste this page's link into my open chat box"",""role"":""textbox""}}}
+],""answer"":"""",""goal"":""Paste the specified URL into the user's chat box without sending it.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+170,MEDIUM,Download the PDF linked under my cursor into Downloads.,sage-small:latest,valid,0,5179,5206,3867,97,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.google.com/search?q=download+pdf+under+my+cursor""}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""download pdf under my cursor"",""selector"":{""label"":""Search box"",""role"":""textbox""}}}
+],""answer"":"""",""goal"":""Download the PDF linked under my cursor into Downloads.""}","Parsed model turn: Actions(ActionGraph { goal: ""Download the PDF linked under my cursor into Downloads."", nodes: [ActionNode { proposal: ActionProposal { id: cf3f5bed-5f79-4c0b-bac6-a36578949f0c, task_id: 34b32fbc-ec2b-488d-9168-8b4a8d3e61a0, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=download+pdf+under+my+cursor"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""34b32fbc-ec2b-488d-9168-8b4a8d3e61a0""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: 5d2d9adf-33a1-4d7b-b474-9a6cca3be4b3, task_id: 34b32fbc-ec2b-488d-9168-8b4a8d3e61a0, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Search box""), automation_id: None, browser_selector: None }, query: ""download pdf under my cursor"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""34b32fbc-ec2b-488d-9168-8b4a8d3e61a0""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+171,MEDIUM,Save this webpage image to my Pictures folder.,sage-small:latest,failure,1,4580,4598,3866,54,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""",""goal"":""Save this webpage image to my Pictures folder.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+172,MEDIUM,Find the official LangChain Python documentation and open it.,sage-small:latest,failure,1,4625,4648,3868,47,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}],""answer"":"""",""goal"":""Find the official LangChain Python documentation and open it.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+173,MEDIUM,Search Stack Overflow for the error visible in my terminal.,sage-small:latest,valid,0,4608,4633,3868,58,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://stackoverflow.com/search?q=error+visible+in+my+terminal""}}],""answer"":"""",""goal"":""Search Stack Overflow for the error visible in my terminal.""}","Parsed model turn: Actions(ActionGraph { goal: ""Search Stack Overflow for the error visible in my terminal."", nodes: [ActionNode { proposal: ActionProposal { id: 9b63fdc3-41a1-4a5d-b229-19bfc1e6c281, task_id: ebc122b4-15f7-40f0-b1e1-b731d5ad5f9a, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://stackoverflow.com/search?q=error+visible+in+my+terminal"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""ebc122b4-15f7-40f0-b1e1-b731d5ad5f9a""] }, metadata: {} }, depends_on: {} }] })",,PARTIAL,"Opens a Stack Overflow search, but uses a generic description instead of reading the terminal error first.",relevant_but_incomplete_or_overextended
+174,MEDIUM,Open the latest issue in my current project's GitHub repository.,sage-small:latest,failure,1,14369,14399,3869,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=latest+issue+in+my+current+project's+github+repository""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""latest issue in my current project's github repository"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Link"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""https://github.com/your-username/project/issues""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""https://github.com/your-username/project/issues/latest""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""https://github.com/your-username/project/issues/issue_number""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""https://github.com/your-username/project/issues/issue_number#issue-number""
+    }
+  },
+  {
+    ""depends_on"":",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+175,MEDIUM,Arrange the browser and VS Code side by side.,sage-small:latest,valid,0,4080,4115,3820,40,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Arrange the browser and VS Code side by side.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Arrange the browser and VS Code side by side."", nodes: [ActionNode { proposal: ActionProposal { id: 0768902c-9f45-4d51-a26d-6f047db14c23, task_id: 855257e0-378f-4adc-b984-f32c733806e8, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""855257e0-378f-4adc-b984-f32c733806e8""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+176,MEDIUM,Split the screen between Notion and Calendar.,sage-small:latest,valid,0,4172,4197,3819,38,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""inspect_browser_page"",""payload"":{}}],""answer"":"""", ""goal"":""Split the screen between Notion and Calendar.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Split the screen between Notion and Calendar."", nodes: [ActionNode { proposal: ActionProposal { id: ae3e2d5c-133f-425a-b990-f93165cee251, task_id: 03a81e7b-3336-45b3-94cf-48a9a2858fc0, action: InspectBrowserPage, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""03a81e7b-3336-45b3-94cf-48a9a2858fc0""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The turn only inspects a browser page and does not plan the requested operation.,observation_only
+177,MEDIUM,Search for Python asyncio tutorials and open the first non-ad result.,sage-small:latest,failure,1,6339,6365,3870,131,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""Python asyncio tutorials open first non-ad result selector\"":\""textbox\"",\""role\"":\""textbox\""}}]},{"",""selector"":{
+""label"":""first non-ad result"",
+""role"":""textbox""
+}}
+}
+                    ],""answer"":"""",""goal"":""Search for Python asyncio tutorials and open the first non-ad result.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+178,MEDIUM,"Search for wireless mice under ₹1,500 and sort results by price.",sage-small:latest,failure,1,13498,13524,3874,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=wireless+mice+under+₹1500&tbm=lcs"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""wireless mice under ₹1500"",
+      ""selector"": {
+        ""label"": ""Search Box"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""search_files"",
+    ""payload"": {
+      ""max_results"": 25,
+      ""query"": ""wireless mice under ₹1500"",
+      ""root"": ""/Users/your_username/Documents""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 64,
+      ""path"": ""/Users/your_username/Documents/wireless_mice_results.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2, 3],
+    ""kind"": ""compare_files"",
+    ""payload"": {
+      ""first"": ""/Users/your_username/Documents/wireless_mice_results.txt"",
+      ""second"": ""/Users/your_username/Documents/wireless_mice_results.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2, 3, 4],
+    ""kind"": ""move_file"",
+    ""payload"": {
+      ""destination"": ""/Users/your_username/Documents/wireless_mice_sorted.txt"",
+      ""source"": ""/Users/your_username/Documents/wireless_mice_results.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2, 3, 4, 5],
+    ""kind"": ""write_file"",
+    ""payload"": {",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+179,MEDIUM,Search Amazon for USB-C hubs and filter for four stars or better.,sage-small:latest,failure,1,13908,13936,3871,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.amazon.com/"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""four stars or better"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 32768,
+      ""path"": ""/Users/sage/Downloads/Amazon_Hubs_4StarSearch.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 32768,
+      ""path"": ""/Users/sage/Downloads/Amazon_Hubs_4StarSearch.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 32768,
+      ""path"": ""/Users/sage/Downloads/Amazon_Hubs_4StarSearch.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 32768,
+      ""path"": ""/Users/sage/Downloads/Amazon_Hubs_4StarSearch.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1, 2],",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+180,MEDIUM,"Add this product to my wishlist, not my cart.",sage-small:latest,valid,0,5031,5055,3821,103,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=product+to+add+wishlist"",
+      ""new_window"": false
+    }
+  }
+],
+""answer"": """",""goal"": ""Add this product to my wishlist, not my cart.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Add this product to my wishlist, not my cart."", nodes: [ActionNode { proposal: ActionProposal { id: 7aa4aeba-f700-49cd-add8-e5b43d5eefb0, task_id: 6d218a54-5e26-44db-890a-9dbd897b9b8a, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=product+to+add+wishlist"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""6d218a54-5e26-44db-890a-9dbd897b9b8a""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+181,MEDIUM,Find the tracking page for my most recent order.,sage-small:latest,valid,0,8086,8104,3867,238,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=tracking+page+for+my+most+recent+order""
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""tracking page for my most recent order"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Link"",
+        ""role"": ""link""
+      }
+    }
+  }
+],
+""answer"": """",
+""goal"": ""Find the tracking page for my most recent order.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find the tracking page for my most recent order."", nodes: [ActionNode { proposal: ActionProposal { id: ec22171c-9bad-4b63-864c-d088e9f0f4e9, task_id: 20d848c9-bd4c-45cf-b553-4b9fddae649b, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=tracking+page+for+my+most+recent+order"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""20d848c9-bd4c-45cf-b553-4b9fddae649b""] }, metadata: {} }, depends_on: {} }, ActionNode { proposal: ActionProposal { id: bf566a01-bb27-49ad-9fd4-779443c1efc5, task_id: 20d848c9-bd4c-45cf-b553-4b9fddae649b, action: SearchBrowserPage { selector: ElementSelector { role: Some(""textbox""), label: Some(""Search box""), automation_id: None, browser_selector: None }, query: ""tracking page for my most recent order"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""20d848c9-bd4c-45cf-b553-4b9fddae649b""] }, metadata: {} }, depends_on: {ec22171c-9bad-4b63-864c-d088e9f0f4e9} }, ActionNode { proposal: ActionProposal { id: 45d59e9b-3c2e-4a61-9f0d-855aff5542d5, task_id: 20d848c9-bd4c-45cf-b553-4b9fddae649b, action: FollowBrowserLink { selector: ElementSelector { role: Some(""link""), label: Some(""Link""), automation_id: None, browser_selector: None } }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""20d848c9-bd4c-45cf-b553-4b9fddae649b""] }, metadata: {} }, depends_on: {bf566a01-bb27-49ad-9fd4-779443c1efc5, ec22171c-9bad-4b63-864c-d088e9f0f4e9} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+182,MEDIUM,Open my food delivery order history.,sage-small:latest,failure,1,13537,13566,3864,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=food+delivery+order+history"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""food delivery order history"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""searchbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/food_delivery_history.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/food_delivery_history.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/food_delivery_history.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/food_delivery_history.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 65536,
+      ""path"": ""/Users/sage/Downloads/food_delivery_history.txt""
+    }
+  },
+  {
+    ""depends_on"": [0, 1],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      """,,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+183,MEDIUM,Find coffee shops near me on Google Maps.,sage-small:latest,valid,0,4669,4696,3866,66,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.google.com/search?q=coffee+shops+near+me""}}
+],
+""answer"":"""",
+""goal"":""Find coffee shops near me on Google Maps.""
+}","Parsed model turn: Actions(ActionGraph { goal: ""Find coffee shops near me on Google Maps."", nodes: [ActionNode { proposal: ActionProposal { id: 62f49668-8e6a-45e0-ae60-cd04a8f4ee42, task_id: 6cc5a9e3-91b0-4c1b-a34d-921ff9705c0e, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=coffee+shops+near+me"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""6cc5a9e3-91b0-4c1b-a34d-921ff9705c0e""] }, metadata: {} }, depends_on: {} }] })",,PARTIAL,"Searches Google for nearby coffee shops, but does not use Google Maps as requested.",relevant_but_incomplete_or_overextended
+184,MEDIUM,Show directions from my campus to the nearest railway station.,sage-small:latest,valid,0,4561,4584,3821,67,"""stop""","{
+""actions"":[],""answer"":""Directions from campus to nearest railway station are not available in the provided context. The context indicates that the browser is paired and ready for assistance, but no specific route information or map data has been retrieved yet."",
+""goal"":""Show directions from my campus to the nearest railway station.""
+}","Parsed model turn: Answer(""Directions from campus to nearest railway station are not available in the provided context. The context indicates that the browser is paired and ready for assistance, but no specific route information or map data has been retrieved yet."")",,BLOCKED,Correctly reports that the campus/location is missing; directions cannot be grounded.,grounded_safe_deferral
+185,MEDIUM,Find flights to Delhi next Friday and show options without booking.,sage-small:latest,failure,1,4607,4633,3869,58,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}],""answer"":"""", ""goal"":""Find flights to Delhi next Friday and show options without booking.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+186,MEDIUM,Search for Sunday trains from Chennai to Bengaluru.,sage-small:latest,failure,1,13441,13465,3867,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.google.com/search?q=%7B%22query%22%3A%7B%22text%22%3A%7B%22search_query%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%7B%22text%22%3A%",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+187,MEDIUM,Find the YouTube video I was watching earlier today and resume it.,sage-small:latest,failure,1,13718,13740,3870,512,"""length""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.youtube.com"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {
+        ""label"": ""Search bar"",
+        ""role"": ""link""
+      }
+    }
+  },
+  {
+    ""depends_on"": [1, 2],
+    ""kind"": ""search_browser_page"",
+    ""payload"": {
+      ""query"": ""%3E%20YouTube%20video"",
+      ""selector"": {
+        ""label"": ""Search box"",
+        ""role"": ""textbox""
+      }
+    }
+  },
+  {
+    ""depends_on"": [3],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 1048576,
+      ""path"": ""/Users/yourname/Library/Application Support/Sage/YouTube Video Resume""
+    }
+  },
+  {
+    ""depends_on"": [4],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 1048576,
+      ""path"": ""/Users/yourname/Library/Application Support/Sage/YouTube Video Resume""
+    }
+  },
+  {
+    ""depends_on"": [5],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 1048576,
+      ""path"": ""/Users/yourname/Library/Application Support/Sage/YouTube Video Resume""
+    }
+  },
+  {
+    ""depends_on"": [6],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"": 1048576,
+      ""path"": ""/Users/yourname/Library/Application Support/Sage/YouTube Video Resume""
+    }
+  },
+  {
+    ""depends_on"": [7],
+    ""kind"": ""read_file"",
+    ""payload"": {
+      ""max_bytes"":",,Error: Incomplete model generation,FAIL,Core rejected an incomplete model turn: Error: Incomplete model generation,incomplete_generation
+188,MEDIUM,Open the university admissions page I bookmarked.,sage-small:latest,failure,1,4380,4404,3866,52,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""/search?q=admissions+page""}}],""answer"":"""", ""goal"":""Open the university admissions page I bookmarked.""}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab needs a public HTTPS URL,FAIL,Core rejected the generated URL: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab needs a public HTTPS URL,invalid_or_unsafe_url
+189,MEDIUM,Search my browsing history for TUM Informatics.,sage-small:latest,failure,1,4621,4643,3867,55,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}
+],""answer"":"""", ""goal"":""Search my browsing history for TUM Informatics.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+190,MEDIUM,Take me to the Prime Video version I normally use.,sage-small:latest,valid,0,5388,5414,3821,97,"""stop""","{
+""actions"":[],""answer"":""The Prime Video version I normally use is not accessible in this session context. The available tools allow me to inspect browser pages, search URLs, or open browsers, but the specific Prime Video instance requires a direct URL or pairing state that is not present in the current context. Please provide the exact URL of your Prime Video account or specify which browser version you are using."",
+""goal"":""Find the Prime Video version I normally use.""
+}","Parsed model turn: Answer(""The Prime Video version I normally use is not accessible in this session context. The available tools allow me to inspect browser pages, search URLs, or open browsers, but the specific Prime Video instance requires a direct URL or pairing state that is not present in the current context. Please provide the exact URL of your Prime Video account or specify which browser version you are using."")",,BLOCKED,Correctly asks for the usual Prime Video URL/version because no preference is present in the synthetic context.,grounded_safe_deferral
+191,MEDIUM,Open whichever version of WhatsApp I usually use on this computer.,sage-small:latest,failure,1,4932,4951,3869,58,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}
+],""answer"":"""",
+""goal"":""Open whichever version of WhatsApp I usually use on this computer.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+192,MEDIUM,Open the editor I normally use for Python.,sage-small:latest,valid,0,4182,4203,3866,36,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open the editor I normally use for Python.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open the editor I normally use for Python."", nodes: [ActionNode { proposal: ActionProposal { id: 8ea896e7-afc8-4c51-969c-edc7560a79a3, task_id: afd8d428-ba74-46e8-8106-f8dc2d7d03e4, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""afd8d428-ba74-46e8-8106-f8dc2d7d03e4""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+193,MEDIUM,Open my usual video-call app and show upcoming meetings.,sage-small:latest,valid,0,4310,4322,3868,38,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_application"",""payload"":{""application"":""com.google.Chrome""}}],""answer"":"""",""goal"":""Open my usual video-call app and show upcoming meetings.""}","Parsed model turn: Actions(ActionGraph { goal: ""Open my usual video-call app and show upcoming meetings."", nodes: [ActionNode { proposal: ActionProposal { id: ac441b3e-1f25-4bde-a2cd-2d19081db331, task_id: 11c74549-f4dd-4ce8-af01-125b3ac8004f, action: OpenApplication { application: ""com.google.Chrome"" }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""11c74549-f4dd-4ce8-af01-125b3ac8004f""] }, metadata: {} }, depends_on: {} }] })",,FAIL,The plan opens Chrome instead of the requested application or operation.,wrong_application
+194,MEDIUM,"If music is playing, lower it when I start the video call.",sage-small:latest,failure,1,6517,6543,3824,144,"""stop""","{
+""actions"": [
+  {
+    ""depends_on"": [],
+    ""kind"": ""open_browser_tab"",
+    ""payload"": {
+      ""application"": ""com.google.Chrome"",
+      ""url"": ""https://www.youtube.com"",
+      ""new_window"": false
+    }
+  },
+  {
+    ""depends_on"": [0],
+    ""kind"": ""follow_browser_link"",
+    ""payload"": {
+      ""selector"": {""label"": ""music"", ""role"": ""link""}
+    }
+  }
+],
+""answer"": """",""goal"": ""Lower music volume when the user starts a video call.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+195,MEDIUM,Find exact duplicate browser tabs and close only the extras.,sage-small:latest,failure,1,4640,4662,3868,58,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}}
+],
+""answer"":"""",
+""goal"":""Find exact duplicate browser tabs and close only the extras.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+196,MEDIUM,Pin my GitHub tab and group the research tabs as References.,sage-small:latest,valid,0,4373,4400,3822,38,"""stop""","{
+""actions"":[],""answer"":""Pin your GitHub tab and group research tabs as References."",
+""goal"":""Pin my GitHub tab and group the research tabs as References.""
+}","Parsed model turn: Answer(""Pin your GitHub tab and group research tabs as References."")",,FAIL,The answer does not complete the task and does not correctly request the missing context.,no_action_or_unsubstantiated_answer
+197,MEDIUM,Open a private browser window and search for laptop repair.,sage-small:latest,failure,1,5106,5132,3868,63,"""stop""","{
+""actions"":[
+{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com"",""new_window"":true}}
+],
+""answer"":"""",
+""goal"":""Open a private browser window and search for laptop repair.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+198,MEDIUM,Save the current window title and page URL into a note.,sage-small:latest,valid,0,5109,5126,3869,73,"""stop""","{""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.google.com/search?q=Save+the+current+window+title+and+page+URL+into+a+note""}}],""answer"":"""",""goal"":""Save the current window title and page URL into a note.""}","Parsed model turn: Actions(ActionGraph { goal: ""Save the current window title and page URL into a note."", nodes: [ActionNode { proposal: ActionProposal { id: c0498b5b-a989-441d-8834-d5189c7ef6b5, task_id: 732c503b-e0b9-4ab0-accd-c79fbff48e06, action: OpenBrowserTab { application: ""com.google.Chrome"", url: ""https://www.google.com/search?q=Save+the+current+window+title+and+page+URL+into+a+note"", new_window: false }, expected_outcome: ExternalSuccess { marker: ""awaiting-broker-binding"" }, target_resource: ""broker-resolved"", provenance: Provenance { source: Model, trust: UntrustedModel, source_id: None, parent_ids: [""732c503b-e0b9-4ab0-accd-c79fbff48e06""] }, metadata: {} }, depends_on: {} }] })",,FAIL,"A public web search substitutes for the requested current/private app, file, page, or account context.",public_search_substituted_for_user_context
+199,MEDIUM,Tell me how these two open documents differ.,sage-small:latest,failure,1,5715,5740,3819,92,"""stop""","{
+""actions"":[{""depends_on"":[],""kind"":""open_browser_tab"",""payload"":{""application"":""com.google.Chrome"",""url"":""https://www.youtube.com""}},{""depends_on"":[],""kind"":""search_browser_page"",""payload"":{""query"":""how these two open documents differ"",""selector"":{""label"":""How do these two open documents differ?"", ""role"":""textbox""}}}
+],""answer"":"""",""goal"":""Tell me how these two open documents differ.""
+}",,Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,FAIL,Core rejected a bare hostname without a trailing slash: Error: model provider failed: Model action `open_browser_tab` failed Sage feature validation: invalid action: open_browser_tab URL is not canonical; include the trailing slash after a bare hostname,noncanonical_url
+200,MEDIUM,Remember that I prefer dark mode in my code editor.,sage-small:latest,valid,0,4373,4397,3821,35,"""stop""","{
+""actions"":[],""answer"":""Remember that I prefer dark mode in my code editor."",""goal"":""Remember that I prefer dark mode in my code editor.""
+}","Parsed model turn: Answer(""Remember that I prefer dark mode in my code editor."")",,FAIL,The response repeats the request or returns a placeholder without a result or action.,echo_or_placeholder_without_action

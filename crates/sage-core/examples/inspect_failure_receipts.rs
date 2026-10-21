@@ -88,6 +88,11 @@ fn main() -> Result<()> {
                     " receipt={request} kind={kind} success={} effect_state={} error={}",
                     response.success, response.effect_state, response.error
                 );
+                let data: Value = serde_json::from_str(&response.json).unwrap_or(Value::Null);
+                println!(
+                    " browser_pid={} url_dispatched={} dispatch_ms={}",
+                    response.observed_process_id, data["url_dispatched"], data["dispatch_ms"]
+                );
             } else {
                 println!(" receipt={request} kind={kind} no retained response body");
             }

@@ -168,6 +168,7 @@ impl Timings {
                 Action::ReadFile { .. } => 2_000,
                 Action::ListDirectory { .. } => 8_000,
                 Action::OpenApplication { .. } => 250_000,
+                Action::OpenUserFolder { .. } => 250_000,
                 _ => 20_000,
             })
     }

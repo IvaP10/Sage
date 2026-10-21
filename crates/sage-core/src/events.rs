@@ -151,6 +151,7 @@ impl EventHub {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateSnapshot {
+    pub browser_tab_opening_connected: bool,
     pub tasks: Vec<Task>,
     pub core_version: String,
     pub storage_locked: bool,

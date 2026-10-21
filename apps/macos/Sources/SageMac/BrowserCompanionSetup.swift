@@ -2,7 +2,9 @@ import AppKit
 import SwiftUI
 
 struct BrowserCompanionSetup: View {
-    @State private var extensionID = ""
+    @Bindable var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("browser.companion.extension_id") private var extensionID = ""
     @State private var status = ""
     @State private var busy = false
 
@@ -10,8 +12,26 @@ struct BrowserCompanionSetup: View {
         extensionID.utf8.count == 32 && extensionID.utf8.allSatisfy { (97...112).contains($0) }
     }
 
+    private var connectionLabel: String {
+        guard model.connectionState == .connected else { return "Sage Core is unavailable" }
+        guard model.browserConnectionCheckedAt != nil else { return "Checking companion connection…" }
+        return model.browserCompanionConnected ? "Connected for new tabs" : "Not connected for new tabs"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(connectionLabel, systemImage: model.browserCompanionConnected && model.connectionState == .connected ? "checkmark.circle" : "circle.dashed")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Button("Refresh connection", action: model.refreshState)
+                    .buttonStyle(SageBorderedButtonStyle())
+                    .disabled(model.connectionState != .connected)
+            }
+            if let checkedAt = model.browserConnectionCheckedAt, model.connectionState == .connected {
+                Text("Connection checked \(checkedAt, style: .time). Refresh after changing the companion.")
+                    .font(.system(size: 11)).foregroundStyle(SageTheme.muted)
+            }
             Text("In Chrome’s Extensions page, turn on Developer mode and choose Load unpacked. Select the bundled companion folder, then paste its extension ID below.")
                 .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
             Button("Show companion folder…") {
@@ -24,12 +44,18 @@ struct BrowserCompanionSetup: View {
             Button(busy ? "Registering…" : "Register with this Sage profile") {
                 register()
             }.buttonStyle(SageBorderedButtonStyle()).disabled(!validID || busy)
-            Text("Registration lets this extension connect to this copy of Sage. Click the companion on the page you want to pair. Page reads and actions keep their own approvals.")
+            Text("After registering, keep Sage open and reload the companion in Chrome to connect immediately. Page pairing is optional and is needed only to read or operate a particular page.")
+                .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
+            Text("Chrome requires tab-address access so Sage can verify the new tab it opens. Chrome’s permission covers tab URLs and titles, but this companion reads only Sage-created tabs and pages you explicitly pair with its toolbar button. Page reads and actions keep their own approvals.")
                 .font(.system(size: 11.5)).foregroundStyle(SageTheme.muted)
             if !status.isEmpty {
                 Text(status).font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                     .fixedSize(horizontal: false, vertical: true).accessibilityLabel(status)
             }
+        }
+        .onAppear { model.refreshState() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { model.refreshState() }
         }
     }
 
@@ -72,6 +98,7 @@ struct BrowserCompanionSetup: View {
                     return message
                 }.value
                 status = message
+                model.refreshState()
             } catch { status = error.localizedDescription }
             busy = false
         }

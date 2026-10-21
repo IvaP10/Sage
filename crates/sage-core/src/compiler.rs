@@ -31,7 +31,7 @@ pub struct ExecutorAvailability {
     pub native_text_entry: bool,
     pub native_activation: bool,
     pub native_toggle: bool,
-    pub native_browser_tab: bool,
+    pub browser_tab_opening: bool,
     pub native_inspection: bool,
     pub browser_dom: bool,
 }
@@ -44,7 +44,7 @@ impl Default for ExecutorAvailability {
             native_text_entry: false,
             native_activation: false,
             native_toggle: false,
-            native_browser_tab: false,
+            browser_tab_opening: false,
             native_inspection: false,
             browser_dom: true,
         }
@@ -105,10 +105,11 @@ impl ActionCompiler {
             return Err(CoreError::ExecutorUnavailable("Application inspection needs a current Sage client with Accessibility allowed. Review setup.".into()));
         }
         if matches!(proposal.action, Action::OpenBrowserTab { .. })
-            && !availability.native_browser_tab
+            && !availability.browser_tab_opening
         {
             return Err(CoreError::ExecutorUnavailable(
-                "Browser opening is unavailable. Review setup to check Accessibility for this Sage build and reconnect the app.".into(),
+                "The Sage Chrome companion is not connected with new-tab support. No URL was sent."
+                    .into(),
             ));
         }
         if matches!(proposal.action, Action::SetApplicationToggle { .. })
@@ -134,7 +135,8 @@ impl ActionCompiler {
             | Action::SelectBrowserOption { .. }
             | Action::FollowBrowserLink { .. }
             | Action::ActivateBrowserControl { .. }
-            | Action::ScrollBrowserPage { .. } => {
+            | Action::ScrollBrowserPage { .. }
+            | Action::BrowserTabControl { .. } => {
                 if availability.browser_dom {
                     candidates.push(candidate(
                         InteractionTier::StructuredIntegration,
@@ -174,13 +176,20 @@ impl ActionCompiler {
                     "identified application",
                 ));
             }
-            Action::OpenBrowserTab { .. }
-                if availability.accessibility && availability.native_browser_tab =>
-            {
+            Action::OpenUserFolder { .. } => {
                 candidates.push(candidate(
                     InteractionTier::StructuredIntegration,
                     ExecutionDomain::Native,
-                    "signed browser URL opening with independent new-tab verification",
+                    "signed Finder standard-folder opening",
+                ));
+            }
+            Action::OpenBrowserTab { .. }
+                if availability.browser_tab_opening && availability.browser_dom =>
+            {
+                candidates.push(candidate(
+                    InteractionTier::StructuredIntegration,
+                    ExecutionDomain::Browser,
+                    "open and verify the requested Chrome tab or window through the Sage companion",
                 ));
             }
             Action::SetApplicationToggle { .. }

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import subprocess
 
 
@@ -42,11 +43,23 @@ def main():
     if not args.package:
         parser.error("Specify --source-id or --package")
     package = args.package.resolve(strict=True)
+    info_plist = package / "Contents" / "Info.plist"
+    try:
+        with info_plist.open("rb") as stream:
+            package_source = plistlib.load(stream).get("SageCoreBuildIdentifier")
+    except (OSError, plistlib.InvalidFileException) as error:
+        parser.error(f"Could not read the package's embedded build identifier: {error}")
+    if not isinstance(package_source, str) or len(package_source) != 64:
+        parser.error("Package has no valid embedded SageCoreBuildIdentifier")
+    if args.expected_source_id and package_source != args.expected_source_id:
+        parser.error("Package does not embed the expected runtime source ID")
     binaries = sorted(path for path in (package / "Contents").rglob("*") if path.is_file()
                       and (path.parent.name == "MacOS" or path.name in ["sage-core", "sage-browser-worker"]))
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root))
-    print(json.dumps({"source_id": source, "commit": commit, "dirty": dirty,
+    print(json.dumps({"source_id": package_source, "checkout_source_id": source,
+                      "matches_current_source": package_source == source,
+                      "commit": commit, "dirty": dirty,
                       "application": str(package), "binaries": {
                           str(path.relative_to(package)): hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in binaries}}, indent=2))

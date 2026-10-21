@@ -3,7 +3,7 @@ import Foundation
 
 @main
 struct NativeActivationSmoke {
-    static func rejects(file: StaticString = #filePath, line: UInt = #line, _ body: () throws -> Void) {
+    static func rejects(file: StaticString = #file, line: UInt = #line, _ body: () throws -> Void) {
         do { try body(); fatalError("Expected native control refusal", file: file, line: line) } catch {}
     }
 

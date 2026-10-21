@@ -10,31 +10,39 @@ struct MainView: View {
     @State private var composerHovering = false
     @State private var hoveredTaskID: String?
     @State private var searchText = ""
-    @State private var activityExpanded = false
     @State private var followingLatest = true
     @AppStorage("sage.sidebar.collapsed") private var sidebarCollapsed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 0) {
-            if sidebarCollapsed {
-                collapsedSidebarRail
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-            } else {
-                sidebar
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-                Rectangle()
-                    .fill(SageTheme.stroke)
-                    .frame(width: 1)
-                    .transition(.opacity)
+        GeometryReader { geometry in
+            HStack(spacing: 0) {
+                if sidebarCollapsed {
+                    collapsedSidebarRail
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                } else {
+                    sidebar(width: SageLayout.sidebarWidth(for: geometry.size.width))
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    Rectangle()
+                        .fill(SageTheme.stroke)
+                        .frame(width: 1)
+                        .transition(.opacity)
+                }
+                if model.setup.visible {
+                    SetupView(model: model)
+                } else if model.settingsVisible {
+                    SettingsView(model: model)
+                } else {
+                    workspace
+                }
             }
-            if model.setup.visible {
-                SetupView(model: model)
-            } else if model.settingsVisible {
-                SettingsView(model: model)
-            } else {
-                workspace
-            }
+            .frame(
+                width: geometry.size.width / SageLayout.interfaceScale,
+                height: geometry.size.height / SageLayout.interfaceScale,
+                alignment: .topLeading
+            )
+            .scaleEffect(SageLayout.interfaceScale, anchor: .topLeading)
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
         }
         .frame(minWidth: 760, minHeight: 560)
         .background(SageTheme.canvas)
@@ -49,7 +57,6 @@ struct MainView: View {
         .onChange(of: model.fileStreamCopyPresented) { if model.fileStreamCopyPresented { model.setup.close() } }
         .onChange(of: model.pendingDecision?.id) { questionAnswer = "" }
         .onChange(of: model.selectedTaskID) {
-            activityExpanded = false
             followingLatest = true
         }
         .onChange(of: model.renameFocusToken) {
@@ -70,13 +77,11 @@ struct MainView: View {
                 model.commitRename()
             }
         }
-        .alert("Couldn't complete that action", isPresented: Binding(
+        .alert("Action not completed", isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } }
         )) {
             Button("OK", role: .cancel) { model.errorMessage = nil }
-        } message: {
-            Text(SageErrorPresentation.conversationCopy(for: model.errorMessage ?? ""))
         }
         .alert("Delete conversation?", isPresented: Binding(
             get: { model.deleteCandidateID != nil },
@@ -124,32 +129,33 @@ struct MainView: View {
         }
     }
 
-    private var sidebar: some View {
+    private func sidebar(width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             sidebarHeader
 
             Button(action: model.newTask) {
                 HStack(spacing: 10) {
                     Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 15, weight: .regular))
+                        .frame(width: 22, height: 22)
+                        .background(SageTheme.hoverFill, in: Circle())
                     Text("New chat")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(SageTypography.sidebar)
                     Spacer(minLength: 0)
-                    Text("⌘ N")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(SageTheme.faint)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 38)
+                .padding(.horizontal, 10)
+                .frame(height: SageLayout.sidebarControlHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(SageSidebarButtonStyle())
             .focusEffectDisabled()
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
+            .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: SageLayout.sidebarControlRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: SageLayout.sidebarControlRadius, style: .continuous).stroke(SageTheme.stroke.opacity(0.6)))
+            .padding(.horizontal, SageLayout.sidebarInset)
+            .help("New chat (⌘N)")
 
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").foregroundStyle(SageTheme.muted)
                 TextField("Search chats", text: $searchText)
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
@@ -162,13 +168,14 @@ struct MainView: View {
                         .accessibilityLabel("Clear chat search")
                 }
             }
-            .font(.system(size: 12))
-            .padding(9)
-            .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: SageLayout.controlRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: SageLayout.controlRadius, style: .continuous).stroke(searchFocused ? SageTheme.accent.opacity(0.65) : .clear))
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 16)
+            .font(SageTypography.sidebar)
+            .padding(.horizontal, 13)
+            .frame(height: SageLayout.sidebarControlHeight)
+            .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: SageLayout.sidebarControlRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: SageLayout.sidebarControlRadius, style: .continuous).stroke(searchFocused ? SageTheme.strongStroke : .clear))
+            .padding(.horizontal, SageLayout.sidebarInset)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
             .background {
                 Button("Search chats") { searchFocused = true }
                     .keyboardShortcut("f", modifiers: [.command])
@@ -176,7 +183,7 @@ struct MainView: View {
             }
 
             ScrollView(.vertical) {
-                LazyVStack(spacing: 2) {
+                LazyVStack(spacing: 0) {
                     if filteredTasks.isEmpty {
                         Group {
                             if searchText.isEmpty && model.storageLocked {
@@ -198,25 +205,32 @@ struct MainView: View {
                                 Text(searchText.isEmpty ? "Your conversations will appear here." : "No matching chats")
                             }
                         }
-                            .font(.system(size: 12))
+                            .font(SageTypography.secondary)
                             .foregroundStyle(SageTheme.faint)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, SageLayout.sidebarInset)
+                            .padding(.vertical, 6)
                     } else {
                         if !pinnedTasks.isEmpty {
                             sidebarSection("Pinned")
                             ForEach(pinnedTasks, id: \.taskID) { task in taskRow(task) }
                         }
                         if !recentTasks.isEmpty {
-                            sidebarSection(searchText.isEmpty ? "Recent" : "Results")
-                            ForEach(recentTasks, id: \.taskID) { task in taskRow(task) }
+                            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                ForEach(historySections, id: \.section) { group in
+                                    sidebarSection(group.section.rawValue)
+                                    ForEach(group.tasks, id: \.taskID) { task in taskRow(task) }
+                                }
+                            } else {
+                                sidebarSection("Results")
+                                ForEach(recentTasks, id: \.taskID) { task in taskRow(task) }
+                            }
                         }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                .padding(.horizontal, SageLayout.sidebarInset)
+                .padding(.bottom, 6)
             }
             .frame(maxHeight: .infinity)
             .scrollIndicators(.automatic)
@@ -230,8 +244,8 @@ struct MainView: View {
                 }
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 18)
-                .padding(.bottom, 10)
+                .padding(.horizontal, SageLayout.sidebarInset)
+                .padding(.bottom, 8)
             }
 
             if model.decisionCount > 0 {
@@ -254,28 +268,11 @@ struct MainView: View {
             }
 
             Rectangle().fill(SageTheme.stroke).frame(height: 1)
-                .padding(.horizontal, 18).padding(.bottom, 16)
+                .padding(.horizontal, SageLayout.sidebarInset).padding(.bottom, 6)
             connectionIndicator
-
-            Button {
-                model.settingsVisible = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("Settings")
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(SageSidebarButtonStyle(selected: model.settingsVisible))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 14)
+            profileMenu
         }
-        .frame(width: SageLayout.sidebarWidth)
+        .frame(width: width)
         .background(SageTheme.sidebar)
     }
 
@@ -285,15 +282,33 @@ struct MainView: View {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { sidebarCollapsed = false }
             } label: {
                 Image(systemName: "sidebar.left")
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 34, height: 34)
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 28, height: 28)
                     .contentShape(RoundedRectangle(cornerRadius: SageLayout.smallRadius, style: .continuous))
             }
             .buttonStyle(SageSidebarButtonStyle())
-            .padding(.top, 34)
+            .padding(.top, 26)
             .help("Show sidebar")
             .accessibilityLabel("Show sidebar")
+            Button(action: model.newTask) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 14))
+                    .frame(width: SageLayout.toolbarButtonSize, height: SageLayout.toolbarButtonSize)
+            }
+            .buttonStyle(SageSidebarButtonStyle())
+            .padding(.top, 14)
+            .help("New chat (⌘N)")
+            .accessibilityLabel("New chat")
             Spacer(minLength: 0)
+            Button { model.settingsVisible = true } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14))
+                    .frame(width: SageLayout.toolbarButtonSize, height: SageLayout.toolbarButtonSize)
+            }
+            .buttonStyle(SageSidebarButtonStyle(selected: model.settingsVisible))
+            .padding(.bottom, 18)
+            .help("Settings")
+            .accessibilityLabel("Settings")
         }
         .frame(width: SageLayout.collapsedSidebarWidth)
         .frame(maxHeight: .infinity)
@@ -303,29 +318,81 @@ struct MainView: View {
 
     private var sidebarHeader: some View {
         HStack(spacing: 10) {
-            SageLogo(size: 25)
-                .padding(5)
-                .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SageTheme.stroke))
+            SageMark(size: 19)
             Text("Sage")
-                .font(.system(size: 17, weight: .semibold))
-                .tracking(-0.4)
+                .font(.system(size: 20, weight: .semibold))
+                .tracking(-0.5)
             Spacer(minLength: 4)
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { sidebarCollapsed = true }
             } label: {
                 Image(systemName: "sidebar.left")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 14, weight: .regular))
+                    .frame(width: 26, height: 26)
                     .contentShape(RoundedRectangle(cornerRadius: SageLayout.smallRadius, style: .continuous))
             }
             .buttonStyle(SageSidebarButtonStyle())
             .help("Hide sidebar")
             .accessibilityLabel("Hide sidebar")
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 35)
-        .padding(.bottom, 16)
+        .padding(.leading, 24)
+        .padding(.trailing, 16)
+        .padding(.top, 26)
+        .padding(.bottom, 18)
+    }
+
+    private var profileName: String {
+        NSFullUserName().split(separator: " ").first.map(String.init) ?? NSUserName()
+    }
+
+    private var profileMenu: some View {
+        HStack(spacing: 0) {
+            Button { model.settingsVisible = true } label: {
+                HStack(spacing: 11) {
+                    Text(String(profileName.prefix(1)).uppercased())
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 32, height: 32)
+                        .background(
+                            LinearGradient(colors: [.white.opacity(0.28), .white.opacity(0.15)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: Circle()
+                        )
+                        .overlay(Circle().strokeBorder(SageTheme.stroke))
+                    Text(profileName)
+                        .font(.system(size: 14, weight: .medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 8)
+                .frame(height: 46)
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(SageSidebarButtonStyle(selected: model.settingsVisible))
+            .help("Open Settings")
+            .accessibilityLabel("\(profileName), open Settings")
+
+            Menu {
+                Button("Settings…", systemImage: "gearshape") { model.settingsVisible = true }
+                    .keyboardShortcut(",", modifiers: .command)
+                Button("Review setup…", systemImage: "checklist") { model.openSetup() }
+                Divider()
+                Button("New chat", systemImage: "square.and.pencil", action: model.newTask)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 28, height: 32)
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .padding(.trailing, 2)
+            .help("Settings and more")
+            .accessibilityLabel("Settings and more")
+        }
+        .padding(.horizontal, SageLayout.sidebarInset)
+        .padding(.bottom, 18)
     }
 
     private var filteredTasks: [Sage_Ipc_V2_TaskUpdate] {
@@ -339,13 +406,26 @@ struct MainView: View {
     private var pinnedTasks: [Sage_Ipc_V2_TaskUpdate] { filteredTasks.filter { model.isPinned($0.taskID) } }
     private var recentTasks: [Sage_Ipc_V2_TaskUpdate] { filteredTasks.filter { !model.isPinned($0.taskID) } }
 
+    private var historySections: [(section: ChatHistorySection, tasks: [Sage_Ipc_V2_TaskUpdate])] {
+        let dates = Dictionary(model.conversations.map { ($0.id, $0.lastActivity) }, uniquingKeysWith: { first, _ in first })
+        let now = Date.now
+        let calendar = Calendar.current
+        let groups = Dictionary(grouping: recentTasks) { task in
+            ChatHistorySection.section(for: dates[task.conversationID] ?? nil, now: now, calendar: calendar)
+        }
+        return ChatHistorySection.allCases.compactMap { section in
+            guard let tasks = groups[section], !tasks.isEmpty else { return nil }
+            return (section, tasks)
+        }
+    }
+
     private func sidebarSection(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(SageTheme.muted)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
+            .padding(.horizontal, 8)
+            .padding(.top, 16)
             .padding(.bottom, 6)
     }
 
@@ -370,8 +450,8 @@ struct MainView: View {
                     }
                 }
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 18)
-                .padding(.bottom, 12)
+                .padding(.horizontal, SageLayout.sidebarInset)
+                .padding(.bottom, 10)
             }
         }
         .accessibilityElement(children: .contain)
@@ -380,14 +460,14 @@ struct MainView: View {
     private func taskRow(_ task: Sage_Ipc_V2_TaskUpdate) -> some View {
         let selected = model.selectedTaskID == task.taskID && !model.settingsVisible
         let optionsFocused = focusedTaskOptionsID == task.taskID
-        let showingOptions = hoveredTaskID == task.taskID || optionsFocused
+        let showingOptions = selected || hoveredTaskID == task.taskID || optionsFocused
 
         return Group {
             if model.editingTaskID == task.taskID {
                 HStack(spacing: 6) {
                     TextField("Chat title", text: $model.editingTaskTitle)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(SageTypography.sidebar)
                         .focused($renameFocused)
                         .onSubmit { model.commitRename() }
                         .onExitCommand { model.cancelRename() }
@@ -396,13 +476,13 @@ struct MainView: View {
                     } label: {
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .bold))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(SageTheme.accent)
                     .help("Save title")
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .frame(height: SageLayout.chatRowHeight)
                 .background(SageTheme.selectionFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             } else {
@@ -418,7 +498,7 @@ struct MainView: View {
                                     .accessibilityHidden(true)
                             }
                             Text(model.displayTitle(for: task))
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(SageTypography.sidebar)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Spacer(minLength: 0)
@@ -426,12 +506,12 @@ struct MainView: View {
                                 Image(systemName: statusSymbol(task.status))
                                     .font(.system(size: 10))
                                     .foregroundStyle(statusColor(task.status))
-                                    .help(statusLabel(task.status))
+                                    .help(TaskPresentation.label(task))
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, 10)
-                        .padding(.trailing, 38)
+                        .padding(.leading, 8)
+                        .padding(.trailing, 30)
                         .frame(height: SageLayout.chatRowHeight)
                         .contentShape(Rectangle())
                     }
@@ -447,7 +527,7 @@ struct MainView: View {
                             : model.displayTitle(for: task)
                     )
                     .accessibilityHint("Open chat")
-                    .accessibilityValue(statusLabel(task.status))
+                    .accessibilityValue(TaskPresentation.label(task))
 
                     taskOptionsMenu(task, isFocused: optionsFocused, isVisible: showingOptions)
                         .padding(.trailing, 5)
@@ -478,9 +558,9 @@ struct MainView: View {
             taskMenuItems(task)
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(isVisible ? .primary : .secondary)
-                .frame(width: 32, height: 32)
+                .frame(width: 26, height: 26)
                 .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .background(
                     isFocused ? SageTheme.selectionFill : (isVisible ? SageTheme.hoverFill : Color.clear),
@@ -511,6 +591,17 @@ struct MainView: View {
         ) {
             model.togglePinned(task.taskID)
         }
+        if task.undoState.isEmpty && task.status == .succeeded && task.totalActions > 0 {
+            Divider()
+            Button("Save as skill…", systemImage: "bookmark") {
+                model.workflow("capture_skill", id: task.taskID, name: model.displayTitle(for: task))
+            }
+            Button("Save reusable task…", systemImage: "arrow.triangle.branch") {
+                model.compileControllerDraft(taskID: task.taskID)
+            }
+            .disabled(model.worldModelBusy)
+            .help("Save an unreviewed draft from this verified task. Review and fresh approval are required before reuse.")
+        }
         Divider()
         Button("Delete", systemImage: "trash", role: .destructive) {
             model.requestDelete(task)
@@ -519,80 +610,61 @@ struct MainView: View {
 
     private var workspace: some View {
         VStack(spacing: 0) {
-            if let task = selectedTask {
-                taskToolbar(task)
+            workspaceToolbar
+            if selectedTask != nil {
                 conversation
-                composerArea
             } else {
-                GeometryReader { geometry in
-                    ScrollView {
-                        VStack(spacing: SageLayout.sectionSpacing) {
-                            emptyState
-                            composerArea
-                        }
-                        .padding(.vertical, 32)
-                        .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .center)
-                    }
-                    .scrollIndicators(.hidden)
-                    .scrollBounceBehavior(.basedOnSize)
-                }
+                emptyState.frame(maxHeight: .infinity)
             }
+            composerArea
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SageWorkspaceBackground())
     }
 
-    private func taskToolbar(_ task: Sage_Ipc_V2_TaskUpdate) -> some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(model.displayTitle(for: task))
-                    .font(SageTypography.toolbarTitle)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(model.displayTitle(for: task))
+    private var workspaceToolbar: some View {
+        HStack(spacing: 10) {
+            Spacer(minLength: 12)
+            if let task = selectedTask { taskToolbarActions(task) }
+            Button(action: model.newTask) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 15, weight: .regular))
+                    .frame(width: SageLayout.toolbarButtonSize, height: SageLayout.toolbarButtonSize)
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            Spacer(minLength: 16)
-            if task.undoState.isEmpty && task.continuedTaskID.isEmpty && (task.status == .interrupted || task.status == .paused) {
-                Button("Resume") { model.resume(taskID: task.taskID) }.buttonStyle(SageBorderedButtonStyle())
-            }
-            if task.undoState.isEmpty && task.status == .succeeded && task.totalActions > 0 {
-                Menu {
-                    Button("Save as skill…") { model.workflow("capture_skill", id: task.taskID, name: model.displayTitle(for: task)) }
-                    Button("Save reusable task…") { model.compileControllerDraft(taskID: task.taskID) }
-                        .disabled(model.worldModelBusy)
-                        .help("Save an unreviewed draft from this verified task. Review and fresh approval are required before reuse.")
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 30, height: 30)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("More task actions")
-            }
-            if task.undoAvailable {
-                Button {
-                    model.undo(taskID: task.taskID)
-                } label: {
-                    Label(task.undoState == "dispatched" || task.undoState == "uncertain" ? "Check Undo" : task.undoState == "prepared" ? "Retry Undo" : "Undo", systemImage: "arrow.uturn.backward")
-                }
-                .buttonStyle(SageBorderedButtonStyle())
-                .help(task.undoSummary.isEmpty ? "Undo the last reversible action" : task.undoSummary)
-            }
-            if !isFinished(task.status) {
-                Button {
-                    model.cancel(taskID: task.taskID)
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                }
-                .buttonStyle(SageBorderedButtonStyle(destructive: true))
-                .help("Stop task")
-            }
+            .buttonStyle(SageSidebarButtonStyle())
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(SageTheme.strongStroke))
+            .focusEffectDisabled()
+            .help("New chat (⌘N)")
+            .accessibilityLabel("New chat")
         }
-        .padding(.horizontal, 32)
-        .padding(.top, 17)
-        .padding(.bottom, 11)
-        .frame(maxWidth: SageLayout.conversationMaxWidth)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .frame(height: 42)
+    }
+
+    @ViewBuilder
+    private func taskToolbarActions(_ task: Sage_Ipc_V2_TaskUpdate) -> some View {
+        if task.undoState.isEmpty && task.continuedTaskID.isEmpty && (task.status == .interrupted || task.status == .paused) {
+            Button("Resume") { model.resume(taskID: task.taskID) }.buttonStyle(SageBorderedButtonStyle())
+        }
+        if task.undoAvailable {
+            Button {
+                model.undo(taskID: task.taskID)
+            } label: {
+                Label(task.undoState == "dispatched" || task.undoState == "uncertain" ? "Check Undo" : task.undoState == "prepared" ? "Retry Undo" : "Undo", systemImage: "arrow.uturn.backward")
+            }
+            .buttonStyle(SageBorderedButtonStyle())
+            .help(task.undoSummary.isEmpty ? "Undo the last reversible action" : task.undoSummary)
+        }
+        if !isFinished(task.status) {
+            Button {
+                model.cancel(taskID: task.taskID)
+            } label: {
+                Label("Stop", systemImage: "stop.fill")
+            }
+            .buttonStyle(SageBorderedButtonStyle(destructive: true))
+            .help("Stop task")
+        }
     }
 
     private var conversation: some View {
@@ -601,69 +673,25 @@ struct MainView: View {
                 ScrollViewReader { proxy in
                   ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        let hasConversationResponse = model.messages.contains { $0.taskId == task.taskID && $0.role == "assistant" }
-                            || TaskPresentation.response(for: task, messages: model.messages, streamed: model.streamedResponses[task.taskID]) != nil
                         ForEach(model.messages) { message in
-                            SageConversationMessage(content: message.content, role: message.role)
+                            if let content = TaskPresentation.content(for: message, tasks: model.tasks) {
+                                conversationMessage(content: content, role: message.role,
+                                                    id: message.taskId ?? message.id, taskID: message.taskId)
+                            }
                         }
                         if !model.messages.contains(where: { $0.taskId == task.taskID && $0.role == "user" }) {
                             requestMessage(task)
                         }
                         if let response = TaskPresentation.response(for: task, messages: model.messages, streamed: model.streamedResponses[task.taskID]) {
-                            SageConversationMessage(content: response, role: "assistant")
+                            conversationMessage(content: response, role: "assistant", id: task.taskID, taskID: task.taskID)
                         }
-                        taskStatusCard(task, showFailureCopy: !hasConversationResponse)
-                        if !task.actions.isEmpty || !model.timeline.isEmpty || task.totalActions > 0
-                            || !task.intentChangeSummary.isEmpty || !task.routineSummary.isEmpty
-                            || (model.controllerDraftTaskID == task.taskID && !model.controllerDraftStatus.isEmpty) {
-                            DisclosureGroup(isExpanded: $activityExpanded) {
-                                if task.totalActions > 0 {
-                                    Text("\(TaskPresentation.verifiedCount(task)) of \(task.totalActions) actions verified")
-                                        .font(SageTypography.secondary)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                        .padding(.vertical, 4)
-                                }
-                                if !task.intentChangeSummary.isEmpty {
-                                    Text(task.intentChangeSummary)
-                                        .font(SageTypography.secondary)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                if !task.routineSummary.isEmpty {
-                                    Text(task.routineSummary)
-                                        .font(SageTypography.secondary)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                if model.controllerDraftTaskID == task.taskID && !model.controllerDraftStatus.isEmpty {
-                                    Text(model.controllerDraftStatus)
-                                        .font(SageTypography.secondary)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                ForEach(task.actions, id: \.actionID) { action in
-                                    HStack(alignment: .top) {
-                                        Text(action.summary).textSelection(.enabled)
-                                        Spacer(minLength: 12)
-                                        Text(actionStatusLabel(action.status)).foregroundStyle(.secondary)
-                                    }.font(.system(size: 12)).padding(.vertical, 6)
-                                }
-                                ForEach(Array(model.timeline.reversed().enumerated()), id: \.offset) { _, event in
-                                    timelineEvent(event)
-                                }
-                            } label: {
-                                Text("Activity").font(.system(size: 12, weight: .medium))
-                            }
-                            .padding(.top, 16)
-                            .tint(.secondary)
-                        }
+                        if !isFinished(task.status) { taskProgress(task) }
                         Color.clear.frame(height: 1).id("conversation-bottom")
                     }
                     .frame(maxWidth: SageLayout.conversationMaxWidth, alignment: .leading)
-                    .padding(.horizontal, 32)
-                    .padding(.top, 12)
-                    .padding(.bottom, 18)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 36)
+                    .padding(.bottom, 14)
                     .frame(maxWidth: .infinity)
                   }
                   .scrollIndicators(.automatic)
@@ -696,126 +724,35 @@ struct MainView: View {
         SageConversationMessage(content: task.request, role: "user")
     }
 
-    private func taskStatusCard(_ task: Sage_Ipc_V2_TaskUpdate, showFailureCopy: Bool) -> some View {
-        let continued = !task.continuedTaskID.isEmpty && task.status != .cancelled
-        let technicalDetails = TaskPresentation.technicalDetails(for: task)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                SageStatusMark(
-                    title: continued ? "Continued" : statusLabel(task.status),
-                    symbol: continued ? "arrow.forward" : statusSymbol(task.status),
-                    tint: continued ? Color.secondary : statusColor(task.status)
-                )
-                Spacer(minLength: 12)
-                if task.status == .pending || task.status == .planning || task.status == .running {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            if !isFinished(task.status), !task.currentAction.isEmpty {
-                Text(SageErrorPresentation.conversationCopy(for: task.currentAction))
-                    .font(SageTypography.secondary)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            if task.status == .failed {
-                if showFailureCopy {
-                    Text(TaskPresentation.failureCopy(for: task))
-                        .font(SageTypography.secondary)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                HStack(spacing: 8) {
-                    Button("Try again") { model.retryTask(taskID: task.taskID) }
-                        .buttonStyle(SageBorderedButtonStyle())
-                        .disabled(model.connectionState != .connected || !model.interactionModeReady || model.isSubmitting)
-                    Button("Open Settings") { model.settingsVisible = true }
-                        .buttonStyle(SageBorderedButtonStyle())
-                }
-            } else if TaskPresentation.needsAttention(task), !task.summary.isEmpty {
-                Text(SageErrorPresentation.conversationCopy(for: task.summary))
-                    .font(SageTypography.secondary)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if task.hasExecutionFacts && task.executionFacts.uncertain > 0 {
-                SageStatusMark(title: "Some effects still need verification", symbol: "exclamationmark.triangle", tint: SageTheme.warning)
-            }
-            if let technicalDetails {
-                DisclosureGroup("Technical details") {
-                    Text(technicalDetails)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 5)
-                }
-                .font(.system(size: 11.5, weight: .medium))
-                .tint(.secondary)
-            }
-            if model.stoppingTaskIDs.contains(task.taskID) {
-                Text("Stopping…").font(SageTypography.secondary).foregroundStyle(.secondary)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous).stroke(SageTheme.stroke, lineWidth: 1))
-        .accessibilityElement(children: .contain)
+    private func conversationMessage(content: String, role: String, id: String, taskID: String?) -> some View {
+        let task = model.tasks.first { $0.taskID == taskID }
+        return SageConversationMessage(
+            content: content, role: role, responseID: role == "assistant" ? id : "",
+            retry: task == nil ? nil : { if let task { model.retryTask(taskID: task.taskID) } },
+            retryEnabled: task.map { isFinished($0.status) } == true
+                && model.connectionState == .connected && model.interactionModeReady && !model.isSubmitting
+        )
     }
 
-    private func actionStatusLabel(_ status: String) -> String {
-        switch status.lowercased() {
-        case "compiling", "prepared": "Preparing"
-        case "running", "dispatched": "Running"
-        case "verifying": "Verifying"
-        case "succeeded", "verified", "completed": "Completed"
-        case "failed": "Failed"
-        case "waiting_for_approval", "awaiting_approval", "permission_required": "Waiting for your approval"
-        case "cancelled", "stopped": "Stopped"
-        case "uncertain": "Needs checking"
-        default: "In progress"
+    private func taskProgress(_ task: Sage_Ipc_V2_TaskUpdate) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(model.stoppingTaskIDs.contains(task.taskID) ? "Stopping…" : TaskPresentation.label(task))
+                .font(SageTypography.secondary)
+                .foregroundStyle(.secondary)
         }
+        .padding(.vertical, 8)
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
-            SageLogo(size: 30)
+        VStack(spacing: 10) {
+            SageMark(size: 26)
             Text("What can I help you do?")
                 .font(SageTypography.welcome)
                 .tracking(-0.8)
         }
-        .padding(.horizontal, 32)
+        .padding(.horizontal, 24)
         .frame(maxWidth: .infinity)
-    }
-
-    private func timelineEvent(_ event: Sage_Ipc_V2_AgentEvent) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: eventIcon(event.kind))
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            VStack(alignment: .leading, spacing: 5) {
-                Text(event.title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                if !event.detail.isEmpty {
-                    Text(event.detail)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 12)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(SageTheme.stroke)
-                .frame(height: 1)
-                .padding(.leading, 36)
-        }
     }
 
     private var composerArea: some View {
@@ -954,49 +891,45 @@ struct MainView: View {
                         Button("Clear") { model.taskFolders = [] }.buttonStyle(.plain)
                     }.padding(.bottom, 8)
                 }
-                TextField("Describe a task…", text: $model.composerText, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14.5))
-                    .focused($composerFocused)
-                    .lineLimit(1...5)
-                    .padding(.horizontal, 3)
-                    .padding(.top, 3)
-                    .padding(.bottom, 7)
-                    .accessibilityLabel("Message Sage")
-                    .onKeyPress(.return, phases: .down) { press in
-                        if press.modifiers.contains(.shift) { return .ignored }
-                        model.submit()
-                        return .handled
-                    }
-
-                HStack(spacing: 8) {
+                HStack(alignment: .bottom, spacing: 8) {
                     Button(action: model.chooseTaskFolder) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus").font(.system(size: 13, weight: .medium))
-                            Text("Add folder").font(.system(size: 11.5, weight: .medium))
-                        }
-                        .foregroundStyle(SageTheme.muted)
-                        .padding(.horizontal, 8)
-                        .frame(height: 28)
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .regular))
+                            .frame(width: SageLayout.composerButtonSize, height: SageLayout.composerButtonSize)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(SageSidebarButtonStyle())
+                    .buttonStyle(SageCircleButtonStyle(fill: SageTheme.hoverFill, foreground: .primary))
+                    .overlay(Circle().strokeBorder(SageTheme.stroke))
                     .help("Choose folders this task can read")
                     .accessibilityLabel("Choose folders")
                     .accessibilityHint("Allow this task to read files in selected folders")
 
-                    Spacer(minLength: 12)
+                    TextField("Ask Sage anything…", text: $model.composerText, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(SageTypography.conversation)
+                        .focused($composerFocused)
+                        .lineLimit(1...5)
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityLabel("Message Sage")
+                        .onKeyPress(.return, phases: .down) { press in
+                            if press.modifiers.contains(.shift) { return .ignored }
+                            if canSubmit { model.submit() }
+                            return .handled
+                        }
 
                     Button(action: model.toggleVoiceInput) {
                         Image(systemName: microphoneSymbol)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .frame(width: 32, height: 32)
+                            .font(.system(size: 15, weight: .regular))
+                            .frame(width: SageLayout.composerButtonSize, height: SageLayout.composerButtonSize)
                             .contentShape(Circle())
                     }
                     .buttonStyle(SageCircleButtonStyle(
-                        fill: isVoiceActive ? SageTheme.primaryAction : .clear,
-                        foreground: isVoiceActive ? SageTheme.primaryActionInk : SageTheme.muted
+                        fill: isVoiceActive ? SageTheme.primaryAction : SageTheme.hoverFill,
+                        foreground: isVoiceActive ? SageTheme.primaryActionInk : .primary
                     ))
+                    .overlay(Circle().strokeBorder(SageTheme.stroke))
                     .help(isVoiceActive ? "Finish voice input" : "Start voice input")
                     .accessibilityLabel(isVoiceActive ? "Finish voice input" : "Start voice input")
 
@@ -1006,7 +939,7 @@ struct MainView: View {
                         } label: {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 11.5, weight: .bold))
-                                .frame(width: 32, height: 32)
+                                .frame(width: SageLayout.composerButtonSize, height: SageLayout.composerButtonSize)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(SageCircleButtonStyle(fill: SageTheme.warning, foreground: .white))
@@ -1018,8 +951,8 @@ struct MainView: View {
                             model.submit()
                         } label: {
                             Image(systemName: "arrow.up")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .frame(width: 32, height: 32)
+                                .font(.system(size: 16, weight: .medium))
+                                .frame(width: SageLayout.composerButtonSize, height: SageLayout.composerButtonSize)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(SageCircleButtonStyle(fill: SageTheme.primaryAction, foreground: SageTheme.primaryActionInk))
@@ -1031,9 +964,7 @@ struct MainView: View {
                 }
 
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
+            .padding(8)
             .frame(maxWidth: SageLayout.composerMaxWidth)
             .background(
                 (composerFocused || composerHovering)
@@ -1045,17 +976,17 @@ struct MainView: View {
                 RoundedRectangle(cornerRadius: SageLayout.composerRadius, style: .continuous)
                     .stroke(
                         composerFocused
-                            ? SageTheme.accent.opacity(0.65)
-                            : (composerHovering ? SageTheme.strongStroke : SageTheme.stroke),
+                            ? SageTheme.strongStroke.opacity(1.4)
+                            : SageTheme.strongStroke.opacity(composerHovering ? 1 : 0.65),
                         lineWidth: 1
                     )
             }
-            .shadow(color: Color.black.opacity(0.12), radius: 18, y: 8)
+            .shadow(color: Color.black.opacity(0.08), radius: 12, y: 4)
             .onHover { composerHovering = $0 }
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 20)
         .padding(.top, 6)
-        .padding(.bottom, 18)
+        .padding(.bottom, 24)
         .frame(maxWidth: .infinity)
     }
 
@@ -1078,11 +1009,7 @@ struct MainView: View {
     }
 
     private var microphoneSymbol: String {
-        isVoiceActive ? "stop.fill" : "mic.fill"
-    }
-
-    private func statusLabel(_ status: Sage_Ipc_V2_TaskStatus) -> String {
-        TaskPresentation.label(status)
+        isVoiceActive ? "stop.fill" : "mic"
     }
 
     private func statusColor(_ status: Sage_Ipc_V2_TaskStatus) -> Color {
@@ -1113,15 +1040,6 @@ struct MainView: View {
 
     private func isFinished(_ status: Sage_Ipc_V2_TaskStatus) -> Bool {
         [.succeeded, .answered, .partial, .failed, .cancelled, .interrupted].contains(status)
-    }
-
-    private func eventIcon(_ kind: String) -> String {
-        if kind.contains("reference") { return "text.viewfinder" }
-        if kind.contains("failed") || kind.contains("denied") { return "exclamationmark.triangle" }
-        if kind.contains("succeeded") || kind.contains("completed") { return "checkmark" }
-        if kind.contains("approval") { return "checkmark.shield" }
-        if kind.contains("observation") { return "eye" }
-        return "sparkles"
     }
 
     private func questionSheet(_ question: Sage_Ipc_V2_QuestionRequest) -> some View {

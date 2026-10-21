@@ -23,6 +23,157 @@ pub enum BrowserScrollDirection {
     Down,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserTabOperation {
+    ZoomIn,
+    ResetZoom,
+    Mute,
+    Unmute,
+    EnterFullscreen,
+    ExitFullscreen,
+    ScrollToTop,
+    Reload,
+    GoBack,
+    GoForward,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrowserTabState {
+    Zoom { factor: f64, default_factor: f64 },
+    Muted { muted: bool },
+    Fullscreen { fullscreen: bool },
+    ScrollPosition { scroll_x: f64, scroll_y: f64 },
+    Navigation { navigation_generation: u64 },
+}
+
+impl BrowserTabOperation {
+    pub fn expected_state(self, before: &BrowserTabState) -> Option<BrowserTabState> {
+        match (self, before) {
+            (
+                Self::ZoomIn,
+                BrowserTabState::Zoom {
+                    factor,
+                    default_factor,
+                },
+            ) if factor.is_finite()
+                && (0.25..5.0).contains(factor)
+                && default_factor.is_finite()
+                && (0.25..=5.0).contains(default_factor) =>
+            {
+                let next = [
+                    0.25,
+                    1.0 / 3.0,
+                    0.5,
+                    2.0 / 3.0,
+                    0.75,
+                    0.8,
+                    0.9,
+                    1.0,
+                    1.1,
+                    1.25,
+                    1.5,
+                    1.75,
+                    2.0,
+                    2.5,
+                    3.0,
+                    4.0,
+                    5.0,
+                ]
+                .into_iter()
+                .find(|candidate| *candidate > *factor + 0.005)?;
+                Some(BrowserTabState::Zoom {
+                    factor: (next * 1000.0).round() / 1000.0,
+                    default_factor: *default_factor,
+                })
+            }
+            (
+                Self::ResetZoom,
+                BrowserTabState::Zoom {
+                    factor,
+                    default_factor,
+                },
+            ) if factor.is_finite()
+                && (0.25..=5.0).contains(factor)
+                && default_factor.is_finite()
+                && (0.25..=5.0).contains(default_factor) =>
+            {
+                Some(BrowserTabState::Zoom {
+                    factor: *default_factor,
+                    default_factor: *default_factor,
+                })
+            }
+            (Self::Mute, BrowserTabState::Muted { .. }) => {
+                Some(BrowserTabState::Muted { muted: true })
+            }
+            (Self::Unmute, BrowserTabState::Muted { .. }) => {
+                Some(BrowserTabState::Muted { muted: false })
+            }
+            (Self::EnterFullscreen, BrowserTabState::Fullscreen { .. }) => {
+                Some(BrowserTabState::Fullscreen { fullscreen: true })
+            }
+            (Self::ExitFullscreen, BrowserTabState::Fullscreen { fullscreen: true }) => {
+                Some(BrowserTabState::Fullscreen { fullscreen: false })
+            }
+            (Self::ScrollToTop, BrowserTabState::ScrollPosition { scroll_x, scroll_y })
+                if scroll_x.is_finite()
+                    && scroll_y.is_finite()
+                    && scroll_x.abs() <= 10_000_000.0
+                    && (0.0..=10_000_000.0).contains(scroll_y) =>
+            {
+                Some(BrowserTabState::ScrollPosition {
+                    scroll_x: *scroll_x,
+                    scroll_y: 0.0,
+                })
+            }
+            (
+                Self::Reload | Self::GoBack | Self::GoForward,
+                BrowserTabState::Navigation {
+                    navigation_generation,
+                },
+            ) if *navigation_generation > 0 && *navigation_generation < 9_007_199_254_740_991 => {
+                Some(BrowserTabState::Navigation {
+                    navigation_generation: navigation_generation + 1,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_navigation(self) -> bool {
+        matches!(self, Self::Reload | Self::GoBack | Self::GoForward)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ZoomIn => "increase the active tab zoom to the next browser level",
+            Self::ResetZoom => "reset the active tab zoom to Chrome's default",
+            Self::Mute => "mute the active tab",
+            Self::Unmute => "unmute the active tab",
+            Self::EnterFullscreen => "make the active Chrome window fullscreen",
+            Self::ExitFullscreen => "exit fullscreen for the active Chrome window",
+            Self::ScrollToTop => "scroll the active paired page to the top",
+            Self::Reload => "reload the active paired browser tab",
+            Self::GoBack => "navigate the active paired browser tab back one page",
+            Self::GoForward => "navigate the active paired browser tab forward one page",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserFolder {
+    Desktop,
+    Documents,
+    Downloads,
+    Movies,
+    Music,
+    Pictures,
+    Public,
+    Trash,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElementSelector {
     pub role: Option<String>,
@@ -91,6 +242,12 @@ pub enum ExpectedOutcome {
     OpenedBrowserTab {
         target: crate::application_target::ApplicationTarget,
         url: String,
+        #[serde(default)]
+        new_window: bool,
+    },
+    BrowserUrlDispatched {
+        target: crate::application_target::ApplicationTarget,
+        url: String,
     },
     ApplicationControlValue {
         target: crate::application_target::ApplicationTarget,
@@ -128,6 +285,12 @@ pub enum ExpectedOutcome {
         start_y: f64,
         direction: BrowserScrollDirection,
         pixels: u16,
+    },
+    BrowserTabControlled {
+        target: crate::browser_target::BrowserTarget,
+        operation: BrowserTabOperation,
+        before: BrowserTabState,
+        after: BrowserTabState,
     },
     Condition {
         condition: Condition,
@@ -211,12 +374,18 @@ pub enum Action {
     OpenApplication {
         application: String,
     },
+    OpenUserFolder {
+        application: String,
+        folder: UserFolder,
+    },
     InspectApplication {
         application: String,
     },
     OpenBrowserTab {
         application: String,
         url: String,
+        #[serde(default)]
+        new_window: bool,
     },
     SetApplicationControl {
         application: String,
@@ -265,6 +434,9 @@ pub enum Action {
     ScrollBrowserPage {
         direction: BrowserScrollDirection,
         pixels: u16,
+    },
+    BrowserTabControl {
+        operation: BrowserTabOperation,
     },
     CloseApplication {
         application: String,
@@ -370,6 +542,7 @@ impl Action {
         match self {
             Self::FetchPublic { .. } => "fetch_public",
             Self::OpenApplication { .. } => "open_application",
+            Self::OpenUserFolder { .. } => "open_user_folder",
             Self::InspectApplication { .. } => "inspect_application",
             Self::OpenBrowserTab { .. } => "open_browser_tab",
             Self::SetApplicationControl { .. } => "set_application_control",
@@ -383,6 +556,7 @@ impl Action {
             Self::FollowBrowserLink { .. } => "follow_browser_link",
             Self::ActivateBrowserControl { .. } => "activate_browser_control",
             Self::ScrollBrowserPage { .. } => "scroll_browser_page",
+            Self::BrowserTabControl { .. } => "browser_tab_control",
             Self::CloseApplication { .. } => "close_application",
             Self::ReadFile { .. } => "read_file",
             Self::ListDirectory { .. } => "list_directory",
@@ -417,6 +591,7 @@ impl Action {
                 ExecutionDomain::Browser
             }
             Self::NavigateUrl { .. }
+            | Self::OpenBrowserTab { .. }
             | Self::InspectBrowserPage {}
             | Self::SearchBrowserPage { .. }
             | Self::SetBrowserControl { .. }
@@ -425,6 +600,7 @@ impl Action {
             | Self::FollowBrowserLink { .. }
             | Self::ActivateBrowserControl { .. }
             | Self::ScrollBrowserPage { .. }
+            | Self::BrowserTabControl { .. }
             | Self::DownloadFile { .. }
             | Self::UploadFile { .. }
             | Self::SubmitForm { .. } => ExecutionDomain::Browser,
@@ -450,8 +626,16 @@ impl Action {
 
     pub fn redacted_summary(&self) -> String {
         match self {
-            Self::OpenBrowserTab { application, url } => {
-                format!("Open {url} in a new tab in {application}")
+            Self::OpenUserFolder { folder, .. } => {
+                format!("Open the {folder:?} folder in Finder")
+            }
+            Self::OpenBrowserTab {
+                application,
+                url,
+                new_window,
+            } => {
+                let placement = if *new_window { "window" } else { "tab" };
+                format!("Open {url} in a new {placement} in {application}")
             }
             Self::TypeText {
                 application,
@@ -561,6 +745,7 @@ impl Action {
             Self::ScrollBrowserPage { direction, pixels } => {
                 format!("scroll the active paired browser page {direction:?} by {pixels} pixels")
             }
+            Self::BrowserTabControl { operation } => operation.label().into(),
             _ => self.kind().replace('_', " "),
         }
     }
