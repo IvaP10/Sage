@@ -145,10 +145,10 @@ pub(crate) fn install(
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
     }
     private_directory(&directory)?;
-    if let Ok(metadata) = fs::symlink_metadata(registry) {
-        if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
-            return Err("The browser native messaging directory is unsafe".into());
-        }
+    if let Ok(metadata) = fs::symlink_metadata(registry)
+        && (!metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw())
+    {
+        return Err("The browser native messaging directory is unsafe".into());
     }
     let wrapper = directory.join("sage-browser-host");
     let manifest = serde_json::json!({"name":"com.ivanpadeliya.sage.browser", "description":"Sage local browser adapter",

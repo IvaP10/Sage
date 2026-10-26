@@ -65,6 +65,7 @@ const ACTION_VERBS: &[&str] = &[
     "lower",
     "make",
     "minimize",
+    "minimise",
     "move",
     "mute",
     "navigate",
@@ -74,6 +75,7 @@ const ACTION_VERBS: &[&str] = &[
     "pin",
     "play",
     "press",
+    "raise",
     "read",
     "redo",
     "refresh",
@@ -105,6 +107,7 @@ const ACTION_VERBS: &[&str] = &[
     "undo",
     "unlock",
     "unmute",
+    "unminimize",
     "update",
     "upload",
     "visit",
@@ -144,6 +147,7 @@ const EXECUTION_REQUIRED_VERBS: &[&str] = &[
     "lower",
     "make",
     "minimize",
+    "minimise",
     "move",
     "mute",
     "navigate",
@@ -153,6 +157,7 @@ const EXECUTION_REQUIRED_VERBS: &[&str] = &[
     "pin",
     "play",
     "press",
+    "raise",
     "read",
     "redo",
     "refresh",
@@ -184,6 +189,7 @@ const EXECUTION_REQUIRED_VERBS: &[&str] = &[
     "undo",
     "unlock",
     "unmute",
+    "unminimize",
     "update",
     "upload",
     "visit",
@@ -477,9 +483,6 @@ pub fn native_playback_request(text: &str) -> Option<CompiledIntent> {
     let Action::OpenApplication { application } = compile_clause(opening.trim(), &[])? else {
         return None;
     };
-    if !matches!(application.as_str(), "Music" | "Spotify") {
-        return None;
-    }
     Some(CompiledIntent {
         steps: vec![IntentStep {
             action: Action::OpenApplication { application },
@@ -501,6 +504,7 @@ fn compile_clauses(text: &str, scopes: &[ResourceScope]) -> Option<CompiledInten
     // Consume the complete browser request before splitting ordinary clauses.
     // The broker adds an explicit app launch before the dependent tab action.
     if let Some(action) = browser_tab_clause(text)
+        .or_else(|| browser_text_find_clause(text))
         .or_else(|| browser_tab_control_clause(text))
         .or_else(|| browser_internal_page_clause(text))
         .or_else(|| site_search_clause(text))
@@ -538,6 +542,9 @@ fn compile_clauses(text: &str, scopes: &[ResourceScope]) -> Option<CompiledInten
 }
 
 fn browser_tab_control_clause(text: &str) -> Option<Action> {
+    if clauses(text)?.len() != 1 {
+        return None;
+    }
     let lower = text.to_ascii_lowercase().replace('-', " ");
     let words = lower
         .split(|character: char| !character.is_alphanumeric())
@@ -565,6 +572,16 @@ fn browser_tab_control_clause(text: &str) -> Option<Action> {
             .any(|word| has(word))
     {
         crate::domain::BrowserTabOperation::GoForward
+    } else if has("close") && (has("page") || has("tab")) {
+        crate::domain::BrowserTabOperation::CloseTab
+    } else if (has("previous") || has("prev")) && has("tab") {
+        crate::domain::BrowserTabOperation::PreviousTab
+    } else if (has("next") || has("following")) && has("tab") {
+        crate::domain::BrowserTabOperation::NextTab
+    } else if has("bookmark") && (has("page") || has("site") || has("website")) {
+        crate::domain::BrowserTabOperation::BookmarkPage
+    } else if (has("reopen") || has("restore")) && (has("closed") || has("close")) && has("tab") {
+        crate::domain::BrowserTabOperation::ReopenLastClosedTab
     } else if has("zoom") && (has("in") || has("increase") || has("enlarge")) {
         crate::domain::BrowserTabOperation::ZoomIn
     } else if has("zoom") && (has("reset") || has("default") || has("normal")) {
@@ -580,7 +597,151 @@ fn browser_tab_control_clause(text: &str) -> Option<Action> {
     } else {
         return None;
     };
+    // Consume the whole operation clause. Extra verbs, negation, counts,
+    // other targets and conditions must not disappear into a word match.
+    let operation_words: &[&str] = match operation {
+        crate::domain::BrowserTabOperation::ScrollToTop => &[
+            "scroll",
+            "back",
+            "to",
+            "top",
+            "beginning",
+            "all",
+            "way",
+            "its",
+            "page",
+            "website",
+            "site",
+            "browser",
+            "tab",
+        ],
+        crate::domain::BrowserTabOperation::Reload => &[
+            "refresh", "reload", "page", "tab", "browser", "website", "site",
+        ],
+        crate::domain::BrowserTabOperation::GoBack => &[
+            "go", "navigate", "back", "one", "1", "page", "tab", "browser", "website", "site",
+        ],
+        crate::domain::BrowserTabOperation::GoForward => &[
+            "go", "navigate", "forward", "forwards", "one", "1", "page", "tab", "browser",
+            "website", "site",
+        ],
+        crate::domain::BrowserTabOperation::CloseTab => &["close", "page", "tab", "browser"],
+        crate::domain::BrowserTabOperation::PreviousTab => &[
+            "switch", "move", "go", "to", "previous", "prev", "tab", "browser",
+        ],
+        crate::domain::BrowserTabOperation::NextTab => &[
+            "switch",
+            "move",
+            "go",
+            "to",
+            "next",
+            "following",
+            "tab",
+            "browser",
+        ],
+        crate::domain::BrowserTabOperation::BookmarkPage => {
+            &["bookmark", "save", "as", "a", "page", "site", "website"]
+        }
+        crate::domain::BrowserTabOperation::ReopenLastClosedTab => &[
+            "reopen", "restore", "last", "most", "recently", "closed", "tab", "browser",
+        ],
+        crate::domain::BrowserTabOperation::ZoomIn => &[
+            "zoom", "in", "on", "increase", "enlarge", "page", "tab", "browser", "website", "site",
+        ],
+        crate::domain::BrowserTabOperation::ResetZoom => &[
+            "zoom", "reset", "to", "default", "normal", "page", "tab", "browser", "website", "site",
+        ],
+        crate::domain::BrowserTabOperation::EnterFullscreen => &[
+            "make",
+            "enter",
+            "go",
+            "switch",
+            "to",
+            "full",
+            "screen",
+            "fullscreen",
+            "browser",
+            "window",
+        ],
+        crate::domain::BrowserTabOperation::ExitFullscreen => &[
+            "exit",
+            "leave",
+            "full",
+            "screen",
+            "fullscreen",
+            "browser",
+            "window",
+        ],
+        crate::domain::BrowserTabOperation::Mute => &["mute", "browser", "tab"],
+        crate::domain::BrowserTabOperation::Unmute => &["unmute", "browser", "tab"],
+    };
+    if !words.iter().all(|word| {
+        ["the", "this", "current", "active", "my", "please"].contains(word)
+            || operation_words.contains(word)
+    }) {
+        return None;
+    }
     Some(Action::BrowserTabControl { operation })
+}
+
+fn browser_text_find_clause(text: &str) -> Option<Action> {
+    let (prefix_rest, prefix_is_page_scoped) = [
+        ("search this page for ", true),
+        ("search the current page for ", true),
+        ("search the page for ", true),
+        ("find the word ", false),
+        ("find text ", false),
+        ("find ", false),
+        ("search for ", false),
+    ]
+    .into_iter()
+    .find_map(|(prefix, page_scoped)| {
+        strip_prefix_ascii(text.trim(), prefix).map(|rest| (rest, page_scoped))
+    })?;
+    let (rest, has_page_scope_suffix) = [
+        " on this page",
+        " on the current page",
+        " on the page",
+        " in this page",
+        " in the page",
+        " on this website",
+        " on the website",
+    ]
+    .into_iter()
+    .find_map(|suffix| strip_suffix_ascii(prefix_rest.trim(), suffix).map(|rest| (rest, true)))
+    .unwrap_or((prefix_rest.trim(), false));
+    if !prefix_is_page_scoped && !has_page_scope_suffix {
+        return None;
+    }
+    let rest = rest.trim();
+    let query = if let Some(quoted) = rest.strip_prefix('\'') {
+        let end = quoted.find('\'')?;
+        if !quoted[end + 1..].trim().is_empty() {
+            return None;
+        }
+        quoted.get(..end)?.to_string()
+    } else if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        if !quoted[end + 1..].trim().is_empty() {
+            return None;
+        }
+        quoted.get(..end)?.to_string()
+    } else {
+        if clauses(rest)?.len() != 1 {
+            return None;
+        }
+        rest.to_string()
+    };
+    if query.trim().is_empty()
+        || query.len() > 128
+        || query.chars().any(char::is_control)
+        || query
+            .chars()
+            .any(|character| matches!(character, '"' | '\''))
+    {
+        return None;
+    }
+    Some(Action::FindBrowserText { query })
 }
 
 fn create_user_folder_clause(text: &str) -> Option<Action> {
@@ -682,8 +843,270 @@ pub(crate) fn streamed_action_prefix(
     Some((compiled, prefix.to_string()))
 }
 
+fn native_window_clause(text: &str) -> Option<Action> {
+    use crate::application_window::WindowOperation as Op;
+    let (operation, rest) = [
+        ("minimize ", Op::Minimize),
+        ("minimise ", Op::Minimize),
+        ("restore ", Op::Restore),
+        ("unminimize ", Op::Restore),
+    ]
+    .into_iter()
+    .find_map(|(verb, op)| strip_prefix_ascii(text, verb).map(|rest| (op, rest)))?;
+    let (body, application) = if let Some((body, name)) = split_unquoted_ascii(rest, " in ") {
+        let name = name.trim();
+        let application = if name.starts_with('"') {
+            let (name, remaining) = quoted_literal(name)?;
+            if !remaining.is_empty() {
+                return None;
+            }
+            name.to_owned()
+        } else {
+            application_literal(name)?.to_owned()
+        };
+        (body.trim(), Some(application))
+    } else {
+        (rest.trim(), None)
+    };
+    let body = strip_prefix_ascii(body, "the ").unwrap_or(body);
+    let window_title = if let Some(quoted) = strip_prefix_ascii(body, "window ") {
+        let (title, remaining) = quoted_literal(quoted)?;
+        if !remaining.is_empty()
+            || title.is_empty()
+            || title.len() > 512
+            || title.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(title.to_owned())
+    } else {
+        let lower = body.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "window" | "this window" | "current window" | "active window" | "minimized window"
+        ) {
+            return None;
+        }
+        if lower == "minimized window" && operation != Op::Restore {
+            return None;
+        }
+        None
+    };
+    Some(Action::ControlApplicationWindow {
+        application,
+        operation,
+        window_title,
+    })
+}
+
+fn split_unquoted_ascii<'a>(text: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)> {
+    let mut quoted = false;
+    for (index, character) in text.char_indices() {
+        if character == '"' {
+            quoted = !quoted;
+        }
+        if !quoted
+            && text
+                .get(index..index + delimiter.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(delimiter))
+        {
+            return Some((&text[..index], &text[index + delimiter.len()..]));
+        }
+    }
+    None
+}
+
+fn native_editing_clause(text: &str) -> Option<Action> {
+    use crate::application_edit::EditingOperation as Op;
+    let (body, application) = split_once_ascii(text, " in ")
+        .and_then(|(body, name)| {
+            let application = if name.trim().starts_with('"') {
+                let (name, remaining) = quoted_literal(name.trim())?;
+                remaining.is_empty().then(|| name.to_owned())?
+            } else {
+                application_literal(name.trim())?.to_owned()
+            };
+            Some((body, Some(application)))
+        })
+        .unwrap_or((text, None));
+    let lower = body.to_ascii_lowercase();
+    let words = lower.split_whitespace().collect::<Vec<_>>();
+    let (operation, allowed): (Op, &[&str]) = match *words.first()? {
+        "copy"
+            if words
+                .iter()
+                .any(|word| ["text", "selection"].contains(word)) =>
+        {
+            (
+                Op::Copy,
+                &[
+                    "copy",
+                    "the",
+                    "selected",
+                    "text",
+                    "selection",
+                    "current",
+                    "my",
+                    "please",
+                ],
+            )
+        }
+        "paste" => (
+            Op::Paste,
+            &[
+                "paste",
+                "the",
+                "clipboard",
+                "text",
+                "what",
+                "i",
+                "just",
+                "copied",
+                "here",
+                "into",
+                "current",
+                "field",
+                "focused",
+                "my",
+                "please",
+            ],
+        ),
+        "select" if words.contains(&"all") && words.contains(&"text") => (
+            Op::SelectAll,
+            &[
+                "select", "all", "the", "text", "here", "in", "this", "field", "current",
+                "focused", "document", "my", "please",
+            ],
+        ),
+        "undo" => (
+            Op::Undo,
+            &[
+                "undo", "my", "last", "edit", "the", "previous", "change", "action", "please",
+            ],
+        ),
+        "redo" => (
+            Op::Redo,
+            &[
+                "redo", "my", "last", "edit", "the", "previous", "change", "action", "please",
+            ],
+        ),
+        "save" => (
+            Op::Save,
+            &[
+                "save", "this", "document", "the", "current", "file", "my", "please",
+            ],
+        ),
+        _ => return None,
+    };
+    words
+        .iter()
+        .all(|word| allowed.contains(word))
+        .then_some(Action::EditApplication {
+            application,
+            operation,
+        })
+}
+
+fn system_audio_clause(text: &str) -> Option<Action> {
+    use crate::system_audio::AudioRequest;
+    fn volume_object(text: &str) -> bool {
+        let lower = text.trim().to_ascii_lowercase();
+        let lower = lower
+            .strip_prefix("the ")
+            .or_else(|| lower.strip_prefix("my "))
+            .unwrap_or(&lower);
+        matches!(
+            lower,
+            "volume" | "output volume" | "system volume" | "speaker volume" | "speakers volume"
+        )
+    }
+    fn audio_object(text: &str) -> bool {
+        let lower = text.trim().to_ascii_lowercase();
+        let lower = lower
+            .strip_prefix("the ")
+            .or_else(|| lower.strip_prefix("my "))
+            .unwrap_or(&lower);
+        matches!(
+            lower,
+            "speakers"
+                | "speaker"
+                | "sound"
+                | "audio"
+                | "output"
+                | "output audio"
+                | "system audio"
+                | "laptop speakers"
+        ) || volume_object(lower)
+    }
+    fn percent(text: &str) -> Option<f64> {
+        let value = text.trim().to_ascii_lowercase();
+        let number = value
+            .strip_suffix('%')
+            .or_else(|| value.strip_suffix(" percent"))
+            .unwrap_or(&value)
+            .trim();
+        if number.is_empty()
+            || number.len() > 8
+            || !number.bytes().all(|v| v.is_ascii_digit() || v == b'.')
+        {
+            return None;
+        }
+        number
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+    }
+    for (verb, muted) in [("unmute ", false), ("mute ", true)] {
+        if let Some(object) = strip_prefix_ascii(text, verb) {
+            return audio_object(object).then(|| AudioRequest::Muted(muted).action());
+        }
+    }
+    if let Some(rest) = strip_prefix_ascii(text, "set ") {
+        let (object, value) = split_once_ascii(rest, " to ")?;
+        return volume_object(object)
+            .then(|| percent(value))
+            .flatten()
+            .map(|value| AudioRequest::Volume(value).action());
+    }
+    let (body, amount) = if let Some((body, amount)) = split_once_ascii(text, " by ") {
+        (body, percent(amount).filter(|value| *value > 0.0)?)
+    } else {
+        (text, 5.0)
+    };
+    for (verb, sign) in [
+        ("turn up ", 1.0),
+        ("increase ", 1.0),
+        ("raise ", 1.0),
+        ("turn down ", -1.0),
+        ("lower ", -1.0),
+        ("decrease ", -1.0),
+    ] {
+        if let Some(object) = strip_prefix_ascii(body, verb) {
+            return volume_object(object).then(|| AudioRequest::Delta(sign * amount).action());
+        }
+    }
+    let rest = strip_prefix_ascii(body, "turn ")?;
+    for (suffix, sign) in [(" up", 1.0), (" down", -1.0)] {
+        if let Some(object) = strip_suffix_ascii(rest, suffix) {
+            return volume_object(object).then(|| AudioRequest::Delta(sign * amount).action());
+        }
+    }
+    None
+}
+
 fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
+    if let Some(action) = native_window_clause(text) {
+        return Some(action);
+    }
+    if let Some(action) = system_audio_clause(text) {
+        return Some(action);
+    }
+    if let Some(action) = native_editing_clause(text) {
+        return Some(action);
+    }
     if let Some(action) = browser_tab_clause(text)
+        .or_else(|| browser_text_find_clause(text))
+        .or_else(|| browser_tab_control_clause(text))
         .or_else(|| site_search_clause(text))
         .or_else(|| web_search_clause(text))
         .or_else(|| public_service_clause(text))
@@ -696,6 +1119,17 @@ fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
     }
     if let Some(action) = native_control_clause(text) {
         return Some(action);
+    }
+    if let Some(name) = ["quit application ", "close application ", "quit app ", "close app ", "quit ", "close "]
+        .into_iter().find_map(|prefix| strip_prefix_ascii(text, prefix))
+    {
+        let name = name.trim();
+        let application = if name.starts_with('"') {
+            let (name, rest) = quoted_literal(name)?;
+            if !rest.is_empty() || name.len() > 256 { return None; }
+            name
+        } else { application_literal(name)? };
+        return Some(Action::CloseApplication { application:application.into() });
     }
     if let Some(name) = [
         "open application ",
@@ -721,7 +1155,7 @@ fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
             }
             name
         } else {
-            application_alias(name)?
+            application_literal(name)?
         };
         return Some(Action::OpenApplication {
             application: application.into(),
@@ -775,16 +1209,20 @@ fn open_user_folder_clause(text: &str) -> Option<Action> {
         (strip_prefix_ascii(text.trim(), "open ")?, false)
     };
     let name = name.trim();
+    let in_finder = strip_suffix_ascii(name, " in Finder");
+    let finder_requested = in_finder.is_some();
+    let name = in_finder.unwrap_or(name).trim_end();
     let explicitly_names_folder = strip_suffix_ascii(name, " folder").is_some();
     let name = strip_suffix_ascii(name, " folder").unwrap_or(name);
     let folder = match name.trim().to_ascii_lowercase().as_str() {
+        "applications" if explicitly_names_folder || finder_requested => UserFolder::Applications,
         "desktop" => UserFolder::Desktop,
         "documents" | "my documents" => UserFolder::Documents,
         "downloads" | "my downloads" => UserFolder::Downloads,
         "movies" | "videos" => UserFolder::Movies,
-        "music" if explicitly_names_folder || user_folder_prefix => UserFolder::Music,
+        "music" if explicitly_names_folder || user_folder_prefix || finder_requested => UserFolder::Music,
         "pictures" => UserFolder::Pictures,
-        "photos" if explicitly_names_folder || user_folder_prefix => UserFolder::Pictures,
+        "photos" if explicitly_names_folder || user_folder_prefix || finder_requested => UserFolder::Pictures,
         "public" => UserFolder::Public,
         "trash" | "recycle bin" | "trash or recycle bin" => UserFolder::Trash,
         _ => return None,
@@ -1015,10 +1453,11 @@ fn browser_scroll_clause(text: &str) -> Option<Action> {
     let rest = strip_prefix_ascii(text, "scroll ")?;
     let (direction, rest) = if let Some(rest) = strip_prefix_ascii(rest, "down") {
         (crate::domain::BrowserScrollDirection::Down, rest)
-    } else if let Some(rest) = strip_prefix_ascii(rest, "up") {
-        (crate::domain::BrowserScrollDirection::Up, rest)
     } else {
-        return None;
+        (
+            crate::domain::BrowserScrollDirection::Up,
+            strip_prefix_ascii(rest, "up")?,
+        )
     };
     let rest = rest.trim();
     let pixels = if rest.is_empty()
@@ -1326,54 +1765,36 @@ fn literal_path(text: &str, scopes: &[ResourceScope]) -> Option<PathBuf> {
     }
 }
 
-fn application_name(name: &str) -> Option<&'static str> {
-    let name = name.trim_end_matches(['.', '!']);
-    [
-        ("chrome", "Google Chrome"),
-        ("google chrome", "Google Chrome"),
-        ("firefox", "Firefox"),
-        ("microsoft edge", "com.microsoft.edgemac"),
-        ("edge", "com.microsoft.edgemac"),
-        ("safari", "Safari"),
-        ("vs code", "Visual Studio Code"),
-        ("vscode", "Visual Studio Code"),
-        ("visual studio code", "Visual Studio Code"),
-        ("finder", "Finder"),
-        ("terminal", "Terminal"),
-        ("notes", "Notes"),
-        ("apple notes", "Notes"),
-        ("mail", "Mail"),
-        ("calendar", "Calendar"),
-        ("calculator", "Calculator"),
-        ("clock", "Clock"),
-        ("music", "Music"),
-        ("apple music", "Music"),
-        ("spotify", "Spotify"),
-        ("system settings", "System Settings"),
-        ("photos", "Photos"),
-        ("whatsapp", "WhatsApp"),
-        ("telegram", "Telegram"),
-        ("discord", "Discord"),
-        ("slack", "Slack"),
-        ("notion", "Notion"),
-        ("zoom", "zoom.us"),
-    ]
-    .into_iter()
-    .find_map(|(alias, app)| name.eq_ignore_ascii_case(alias).then_some(app))
-}
-
-/// Accept ordinary article and app-type wording while keeping unrecognized
-/// bare names on the model/clarification route.
-fn application_alias(name: &str) -> Option<&'static str> {
+/// Preserve the user's literal target. The native adapter discovers installed
+/// bundles and resolves their declared names; this parser has no app catalog.
+/// Qualified, contextual and alternative targets require further planning.
+fn application_literal(name: &str) -> Option<&str> {
     let name = strip_prefix_ascii(name.trim(), "the ").unwrap_or(name.trim());
     let name = strip_suffix_ascii(name, " application")
         .or_else(|| strip_suffix_ascii(name, " app"))
         .unwrap_or(name)
         .trim();
-    name.split(" or ")
-        .map(str::trim)
-        .find_map(application_name)
-        .or_else(|| application_name(name))
+    if name.is_empty()
+        || name.len() > 256
+        || matches!(name.to_ascii_lowercase().as_str(), "app" | "application")
+        || name
+            .chars()
+            .any(|c| !c.is_alphanumeric() && !matches!(c, ' ' | '.' | '_' | '-' | '+'))
+        || name.split_whitespace().any(|word| {
+            [
+                "if", "unless", "without", "with", "tomorrow", "later", "after", "before", "or",
+                "and", "then", "in", "on", "at", "for", "from", "to", "my", "this", "that",
+                "current", "active", "latest", "recent", "new", "previous", "last", "selected",
+                "first", "second", "third", "next", "result", "here", "there", "the", "a", "an",
+                "file", "folder", "website", "site", "page", "tab", "window", "screen", "documentation", "docs",
+            ]
+            .iter()
+            .any(|reserved| word.eq_ignore_ascii_case(reserved))
+        })
+    {
+        return None;
+    }
+    Some(name)
 }
 
 fn strip_prefix_ascii<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1425,17 +1846,39 @@ mod tests {
     use crate::domain::Action;
 
     #[test]
-    fn explicit_installed_app_names_route_to_native_launch_without_model_aliases() {
-        for (request, expected) in [
-            ("Open Microsoft Edge.", "com.microsoft.edgemac"),
-            ("Launch the Clock app.", "Clock"),
-            ("Open Photos.", "Photos"),
+    fn quitting_uses_literal_app_names_and_never_becomes_document_closure() {
+        for name in ["Quill Studio", "org.example.Canvas", "工具箱"] {
+            for verb in ["Close", "Quit", "Please quit application"] {
+                let plan = compile(&format!("{verb} {name}."), &[]).unwrap();
+                assert!(matches!(&plan.steps[0].action, Action::CloseApplication { application } if application == name));
+                assert_eq!(plan.steps.len(), 1);
+            }
+        }
+        for request in ["Do not close Quill Studio", "Close the active window",
+            "Close the document in Quill Studio", "Quit Quill Studio without saving",
+            "Close Quill Studio if it has no unsaved work", "Force quit Quill Studio"] {
+            assert!(compile(request, &[]).is_none(), "{request}");
+        }
+        assert!(matches!(compile("Close this browser tab.", &[]).unwrap().steps[0].action,
+            Action::BrowserTabControl { operation:crate::domain::BrowserTabOperation::CloseTab }));
+    }
+
+    #[test]
+    fn literal_app_names_are_preserved_without_an_app_catalog() {
+        for name in [
+            "Arbitrary Editor",
+            "org.example.Editor",
+            "工具箱",
+            "Synthetic-App 9",
         ] {
-            let intent = compile(request, &[]).unwrap();
-            assert!(matches!(
-                &intent.steps[0].action,
-                Action::OpenApplication { application } if application == expected
-            ));
+            for request in [
+                format!("Open {name}"),
+                format!("Launch the {name} application."),
+            ] {
+                let intent = compile(&request, &[]).unwrap();
+                assert!(matches!(&intent.steps[0].action,
+                    Action::OpenApplication { application } if application == name));
+            }
         }
     }
 
@@ -1443,6 +1886,10 @@ mod tests {
     fn standard_user_folders_compile_to_the_typed_finder_capability() {
         for (request, expected) in [
             ("Open my Downloads folder.", UserFolder::Downloads),
+            ("Open Downloads in Finder.", UserFolder::Downloads),
+            ("Open the Applications folder.", UserFolder::Applications),
+            ("Open the Documents folder in Finder.", UserFolder::Documents),
+            ("Open my Music in Finder.", UserFolder::Music),
             ("Open my Documents folder.", UserFolder::Documents),
             ("Open my Photos folder.", UserFolder::Pictures),
             ("Open my Music folder.", UserFolder::Music),
@@ -1464,22 +1911,31 @@ mod tests {
     }
 
     #[test]
+    fn folder_surface_qualifiers_and_documentation_requests_do_not_become_arbitrary_app_names() {
+        for request in ["Open Downloads in Arbitrary Editor", "Open Documents in a new Finder window",
+            "Open Downloads in Finder without changing focus", "Open the official Vector documentation",
+            "Open Vector docs"] {
+            assert!(compile(request, &[]).is_none(), "{request}");
+        }
+        let plan = compile("Open application \"Vector Documentation\"", &[]).unwrap();
+        assert!(matches!(&plan.steps[0].action, Action::OpenApplication { application } if application == "Vector Documentation"));
+    }
+
+    #[test]
     fn app_name_fallback_does_not_capture_file_or_browser_location_requests() {
         for request in [
             "Open my latest screenshot.",
             "Open the sign-in screen for this website.",
+            "Open TextEdit if I have no unsaved documents",
+            "Open Brave; do not create a new window",
         ] {
             assert!(compile(request, &[]).is_none(), "{request}");
         }
     }
 
     #[test]
-    fn application_alternatives_resolve_to_a_known_supported_native_app() {
-        let intent = compile("Open Finder or File Explorer.", &[]).unwrap();
-        assert!(matches!(
-            &intent.steps[0].action,
-            Action::OpenApplication { application } if application == "Finder"
-        ));
+    fn application_alternatives_require_observation_instead_of_a_catalog_guess() {
+        assert!(compile("Open Example Editor or Another Editor.", &[]).is_none());
     }
 
     #[test]
@@ -1550,14 +2006,14 @@ mod tests {
 
     #[test]
     fn music_requests_keep_the_native_app_and_preserve_incomplete_playback() {
-        for request in [
-            "open Apple Music",
-            "launch Music",
-            "Can you open apple music?",
+        for (request, name) in [
+            ("open Arbitrary Player", "Arbitrary Player"),
+            ("launch Another Player", "Another Player"),
+            ("Can you open arbitrary player?", "arbitrary player"),
         ] {
             let intent = compile(request, &[]).unwrap();
             assert!(matches!(&intent.steps[0].action,
-                Action::OpenApplication { application } if application == "Music"));
+                Action::OpenApplication { application } if application == name));
         }
         for request in [
             "open apple music and play a coldplay by kid laroi",
@@ -1888,6 +2344,26 @@ mod tests {
                 "Go forward one page.",
                 crate::domain::BrowserTabOperation::GoForward,
             ),
+            (
+                "Close this browser tab.",
+                crate::domain::BrowserTabOperation::CloseTab,
+            ),
+            (
+                "Switch to the previous tab.",
+                crate::domain::BrowserTabOperation::PreviousTab,
+            ),
+            (
+                "Switch to the next tab.",
+                crate::domain::BrowserTabOperation::NextTab,
+            ),
+            (
+                "Bookmark this page.",
+                crate::domain::BrowserTabOperation::BookmarkPage,
+            ),
+            (
+                "Reopen the last closed tab.",
+                crate::domain::BrowserTabOperation::ReopenLastClosedTab,
+            ),
         ] {
             let intent = compile(request, &[]).expect(request);
             assert_eq!(intent.steps.len(), 1, "{request}");
@@ -1897,9 +2373,14 @@ mod tests {
                 "{request}"
             );
         }
-        for request in ["Find the word zoom on this page", "Mute Spotify"] {
-            assert!(compile(request, &[]).is_none(), "{request}");
-        }
+        assert!(compile("Mute Spotify", &[]).is_none());
+        assert!(matches!(
+            compile("Find the word zoom on this page", &[])
+                .unwrap()
+                .steps[0]
+                .action,
+            Action::FindBrowserText { .. }
+        ));
         let before = crate::domain::BrowserTabState::ScrollPosition {
             scroll_x: 12.0,
             scroll_y: 1200.0,
@@ -1934,11 +2415,300 @@ mod tests {
                 navigation_generation: 9,
             })
         );
-        assert!(crate::domain::BrowserTabOperation::GoForward
-            .expected_state(&crate::domain::BrowserTabState::Navigation {
-                navigation_generation: 9_007_199_254_740_991,
+        assert!(
+            crate::domain::BrowserTabOperation::GoForward
+                .expected_state(&crate::domain::BrowserTabState::Navigation {
+                    navigation_generation: 9_007_199_254_740_991,
+                })
+                .is_none()
+        );
+        assert_eq!(
+            crate::domain::BrowserTabOperation::CloseTab.expected_state(
+                &crate::domain::BrowserTabState::TabPresence {
+                    tab_id: 7,
+                    window_id: 4,
+                    exists: true,
+                }
+            ),
+            Some(crate::domain::BrowserTabState::TabPresence {
+                tab_id: 7,
+                window_id: 4,
+                exists: false,
             })
-            .is_none());
+        );
+        let before = crate::domain::BrowserTabState::TabSelection {
+            source_tab_id: 7,
+            destination_tab_id: 8,
+            window_id: 4,
+        };
+        assert_eq!(
+            crate::domain::BrowserTabOperation::NextTab.expected_state(&before),
+            Some(crate::domain::BrowserTabState::ActiveTab {
+                tab_id: 8,
+                window_id: 4,
+            })
+        );
+        assert_eq!(
+            crate::domain::BrowserTabOperation::BookmarkPage.expected_state(
+                &crate::domain::BrowserTabState::Bookmark {
+                    url: "https://example.com/page".into(),
+                    exists: false,
+                }
+            ),
+            Some(crate::domain::BrowserTabState::Bookmark {
+                url: "https://example.com/page".into(),
+                exists: true,
+            })
+        );
+        assert_eq!(
+            crate::domain::BrowserTabOperation::ReopenLastClosedTab.expected_state(
+                &crate::domain::BrowserTabState::RestorableTabSession {
+                    session_id: "session-1".into(),
+                }
+            ),
+            Some(crate::domain::BrowserTabState::RestoredTabSession {
+                session_id: "session-1".into(),
+                tab_id: -1,
+                window_id: -1,
+            })
+        );
+    }
+
+    #[test]
+    fn browser_find_routes_the_requested_term_without_matching_a_whole_command() {
+        for (request, query) in [
+            ("Find the word 'privacy' on this page.", "privacy"),
+            (
+                "Find \"appointment details\" on the current page.",
+                "appointment details",
+            ),
+            ("Search this page for invoices.", "invoices"),
+            ("Find privacy on the page.", "privacy"),
+        ] {
+            assert_eq!(
+                compile(request, &[]).unwrap().steps[0].action,
+                Action::FindBrowserText {
+                    query: query.into()
+                },
+                "{request}"
+            );
+        }
+        for request in [
+            "Find the word '' on this page.",
+            "Find 'unfinished on this page.",
+            "Search this page for 'two' terms' on this page.",
+            "Find the official syllabus PDF and open it.",
+            "Find the Contact button on this page and click it.",
+            "Find the latest email and open it.",
+            "Find invoices in Downloads and move them into a folder.",
+        ] {
+            assert!(compile(request, &[]).is_none(), "{request}");
+        }
+    }
+
+    #[test]
+    fn browser_tab_control_does_not_reduce_duplicate_cleanup_to_closing_one_tab() {
+        assert!(
+            compile(
+                "Find exact duplicate browser tabs and close only the extras.",
+                &[]
+            )
+            .is_none()
+        );
+        assert_eq!(
+            compile("Close this browser tab.", &[]).unwrap().steps[0].action,
+            Action::BrowserTabControl {
+                operation: crate::domain::BrowserTabOperation::CloseTab,
+            }
+        );
+    }
+
+    #[test]
+    fn browser_controls_consume_complete_clauses_and_compose_with_other_actions() {
+        for request in [
+            "Don't close this browser tab.",
+            "Close the previous tab.",
+            "Go back two pages.",
+            "Refresh this page after saving the document.",
+            "Zoom in on the page to 200 percent.",
+            "Find duplicate browser tabs and close only the extras.",
+        ] {
+            assert!(compile(request, &[]).is_none(), "{request}");
+        }
+        let compiled = compile("Refresh this page then switch to the next tab.", &[]).unwrap();
+        assert_eq!(compiled.steps.len(), 2);
+        assert!(matches!(
+            compiled.steps[0].action,
+            Action::BrowserTabControl {
+                operation: crate::domain::BrowserTabOperation::Reload
+            }
+        ));
+        assert!(matches!(
+            compiled.steps[1].action,
+            Action::BrowserTabControl {
+                operation: crate::domain::BrowserTabOperation::NextTab
+            }
+        ));
+        assert_eq!(compiled.steps[1].dependencies, BTreeSet::from([0]));
+        let search = compile(
+            "Search this page for \"terms and conditions\" then bookmark this page.",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(search.steps.len(), 2);
+        assert!(
+            matches!(&search.steps[0].action, Action::FindBrowserText { query } if query == "terms and conditions")
+        );
+        assert_eq!(search.steps[1].dependencies, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn native_window_routes_complete_typed_requests_and_preserves_targets() {
+        use crate::application_window::WindowOperation as Op;
+        for (request, operation) in [
+            ("Minimize this window.", Op::Minimize),
+            ("Minimise the active window.", Op::Minimize),
+            ("Restore the minimized window.", Op::Restore),
+        ] {
+            let intent = compile(request, &[]).unwrap();
+            assert_eq!(
+                intent.steps[0].action,
+                Action::ControlApplicationWindow {
+                    application: None,
+                    operation,
+                    window_title: None
+                }
+            );
+        }
+        let intent = compile(
+            "Minimize window \"Quarterly notes\" in \"Example Editor\".",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            intent.steps[0].action,
+            Action::ControlApplicationWindow {
+                application: Some("Example Editor".into()),
+                operation: Op::Minimize,
+                window_title: Some("Quarterly notes".into())
+            }
+        );
+        let intent = compile(
+            "Restore window \"Notes in progress\" in \"An in house Editor\".",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            intent.steps[0].action,
+            Action::ControlApplicationWindow {
+                application: Some("An in house Editor".into()),
+                operation: Op::Restore,
+                window_title: Some("Notes in progress".into())
+            }
+        );
+        for text in ["Minimise this window.", "Unminimize this window."] {
+            assert!(request_requires_execution(text), "{text}");
+        }
+        for request in [
+            "Do not minimize this window.",
+            "Minimize all windows.",
+            "Minimize this window after the call.",
+            "Minimize the second window.",
+            "Restore the last minimized window.",
+            "Minimize this window and close the app.",
+            "Minimize window \"\".",
+            "Restore my backup.",
+        ] {
+            assert!(compile(request, &[]).is_none(), "{request}");
+        }
+    }
+
+    #[test]
+    fn system_audio_routes_arbitrary_values_without_dropping_targets_or_qualifiers() {
+        use crate::system_audio::AudioRequest as R;
+        for (text, expected) in [
+            ("Set the output volume to 37.5%.", R::Volume(37.5)),
+            ("Set my system volume to 63 percent.", R::Volume(63.0)),
+            ("Increase the volume.", R::Delta(5.0)),
+            ("Raise speaker volume by 12.5%.", R::Delta(12.5)),
+            ("Turn my volume down by 17 percent.", R::Delta(-17.0)),
+            ("Lower system volume.", R::Delta(-5.0)),
+            ("Mute the speakers.", R::Muted(true)),
+            ("Unmute my system audio.", R::Muted(false)),
+        ] {
+            let compiled = compile(text, &[]).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(compiled.steps.len(), 1);
+            assert_eq!(compiled.steps[0].action, expected.action(), "{text}");
+            assert!(request_requires_execution(text), "{text}");
+        }
+        for text in [
+            "Do not mute the speakers.",
+            "Set the volume to 101%.",
+            "Set the volume to -2%.",
+            "Mute the microphone.",
+            "Mute Spotify.",
+            "Increase music volume.",
+            "Increase volume by zero.",
+            "Increase volume after the meeting.",
+            "Mute audio except the current call.",
+            "Set volume to 40 and brightness to 50.",
+        ] {
+            assert!(compile(text, &[]).is_none(), "{text}");
+        }
+        let tab = compile("Mute the current tab.", &[]).unwrap();
+        assert!(matches!(
+            tab.steps[0].action,
+            Action::BrowserTabControl { .. }
+        ));
+        let sequence = compile("Set volume to 18% then mute the speakers.", &[]).unwrap();
+        assert_eq!(sequence.steps.len(), 2);
+        assert_eq!(sequence.steps[1].dependencies, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn native_editing_routes_operations_and_preserves_scope_and_qualifiers() {
+        use crate::application_edit::EditingOperation as Op;
+        for (request, operation) in [
+            ("Copy the selected text.", Op::Copy),
+            ("Paste what I just copied.", Op::Paste),
+            ("Select all the text here.", Op::SelectAll),
+            ("Undo my last edit.", Op::Undo),
+            ("Redo the previous change.", Op::Redo),
+            ("Save this document.", Op::Save),
+        ] {
+            let compiled = compile(request, &[]).unwrap();
+            assert_eq!(
+                compiled.steps[0].action,
+                Action::EditApplication {
+                    application: None,
+                    operation
+                }
+            );
+        }
+        assert_eq!(
+            compile("Paste clipboard text in \"Example Editor\".", &[])
+                .unwrap()
+                .steps[0]
+                .action,
+            Action::EditApplication {
+                application: Some("Example Editor".into()),
+                operation: Op::Paste
+            }
+        );
+        for request in [
+            "Don't paste the clipboard.",
+            "Copy the selected file.",
+            "Copy the current page's link.",
+            "Paste the clipboard into the search bar.",
+            "Save this image to Downloads.",
+            "Undo the edit after the meeting.",
+            "Paste and submit the form.",
+        ] {
+            assert!(compile(request, &[]).is_none(), "{request}");
+        }
+        let sequence = compile("Copy selected text then paste clipboard text.", &[]).unwrap();
+        assert_eq!(sequence.steps.len(), 2);
+        assert_eq!(sequence.steps[1].dependencies, BTreeSet::from([0]));
     }
 
     #[test]
@@ -2040,7 +2810,6 @@ mod tests {
         for text in [
             "open \"\"",
             "open \"Editor\" tomorrow",
-            "launch app Editor",
             "open \"Editor",
             "open \"Editor\"; open Chrome",
         ] {
@@ -2102,13 +2871,13 @@ mod tests {
         assert_eq!(
             intent.steps[0].action,
             Action::OpenApplication {
-                application: "Notes".into()
+                application: "Apple Notes".into()
             }
         );
         assert_eq!(
             intent.steps[1].action,
             Action::TypeText {
-                application: "Notes".into(),
+                application: "Apple Notes".into(),
                 selector: None,
                 text: "Sage live verification".into(),
                 sensitive: false,
@@ -2133,11 +2902,7 @@ mod tests {
                 ..
             } if application == "com.example.Editor" && text == "keep this exact text"
         ));
-        for malformed in [
-            "open Notes and write exactly:",
-            "open an unfamiliar unquoted app and write exactly: text",
-            "open Notes and write text",
-        ] {
+        for malformed in ["open Notes and write exactly:", "open Notes and write text"] {
             assert!(compile(malformed, &[]).is_none(), "{malformed}");
         }
     }
@@ -2223,7 +2988,7 @@ mod tests {
         ] {
             assert!(compile(text, &[]).is_none(), "{text}");
         }
-        assert_eq!(preview("open Chrome and then"), vec!["Open Google Chrome"]);
+        assert_eq!(preview("open Chrome and then"), vec!["Open Chrome"]);
     }
 
     #[test]
@@ -2296,17 +3061,22 @@ mod tests {
             "open Chrome and then open the",
         ] {
             assert!(compile(text, &[]).is_none(), "{text}");
-            assert_eq!(preview(text), ["Open Google Chrome"], "{text}");
+            let expected = if text.starts_with("OPEN") {
+                "Open CHROME"
+            } else {
+                "Open Chrome"
+            };
+            assert_eq!(preview(text), [expected], "{text}");
         }
         assert_eq!(
             preview("open Chrome and open Firefox and then read"),
-            ["Open Google Chrome", "Open Firefox"]
+            ["Open Chrome", "Open Firefox"]
         );
         assert_eq!(preview("open Notes and then open Notes and then open Notes and then open Notes and then read").len(), 4);
         for text in [
             "don't open Chrome and then read",
             "open Chrome tomorrow and then read",
-            "open Chrome android",
+            "open Chrome on Android",
             "read \"/tmp/and then open Chrome",
             "open Chrome\nand then read",
         ] {
@@ -2334,7 +3104,6 @@ mod tests {
             "open Notes then",
             "open Notes and then read",
             "open Notes and open Safari and then",
-            "open Notesx and then",
             "open Notes and then tomorrow",
         ] {
             assert!(streamed_action_prefix(text, &[]).is_none(), "{text}");

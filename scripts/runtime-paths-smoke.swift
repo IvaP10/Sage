@@ -42,6 +42,18 @@ enum RuntimePathsSmoke {
         precondition(development.socketPath.utf8.count < 104)
         precondition(development.dataDirectory != copiedDevelopment.dataDirectory)
         precondition(development.dataDirectory == sameDevelopment.dataDirectory)
+        let preview = try SageRuntimePaths.make(
+            applicationSupport: support, environment: [:], developmentBuild: true,
+            bundleIdentifier: "com.ivanpadeliya.sage.development.featurepreview",
+            applicationBundleURL: URL(fileURLWithPath: "/tmp/Sage Feature Preview.app")
+        )
+        precondition(preview.usesDevelopmentProfile && preview.dataDirectory != release.dataDirectory)
+        expectFailure {
+            _ = try SageRuntimePaths.make(
+                applicationSupport: support, environment: [:], developmentBuild: false,
+                bundleIdentifier: "com.ivanpadeliya.sage.development.featurepreview"
+            )
+        }
         precondition(development.socketPath == development.dataDirectory.appendingPathComponent("sage-core.sock").path)
         precondition(development.coreArguments.suffix(2) == ["--data-dir", development.dataDirectory.path])
         precondition(development.coreArguments.contains("--development-profile"))

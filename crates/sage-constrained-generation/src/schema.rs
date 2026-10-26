@@ -11,9 +11,12 @@ use serde_json::Value;
 use crate::{DecodeError, DecodeResult};
 
 const MAX_SCHEMA_DEPTH: usize = 16;
+const MAX_EXPANDED_SCHEMA_NODES: usize = 8_192;
+const MAX_REFERENCE_EXPANSION_DEPTH: usize = 64;
 const MAX_ACTIVE_CONFIGURATIONS: usize = 128;
 const MAX_PREFIX_BYTES: usize = crate::MAX_STRUCTURED_JSON_BYTES;
 const MAX_PLANNER_ACTIONS: usize = 32;
+const MAX_TOOL_VARIANTS: usize = 64;
 const MAX_LEGACY_READ_BATCH: usize = 8;
 
 #[derive(Clone)]
@@ -184,7 +187,8 @@ impl Clone for PlannerSchemaPrefix {
 
 impl PlannerSchemaPrefix {
     pub fn new(schema: &Value, independent_read_kinds: &[&str]) -> DecodeResult<Self> {
-        let grammar = planner_grammar(schema, independent_read_kinds)?;
+        let resolved = resolve_local_references(schema)?;
+        let grammar = planner_grammar(&resolved, independent_read_kinds)?;
         let configurations = normalize_many(vec![Configuration {
             remaining: vec![grammar],
             terminal: None,
@@ -269,6 +273,190 @@ impl PlannerSchemaPrefix {
     }
 }
 
+/// Resolve only local definitions, with no external lookup and a bounded
+/// expansion. A reference cannot carry sibling constraints or form a cycle.
+fn resolve_local_references(schema: &Value) -> DecodeResult<Value> {
+    #[derive(Clone, Copy)]
+    enum Position {
+        Schema,
+        Properties,
+        Alternatives,
+        Data,
+    }
+    fn resolve(
+        node: &Value,
+        root: &Value,
+        active: &mut Vec<String>,
+        depth: usize,
+        remaining: &mut usize,
+        position: Position,
+    ) -> DecodeResult<Value> {
+        if depth > MAX_REFERENCE_EXPANSION_DEPTH || *remaining == 0 {
+            return Err(schema_error(
+                "planner schema reference expansion exceeds its bound",
+            ));
+        }
+        *remaining -= 1;
+        if matches!(position, Position::Schema)
+            && let Some(reference) = node.get("$ref")
+        {
+            let reference = reference
+                .as_str()
+                .filter(|reference| reference.starts_with("#/$defs/") && reference.len() <= 256)
+                .ok_or_else(|| {
+                    schema_error("planner schema references must name a local definition")
+                })?;
+            let property_binding = node
+                .as_object()
+                .is_some_and(|object| object.len() == 2 && object.contains_key("properties"));
+            if node
+                .as_object()
+                .is_none_or(|object| object.len() != 1 && !property_binding)
+                || active.len() >= MAX_SCHEMA_DEPTH
+                || active.iter().any(|value| value == reference)
+            {
+                return Err(schema_error(
+                    "planner schema reference has unsupported siblings or a cycle",
+                ));
+            }
+            let target = root
+                .pointer(&reference[1..])
+                .ok_or_else(|| schema_error("planner schema definition is missing"))?;
+            active.push(reference.into());
+            let resolved = resolve(target, root, active, depth + 1, remaining, Position::Schema);
+            active.pop();
+            let resolved = resolved?;
+            if !property_binding {
+                return Ok(resolved);
+            }
+            let binding = resolve(
+                &serde_json::json!({"properties":node["properties"]}),
+                root,
+                active,
+                depth + 1,
+                remaining,
+                Position::Schema,
+            )?;
+            return expand_action_envelope(serde_json::json!({"allOf":[resolved,binding]}));
+        }
+        match node {
+            Value::Object(object) => {
+                let mut resolved = serde_json::Map::new();
+                for (key, value) in object {
+                    if key != "$defs" || !matches!(position, Position::Schema) {
+                        let child_position = match position {
+                            Position::Properties => Position::Schema,
+                            Position::Schema => match key.as_str() {
+                                "properties" => Position::Properties,
+                                "anyOf" | "allOf" => Position::Alternatives,
+                                "items" => Position::Schema,
+                                _ => Position::Data,
+                            },
+                            _ => Position::Data,
+                        };
+                        resolved.insert(
+                            key.clone(),
+                            resolve(value, root, active, depth + 1, remaining, child_position)?,
+                        );
+                    }
+                }
+                let resolved = Value::Object(resolved);
+                if matches!(position, Position::Schema) {
+                    expand_action_envelope(resolved)
+                } else {
+                    Ok(resolved)
+                }
+            }
+            Value::Array(array) => array
+                .iter()
+                .map(|value| {
+                    resolve(
+                        value,
+                        root,
+                        active,
+                        depth + 1,
+                        remaining,
+                        if matches!(position, Position::Alternatives) {
+                            Position::Schema
+                        } else {
+                            Position::Data
+                        },
+                    )
+                })
+                .collect::<DecodeResult<Vec<_>>>()
+                .map(Value::Array),
+            _ => Ok(node.clone()),
+        }
+    }
+    let mut remaining = MAX_EXPANDED_SCHEMA_NODES;
+    resolve(
+        schema,
+        schema,
+        &mut Vec::new(),
+        0,
+        &mut remaining,
+        Position::Schema,
+    )
+}
+
+/// The compact wire schema intersects one shared closed action object with
+/// its two tool-specific property schemas. Accept only that exact, disjoint
+/// intersection; unsupported or conflicting allOf constraints fail closed.
+fn expand_action_envelope(node: Value) -> DecodeResult<Value> {
+    let Some(parts) = node.get("allOf") else {
+        return Ok(node);
+    };
+    let parts = parts
+        .as_array()
+        .filter(|parts| parts.len() == 2)
+        .ok_or_else(|| schema_error("planner action intersection has an invalid shape"))?;
+    if node.as_object().is_none_or(|object| object.len() != 1) {
+        return Err(schema_error(
+            "planner action intersection cannot have sibling constraints",
+        ));
+    }
+    let common = &parts[0];
+    let binding = &parts[1];
+    let common_properties = common.get("properties").and_then(Value::as_object);
+    let bound_properties = binding.get("properties").and_then(Value::as_object);
+    let required = common.get("required").and_then(Value::as_array);
+    if common.as_object().is_none_or(|object| object.len() != 4)
+        || common.get("type").and_then(Value::as_str) != Some("object")
+        || common.get("additionalProperties") != Some(&Value::Bool(false))
+        || common_properties.is_none_or(|properties| {
+            properties.len() != 3
+                || !properties.contains_key("depends_on")
+                || ["kind", "payload"].iter().any(|key| {
+                    properties
+                        .get(*key)
+                        .and_then(Value::as_object)
+                        .is_none_or(|object| !object.is_empty())
+                })
+        })
+        || required.is_none_or(|required| {
+            required.len() != 3
+                || ["kind", "payload", "depends_on"]
+                    .iter()
+                    .any(|key| !required.iter().any(|value| value.as_str() == Some(key)))
+        })
+        || binding.as_object().is_none_or(|object| object.len() != 1)
+        || bound_properties.is_none_or(|properties| {
+            properties.len() != 2
+                || !properties.contains_key("kind")
+                || !properties.contains_key("payload")
+        })
+    {
+        return Err(schema_error(
+            "planner action intersection must preserve the exact closed envelope",
+        ));
+    }
+    let mut expanded = common.clone();
+    for (key, value) in bound_properties.expect("checked binding") {
+        expanded["properties"][key] = value.clone();
+    }
+    Ok(expanded)
+}
+
 fn planner_grammar(schema: &Value, independent_read_kinds: &[&str]) -> DecodeResult<Arc<Grammar>> {
     if schema.get("type").and_then(Value::as_str) != Some("object")
         || schema.get("additionalProperties") != Some(&Value::Bool(false))
@@ -317,7 +505,7 @@ fn planner_grammar(schema: &Value, independent_read_kinds: &[&str]) -> DecodeRes
         .get("items")
         .and_then(|items| items.get("anyOf"))
         .and_then(Value::as_array)
-        .filter(|variants| !variants.is_empty() && variants.len() <= 32)
+        .filter(|variants| !variants.is_empty() && variants.len() <= MAX_TOOL_VARIANTS)
         .ok_or_else(|| schema_error("planner actions must retain their closed variants"))?;
 
     let dependency_plans = variants[0]
@@ -506,7 +694,7 @@ fn compile_schema(schema: &Value, depth: usize) -> DecodeResult<Arc<Grammar>> {
         return Err(schema_error("planner schema exceeds its nesting bound"));
     }
     if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
-        if variants.is_empty() || variants.len() > 32 {
+        if variants.is_empty() || variants.len() > MAX_TOOL_VARIANTS {
             return Err(schema_error("planner schema has an invalid anyOf bound"));
         }
         return variants
@@ -528,6 +716,11 @@ fn compile_schema(schema: &Value, depth: usize) -> DecodeResult<Arc<Grammar>> {
             })
             .collect::<DecodeResult<Vec<_>>>()?;
         return Ok(choice(literals));
+    }
+    if let Some(value) = schema.get("const") {
+        return serde_json::to_vec(value)
+            .map(bytes)
+            .map_err(|_| schema_error("planner constant could not be encoded"));
     }
     let kind = schema
         .get("type")
@@ -591,7 +784,7 @@ fn compile_object(schema: &Value, depth: usize) -> DecodeResult<Arc<Grammar>> {
     let properties = schema
         .get("properties")
         .and_then(Value::as_object)
-        .filter(|properties| !properties.is_empty() && properties.len() <= 32)
+        .filter(|properties| properties.len() <= 32)
         .ok_or_else(|| schema_error("planner object properties are invalid"))?;
     let required = schema
         .get("required")
@@ -1106,6 +1299,188 @@ mod tests {
 
     fn dependency_prefix(schema: &Value) -> PlannerSchemaPrefix {
         PlannerSchemaPrefix::new(schema, super::TEST_INDEPENDENT_READ_KINDS).unwrap()
+    }
+
+    #[test]
+    fn tool_variant_count_is_bounded_independently_of_plan_length() {
+        let mut schema = dependency_schema();
+        let base = schema["properties"]["actions"]["items"]["anyOf"][0].clone();
+        let variants = (0..64)
+            .map(|index| {
+                let mut variant = base.clone();
+                variant["properties"]["kind"]["enum"] =
+                    serde_json::json!([format!("tool{index:02}")]);
+                variant
+            })
+            .collect::<Vec<_>>();
+        schema["properties"]["actions"]["items"]["anyOf"] = serde_json::json!(variants);
+        let mut prefix = PlannerSchemaPrefix::new(&schema, &[]).unwrap();
+        let content = serde_json::json!({"goal":"One request","answer":"","actions":[{"kind":"tool63","payload":{"path":"/tmp/a","max_bytes":1},"depends_on":[]}]}).to_string();
+        for byte in content.as_bytes() {
+            prefix.push(&[*byte]).unwrap();
+        }
+        assert!(prefix.is_complete());
+        schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap()
+            .push(base);
+        assert!(PlannerSchemaPrefix::new(&schema, &[]).is_err());
+    }
+
+    #[test]
+    fn shared_dependency_definitions_preserve_closed_edge_constraints() {
+        let inline = dependency_schema();
+        let mut compact = inline.clone();
+        compact["$defs"] = serde_json::json!({"dependencies":inline["properties"]["actions"]["items"]["anyOf"][0]["properties"]["depends_on"]});
+        for variant in compact["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap()
+        {
+            variant["properties"]["depends_on"] =
+                serde_json::json!({"$ref":"#/$defs/dependencies"});
+        }
+        for output in [
+            br#"{"actions":[{"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/a"}},{"depends_on":[0],"kind":"write_file","payload":{"content":"copy","overwrite":false,"path":"/tmp/b"}}],"answer":"","goal":"Copy"}"#.as_slice(),
+            br#"{"actions":[{"depends_on":[0"#.as_slice(),
+            br#"{"actions":[{"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/a"}},{"depends_on":[1"#.as_slice(),
+        ] {
+            let mut original = dependency_prefix(&inline);
+            let mut factored = dependency_prefix(&compact);
+            assert_eq!(original.push(output).is_ok(), factored.push(output).is_ok());
+            assert_eq!(original.is_complete(), factored.is_complete());
+        }
+        for reference in ["https://example.com/schema", "#/$defs/missing"] {
+            let mut invalid = compact.clone();
+            invalid["properties"]["actions"]["items"]["anyOf"][0]["properties"]["depends_on"] =
+                serde_json::json!({"$ref":reference});
+            assert!(
+                PlannerSchemaPrefix::new(&invalid, super::TEST_INDEPENDENT_READ_KINDS).is_err()
+            );
+        }
+        let mut cycle = compact.clone();
+        cycle["$defs"]["dependencies"] = serde_json::json!({"$ref":"#/$defs/dependencies"});
+        assert!(PlannerSchemaPrefix::new(&cycle, super::TEST_INDEPENDENT_READ_KINDS).is_err());
+        let mut siblings = compact;
+        siblings["properties"]["actions"]["items"]["anyOf"][0]["properties"]["depends_on"]["maxItems"] =
+            Value::from(0);
+        assert!(PlannerSchemaPrefix::new(&siblings, super::TEST_INDEPENDENT_READ_KINDS).is_err());
+    }
+
+    #[test]
+    fn empty_payloads_and_fixed_argument_constants_keep_exact_shapes() {
+        let mut schema = dependency_schema();
+        let variants = schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap();
+        variants.push(serde_json::json!({"type":"object","additionalProperties":false,"required":["depends_on","kind","payload"],
+            "properties":{"depends_on":{"type":"array","maxItems":31,"items":{"type":"integer","minimum":0,"maximum":31}},
+            "kind":{"type":"string","enum":["inspect"]},"payload":{"type":"object","additionalProperties":false,"properties":{},"required":[]}}}));
+        variants.push(serde_json::json!({"type":"object","additionalProperties":false,"required":["depends_on","kind","payload"],
+            "properties":{"depends_on":{"type":"array","maxItems":31,"items":{"type":"integer","minimum":0,"maximum":31}},
+            "kind":{"type":"string","enum":["open"]},"payload":{"type":"object","additionalProperties":false,"properties":{"application":{"type":"string","const":"com.google.Chrome"}},"required":["application"]}}}));
+        for (kind, payload, valid) in [
+            ("inspect", serde_json::json!({}), true),
+            ("inspect", serde_json::json!({"target":"invented"}), false),
+            (
+                "open",
+                serde_json::json!({"application":"com.google.Chrome"}),
+                true,
+            ),
+            (
+                "open",
+                serde_json::json!({"application":"com.example.Other"}),
+                false,
+            ),
+        ] {
+            let output = serde_json::to_vec(&serde_json::json!({"actions":[{"depends_on":[],"kind":kind,"payload":payload}],"answer":"","goal":"Use exact arguments"})).unwrap();
+            let mut prefix = dependency_prefix(&schema);
+            assert_eq!(prefix.push(&output).is_ok() && prefix.is_complete(), valid);
+        }
+    }
+
+    #[test]
+    fn shared_action_envelopes_preserve_closed_shapes_and_dependency_limits() {
+        let inline = dependency_schema();
+        let mut compact = inline.clone();
+        let variants = compact["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap();
+        let mut envelope = variants[0].clone();
+        envelope["properties"]["kind"] = serde_json::json!({});
+        envelope["properties"]["payload"] = serde_json::json!({});
+        for variant in variants {
+            *variant = serde_json::json!({"allOf":[{"$ref":"#/$defs/action"},{"properties":{
+                "kind":variant["properties"]["kind"],"payload":variant["properties"]["payload"]
+            }}]});
+        }
+        compact["$defs"]["action"] = envelope;
+        let mut referenced = compact.clone();
+        for variant in referenced["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap()
+        {
+            *variant = serde_json::json!({"$ref":variant["allOf"][0]["$ref"],"properties":variant["allOf"][1]["properties"]});
+        }
+        for action in [
+            serde_json::json!({"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/input"}}),
+            serde_json::json!({"depends_on":[0],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/input"}}),
+            serde_json::json!({"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/input","grant":"invented"}}),
+            serde_json::json!({"depends_on":[],"kind":"read_file","payload":{"max_bytes":64,"path":"/tmp/input"},"status":"succeeded"}),
+        ] {
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"actions":[action],"answer":"","goal":"Read"}))
+                    .unwrap();
+            let verdict = |schema| {
+                let mut prefix = dependency_prefix(schema);
+                prefix.push(&bytes).is_ok() && prefix.is_complete()
+            };
+            assert_eq!(verdict(&compact), verdict(&inline));
+            assert_eq!(verdict(&referenced), verdict(&inline));
+        }
+        let mut conflicting = referenced.clone();
+        conflicting["properties"]["actions"]["items"]["anyOf"][0]["properties"]["depends_on"] =
+            serde_json::json!({"type":"array","maxItems":0});
+        assert!(PlannerSchemaPrefix::new(&conflicting, super::TEST_INDEPENDENT_READ_KINDS).is_err());
+        let mut unsupported = referenced;
+        unsupported["properties"]["actions"]["items"]["anyOf"][0]["additionalProperties"] =
+            Value::Bool(true);
+        assert!(PlannerSchemaPrefix::new(&unsupported, super::TEST_INDEPENDENT_READ_KINDS).is_err());
+        for change in 0..4 {
+            let mut invalid = compact.clone();
+            match change {
+                0 => invalid["$defs"]["action"]["additionalProperties"] = Value::Bool(true),
+                1 => {
+                    invalid["$defs"]["action"]["properties"]["payload"] =
+                        serde_json::json!({"type":"string"})
+                }
+                2 => {
+                    invalid["properties"]["actions"]["items"]["anyOf"][0]["allOf"][1]["properties"]["depends_on"] =
+                        serde_json::json!({})
+                }
+                _ => {
+                    invalid["properties"]["actions"]["items"]["anyOf"][0]["additionalProperties"] =
+                        Value::Bool(true)
+                }
+            }
+            assert!(PlannerSchemaPrefix::new(&invalid, super::TEST_INDEPENDENT_READ_KINDS).is_err());
+        }
+    }
+
+    #[test]
+    fn property_names_and_constant_data_are_not_schema_operators() {
+        let mut schema = dependency_schema();
+        schema["properties"]["actions"]["items"]["anyOf"][0]["properties"]["payload"] = serde_json::json!({
+            "type":"object","additionalProperties":false,"required":["allOf","$ref"],
+            "properties":{"allOf":{"type":"string","maxLength":64},"$ref":{"type":"string","const":"#/$defs/not-an-instruction"}}
+        });
+        let kind = schema["properties"]["actions"]["items"]["anyOf"][0]["properties"]["kind"]["enum"]
+            [0]
+        .clone();
+        let bytes = serde_json::to_vec(&serde_json::json!({"actions":[{"depends_on":[],"kind":kind,
+            "payload":{"allOf":"literal argument","$ref":"#/$defs/not-an-instruction"}}],"answer":"","goal":"Use literal data"})).unwrap();
+        let mut prefix = dependency_prefix(&schema);
+        prefix.push(&bytes).unwrap();
+        assert!(prefix.is_complete());
     }
 
     #[test]

@@ -11,6 +11,33 @@ use crate::execution::ExecutionReceipt;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Evidence {
+    ScheduleCreated { id:uuid::Uuid,definition_digest:String },
+    ModelSettings { state:crate::model_control::ModelSettings },
+    ConversationSearch {
+        request_digest: String,
+        result_digest: String,
+    },
+    ConversationState {
+        state: crate::conversation_control::ConversationState,
+    },
+    ApplicationWindowState {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        binding_id: uuid::Uuid,
+        window_id: String,
+        state: crate::application_window::WindowState,
+    },
+    AudioOutputState {
+        binding_id: uuid::Uuid,
+        state: crate::system_audio::AudioState,
+    },
+    ApplicationEdited {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        binding_id: uuid::Uuid,
+        operation: crate::application_edit::EditingOperation,
+        state: crate::application_edit::EditingState,
+    },
     BrowserInspection {
         target: crate::browser_target::BrowserTarget,
         snapshot_sha256: String,
@@ -26,6 +53,17 @@ pub enum Evidence {
     SignedApplication {
         target: crate::application_target::ApplicationTarget,
         process_id: u32,
+    },
+    OpenedUserFolder {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        folder: crate::domain::UserFolder,
+        folder_url_sha256: String,
+    },
+    ClosedApplication {
+        target: crate::application_target::ApplicationTarget,
+        process_id: u32,
+        binding_id: uuid::Uuid,
     },
     OpenedBrowserTab {
         target: crate::application_target::ApplicationTarget,
@@ -175,11 +213,17 @@ pub enum Evidence {
         target: crate::browser_target::BrowserTarget,
         state: crate::domain::BrowserTabState,
     },
-    BrowserTabNavigation {
+    BrowserTabMetadata {
         tab_id: i32,
         window_id: i32,
         operation: crate::domain::BrowserTabOperation,
         state: crate::domain::BrowserTabState,
+    },
+    BrowserTextFound {
+        target: crate::browser_target::BrowserTarget,
+        query_sha256: String,
+        searched: bool,
+        found: bool,
     },
     CommandState {
         exit_code: i32,
@@ -221,9 +265,28 @@ impl Observer for DeterministicObserver {
         receipt: &ExecutionReceipt,
     ) -> CoreResult<Observation> {
         let evidence = match &proposal.expected_outcome {
+            ExpectedOutcome::ScheduleCreated { .. } => {
+                return Err(CoreError::VerificationFailed("Schedule creation requires an independent storage observer".into()));
+            }
+            ExpectedOutcome::ModelSettingsRead | ExpectedOutcome::ModelSettingsSelected { .. } => {
+                return Err(CoreError::VerificationFailed("Model settings require an independent storage observer".into()));
+            }
+            ExpectedOutcome::ConversationSearch { .. } | ExpectedOutcome::ConversationUpdated { .. } => {
+                return Err(CoreError::VerificationFailed("Conversation operations require an independent storage observer".into()));
+            }
+            ExpectedOutcome::AudioOutputChanged { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "Audio output requires an independent live audio observer".into(),
+                ));
+            }
             ExpectedOutcome::BrowserInspected { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "Paired-page inspection requires the live browser observer".into(),
+                ));
+            }
+            ExpectedOutcome::BrowserTextFound { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "Paired-page text search requires the live browser observer".into(),
                 ));
             }
             ExpectedOutcome::DirectoryPage {
@@ -319,6 +382,8 @@ impl Observer for DeterministicObserver {
                 }]
             }
             ExpectedOutcome::SignedApplication { .. }
+            | ExpectedOutcome::OpenedUserFolder { .. }
+            | ExpectedOutcome::ClosedApplication { .. }
             | ExpectedOutcome::OpenedBrowserTab { .. }
             | ExpectedOutcome::BrowserUrlDispatched { .. } => {
                 return Err(CoreError::VerificationFailed(
@@ -335,7 +400,13 @@ impl Observer for DeterministicObserver {
                     "A fresh bound native Boolean control observation is required".into(),
                 ));
             }
-            ExpectedOutcome::ApplicationTextValue { .. } => {
+            ExpectedOutcome::ApplicationWindowChanged { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "A fresh signed application window-state observation is required".into(),
+                ));
+            }
+            ExpectedOutcome::ApplicationTextValue { .. }
+            | ExpectedOutcome::ApplicationEdited { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed text-field value-digest observation is required".into(),
                 ));
@@ -792,6 +863,12 @@ fn summarize(evidence: &[Evidence]) -> String {
     evidence
         .iter()
         .map(|item| match item {
+            Evidence::ScheduleCreated { id,.. } => format!("Verified saved schedule {id}"),
+            Evidence::ModelSettings { state } => format!("Verified model settings revision {}",state.revision),
+            Evidence::ConversationSearch { .. } => "Verified a bounded conversation metadata search".into(),
+            Evidence::ConversationState { state } => format!("Conversation {:?}: pinned={}, archived={}", state.title, state.pinned, state.archived),
+            Evidence::ApplicationWindowState {target,state,..} => format!("Verified window in {} is {}",target.identifier,if state.minimized {"minimized"}else{"restored"}),
+            Evidence::AudioOutputState { state, .. } => state.summary(),
             Evidence::DirectoryPage {
                 path,
                 total_entries,
@@ -801,6 +878,11 @@ fn summarize(evidence: &[Evidence]) -> String {
                 "Signed application {} at {}, process {}",
                 target.identifier, target.bundle_path, process_id
             ),
+            Evidence::OpenedUserFolder { target, folder, .. } => format!(
+                "Observed the {folder:?} folder in a visible window of {}", target.identifier
+            ),
+            Evidence::ClosedApplication { target, process_id, .. } => format!(
+                "Verified {} process {} exited normally", target.identifier, process_id),
             Evidence::OpenedBrowserTab { observed_url, .. } => format!("Verified a new browser tab at {observed_url}"),
             Evidence::BrowserUrlDispatched { target, requested_url, .. } => format!(
                 "Sent {requested_url} to signed {} at {}",
@@ -830,6 +912,7 @@ fn summarize(evidence: &[Evidence]) -> String {
                 selector.label.as_deref().unwrap_or("unlabeled"),
                 if *value { "on" } else { "off" }, target.identifier,
             ),
+            Evidence::ApplicationEdited { target, operation, .. } => format!("Verified {} in {}", operation.label(), target.identifier),
             Evidence::ApplicationTextValue {
                 target,
                 control_id,
@@ -940,13 +1023,23 @@ fn summarize(evidence: &[Evidence]) -> String {
                 "paired browser tab state on {} is {state:?}",
                 target.origin
             ),
-            Evidence::BrowserTabNavigation {
+            Evidence::BrowserTabMetadata {
                 tab_id,
                 window_id,
                 operation,
                 state,
             } => format!(
                 "Chrome tab {tab_id} in window {window_id} completed {operation:?} navigation metadata readback: {state:?}"
+            ),
+            Evidence::BrowserTextFound {
+                target,
+                query_sha256,
+                searched,
+                found,
+            } => format!(
+                "paired page text search on {} searched={searched}, found={found}, query digest {}",
+                target.origin,
+                query_sha256.chars().take(12).collect::<String>()
             ),
             Evidence::BrowserElementVisibility { target, selector, visible } => format!(
                 "browser UI element {:?} on {} has visible={visible}; external website effects are not verified",

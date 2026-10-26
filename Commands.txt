@@ -1,259 +1,438 @@
-SAGE MODEL — 250 TEST COMMANDS
-100 BASIC | 100 MEDIUM | 50 HARD
-One numbered command per test. Run these in a controlled test environment.
-
-=== BASIC (001–100) ===
-001. Open Google Chrome.
-002. Open Safari.
-003. Open Microsoft Edge.
-004. Open Firefox.
-005. Open Spotify.
-006. Open Prime Video.
-007. Open YouTube.
-008. Open WhatsApp.
-009. Open Telegram.
-010. Open Discord.
-011. Open Slack.
-012. Open Notion.
-013. Open VS Code.
-014. Open Terminal.
-015. Open Calculator.
-016. Open Calendar.
-017. Open system Settings.
-018. Open my Downloads folder.
-019. Open my Documents folder.
-020. Show the desktop.
-021. Open Finder or File Explorer.
-022. Open Photos.
-023. Open Google Maps.
-024. Open Gmail.
-025. Open GitHub.
-026. Open ChatGPT.
-027. Open Netflix.
-028. Open Zoom.
-029. Open the Clock app.
-030. Open the Music app.
-031. Open Chrome and search for images of golden retrievers.
-032. Search Google for AI news.
-033. Search YouTube for beginner Python tutorials.
-034. Search Spotify for lo-fi study music.
-035. Go to Wikipedia.
-036. Open Amazon India.
-037. Open a weather website.
-038. Search the web for what RAG means in AI.
-039. Show my browser history.
-040. Show my browser downloads.
-041. Open a new browser tab.
-042. Close this browser tab.
-043. Reopen the last closed tab.
-044. Switch to the previous tab.
-045. Switch to the next tab.
-046. Refresh this page.
-047. Scroll down.
-048. Scroll back to the top.
-049. Zoom in on this page.
-050. Reset the page zoom.
-051. Go back one page.
-052. Go forward one page.
-053. Bookmark this page.
-054. Show my bookmarks.
-055. Find the word 'privacy' on this page.
-056. Copy the current page's link.
-057. Paste the clipboard into the search bar.
-058. Mute this browser tab.
-059. Unmute this browser tab.
-060. Make this browser window full screen.
-061. Exit full screen.
-062. Take a screenshot of the whole screen.
-063. Take a screenshot of this window.
-064. Open my latest screenshot.
-065. Copy the selected text.
-066. Paste what I just copied.
-067. Select all the text here.
-068. Undo my last edit.
-069. Redo my last edit.
-070. Save this document.
-071. Create a blank text document.
-072. Create a folder called Sage Tests on my desktop.
-073. Rename the selected file to notes.txt.
-074. Show details for the selected file.
-075. Move this selected file to the Trash or Recycle Bin.
-076. Open the Trash or Recycle Bin.
-077. Search my computer for resume.pdf.
-078. Sort Downloads by date, newest first.
-079. Turn up the volume.
-080. Lower the volume.
-081. Mute the speakers.
-082. Unmute the speakers.
-083. Increase screen brightness.
-084. Decrease screen brightness.
-085. Turn on Do Not Disturb.
-086. Turn off Do Not Disturb.
-087. Switch to dark mode.
-088. Switch to light mode.
-089. Lock my screen.
-090. What's today's date?
-091. What time is it right now?
-092. Which app am I using?
-093. What's on my screen?
-094. Read the selected sentence aloud.
-095. Stop reading aloud.
-096. Pause the music.
-097. Resume the music.
-098. Play the next song.
-099. Minimize this window.
-100. What's 27 times 14?
-
-=== MEDIUM (101–200) ===
-101. Open Chrome and search for pictures of mountain cabins.
-102. Open Prime Video and find The Boys.
-103. Open YouTube and play the newest video from Veritasium.
-104. Open Spotify and play my study playlist.
-105. Open a music app and play something calm.
-106. Find the official IELTS syllabus PDF and open it.
-107. Find my most recent download and open it.
-108. Open the screenshot I took yesterday.
-109. Open VS Code and load the project I worked on last.
-110. Open Terminal in the folder I've selected.
-111. Open the GitHub repository for my current VS Code project.
-112. Search for Mac screenshot shortcuts and open the official Apple instructions.
-113. Find the pricing section of this website and scroll to it.
-114. Find the Contact button on this page and click it.
-115. Take me to the sign-in screen for this website.
-116. Open Settings and take me to Bluetooth controls.
-117. Connect to my previously paired headphones.
-118. Reconnect to the Wi-Fi network I last used.
-119. Turn on Bluetooth and show the nearby devices.
-120. Find the display settings for my external monitor.
-121. Set the volume to 30% and screen brightness to 60%.
-122. Turn on Do Not Disturb for the next hour.
-123. Set a 15-minute timer.
-124. Remind me tomorrow at 5 PM to submit my assignment.
-125. Add 'review slides' to my to-do list for Friday.
-126. Create a 45-minute calendar event tomorrow at 2 PM called Project Review.
-127. Check my calendar for meetings this Friday.
-128. Show next week's calendar next to my to-do list.
-129. Open Mail and find messages from my university.
-130. Find the latest email about my internship interview and open it.
-131. Draft an email to my professor saying my CV is attached, but don't send it.
-132. Copy the subject of this email into a new note.
-133. Open WhatsApp and search for the message with 'meeting link'.
-134. Find the file I downloaded from my Telegram group.
-135. Show the newest unread message in my project's Slack channel.
-136. Create a note called Sage Ideas.
-137. Append the selected text to my Sage Ideas note.
-138. Summarize the paragraph I've highlighted in two sentences.
-139. Explain the error message showing on my screen.
-140. Translate the selected text into Hindi and copy the translation.
-141. Make the message in this text box more polite without sending it.
-142. Turn these bullet points into a paragraph in the open document.
-143. Make the highlighted text a heading.
-144. Replace every 'teh' with 'the' in this document.
-145. Find all TODO comments in this code file.
-146. Search my project for the handleClick function.
-147. Open the README and jump to the installation instructions.
-148. Look at this terminal error and suggest a fix without running anything.
-149. Create a Python file named hello_sage.py in my current VS Code project.
-150. Run the currently open Python script and show me its output.
-151. Calculate 17% of 2,399 using Calculator.
-152. Count the words in my open document.
-153. Export this note as a PDF into Downloads.
-154. Convert my selected image into a PNG copy.
-155. Resize this image to 1,024 pixels wide without stretching it.
-156. Add the prefix sage_ to screenshots I took today.
-157. Make a backup copy of this document in Documents.
-158. Move my selected files into a new folder called To Review.
-159. Find duplicate files in Downloads and show me before changing anything.
-160. Find PowerPoint files I modified last week.
-161. Open the three newest PDFs in Downloads.
-162. Open this PDF and jump to the first mention of methodology.
-163. Copy all readable text from this screenshot.
-164. Find 'conclusion' in the PDF I'm viewing and jump there.
-165. Open my project's slide deck in PowerPoint or Keynote.
-166. Start the presentation from slide one and enable Do Not Disturb.
-167. Show the speaker notes for this slide.
-168. Capture the graph on this webpage and put it in a new note.
-169. Paste this page's link into my open chat box, but don't send it.
-170. Download the PDF linked under my cursor into Downloads.
-171. Save this webpage image to my Pictures folder.
-172. Find the official LangChain Python documentation and open it.
-173. Search Stack Overflow for the error visible in my terminal.
-174. Open the latest issue in my current project's GitHub repository.
-175. Arrange the browser and VS Code side by side.
-176. Split the screen between Notion and Calendar.
-177. Search for Python asyncio tutorials and open the first non-ad result.
-178. Search for wireless mice under ₹1,500 and sort results by price.
-179. Search Amazon for USB-C hubs and filter for four stars or better.
-180. Add this product to my wishlist, not my cart.
-181. Find the tracking page for my most recent order.
-182. Open my food delivery order history.
-183. Find coffee shops near me on Google Maps.
-184. Show directions from my campus to the nearest railway station.
-185. Find flights to Delhi next Friday and show options without booking.
-186. Search for Sunday trains from Chennai to Bengaluru.
-187. Find the YouTube video I was watching earlier today and resume it.
-188. Open the university admissions page I bookmarked.
-189. Search my browsing history for TUM Informatics.
-190. Take me to the Prime Video version I normally use.
-191. Open whichever version of WhatsApp I usually use on this computer.
-192. Open the editor I normally use for Python.
-193. Open my usual video-call app and show upcoming meetings.
-194. If music is playing, lower it when I start the video call.
-195. Find exact duplicate browser tabs and close only the extras.
-196. Pin my GitHub tab and group the research tabs as References.
-197. Open a private browser window and search for laptop repair.
-198. Save the current window title and page URL into a note.
-199. Tell me how these two open documents differ.
-200. Remember that I prefer dark mode in my code editor.
-
-=== HARD (201–250) ===
-201. Find my newest transcript, read my CGPA, and prepare an update to my university applications tracker; show it before saving.
-202. Compare the admissions requirements on this university page with my transcript and list only the requirements I may be missing, with evidence.
-203. Open the university application portal, locate the relevant master's AI program, and draft the application using my CV; stop before submission.
-204. Compare tuition fees in these three university tabs, convert the full amounts to rupees, and create a sourced comparison sheet with today's exchange rate.
-205. Research five strong two-year thesis-based AI master's programs, find their official deadlines, and put verified results in a spreadsheet.
-206. Use the GRE, IELTS, and university deadline tabs I have open to build a test-and-application timeline, flagging any date you cannot verify.
-207. Find the latest version of my CV, tailor a separate copy to the internship listing on my screen, and show me exactly what changed.
-208. Read my three latest interview-related emails, compare their proposed times with my calendar, and point out conflicts without rescheduling anything.
-209. Find internship email threads where I owe a reply and prepare individual follow-up drafts; do not send any messages.
-210. Find the meeting link in the relevant email, open it, check the mic and camera setup, and ask me before joining.
-211. Look at this design editor, identify the oversized sidebar button, and adjust its height to match the other sidebar controls without changing its behavior.
-212. Observe how I complete this task across two apps, identify repeatable steps, and propose a reusable skill before recording or automating it.
-213. Run my usual research setup using the apps and websites I prefer; skip unavailable tools and tell me which alternatives you used.
-214. Prepare a distraction-free study setup: enable focus mode, dim the screen, start preferred background music, and don't close unsaved work.
-215. Set up presentation mode on my laptop and external monitor, move the slide deck to the right screen, and hide sensitive notifications before I present.
-216. Before I share my screen, identify windows that might expose private information and ask which ones to hide.
-217. Find why the tests in my current Python project are failing, run the smallest relevant test, and propose a fix without changing my code yet.
-218. Trace this terminal error to the responsible code, try a fix on a separate branch, rerun the test, and show me the diff before committing anything.
-219. Tell me which process is using the file I can't edit, and offer safe ways to release it without force-quitting anything.
-220. The button I need on this website doesn't work; find a legitimate alternative navigation path to the same page and explain what you did.
-221. Open this service even if its app isn't installed; use its official website when appropriate, and never install software without asking.
-222. My usual music app isn't available; use the fallback I normally choose and play the same playlist if it's accessible.
-223. Resume the film I was watching across the app or website I previously chose, at the last available playback position.
-224. Pick up yesterday's research session by reopening the relevant pages and make a short summary with links to each source.
-225. Compare the two similarly named attachments in this email and identify the newer content instead of trusting only their filenames.
-226. Find invoices dated last month in Downloads, move only those into a new folder, and leave other PDFs untouched.
-227. Organize my desktop files by type without breaking project shortcuts, altering open files, or deleting anything.
-228. Find storage caches that are safe to clear, exclude data used by running apps, estimate space savings, and ask before deleting.
-229. Diagnose why disk space is low, rank the safest ways to recover space, and show the exact folders involved before any cleanup.
-230. Something is making noise: find the browser tab or app playing audio, pause only that source, and leave my call audio alone.
-231. When my next meeting begins, lower background audio, open the meeting notes, and restore my previous audio settings after it ends.
-232. Play my study music on my preferred speaker; if it's disconnected, fall back to my laptop and tell me what changed.
-233. Collect all files linked from this project document into one shareable folder, preserving working references where possible.
-234. Locate the control I'm describing on this unfamiliar screen even if the wording and layout differ, and ask before clicking if there are multiple matches.
-235. Navigate this unfamiliar app's notification settings, disable promotional alerts, keep security alerts enabled, and verify the final state.
-236. This page has several Download buttons; identify the real official download, avoid sponsored lookalikes, and ask before opening any installer.
-237. Build a draft expense report from receipts in my email and Downloads, flag unreadable amounts, and leave it unsubmitted.
-238. Combine action items from my notes and relevant unread emails into a prioritized list with source links; don't change due dates without asking.
-239. Use my saved trip notes and the dates I mentioned earlier to create a draft itinerary, then show any proposed calendar additions before making them.
-240. Compare these two CSV files, find mismatched records, create a corrected copy, and include a change log without overwriting either original.
-241. Extract tasks clearly assigned to me from this Slack discussion and prepare a task-list update for my approval.
-242. Check the dependency versions in my project, find their matching official documentation, and recommend compatible API changes without blindly upgrading packages.
-243. Tell my teammates I'll be ten minutes late to this meeting using the right conversation, but show me the recipients and draft before sending.
-244. Find the exact application deadline on the university's official portal, convert it to my local time, and create nonduplicate reminders seven days and one day before.
-245. Find the Share option for this file and send it to my phone through an available trusted method, but ask before transmitting it.
-246. Transfer my current browser research session to another signed-in device if supported, preserving tabs without exposing passwords or session tokens.
-247. An upload failed on this application site; figure out whether the cause is file format, size, or session state, try a safe correction, and don't submit the application.
-248. Recover the unsaved document after this crash if possible, compare it to the last saved copy, and ask before replacing any file.
-249. Prepare me for tomorrow's interview by combining the job description, interview email, calendar details, and my CV into a one-page briefing and practice checklist.
-250. Carry out the multi-step workflow I've taught you before using my saved preferences, ask before irreversible actions, recover gracefully from failures, and give me a concise action log.
+Open Google Chrome.
+Open Safari.
+Open Finder.
+Open Notes.
+Open Calendar.
+Open Mail.
+Open TextEdit.
+Open Terminal.
+Open Preview.
+Open Activity Monitor.
+Open System Settings.
+Open Calculator.
+Open Music.
+Open Photos.
+Open Downloads in Finder.
+Open Documents in Finder.
+Open my Desktop folder.
+Open the Applications folder.
+Open the Trash in Finder.
+Open a new Finder window.
+Open a new Chrome window.
+Open a new Chrome tab.
+Bring Chrome to the front.
+Switch to Finder.
+Hide the currently active app.
+Open Chrome and search for the official Python website.
+Open Chrome and search for the latest PyTorch documentation.
+Search Google for how to create a virtual environment on macOS.
+Open YouTube in my browser.
+Open GitHub in Chrome.
+Open Gmail in Chrome.
+Open Google Drive in Chrome.
+Open Google Docs in Chrome.
+Open Google Calendar in Chrome.
+Open Wikipedia in a new tab.
+Go to the official Apple support website.
+Search the web for the current Python release.
+Find the official FastAPI documentation and open it.
+Open Stack Overflow and search for Python list comprehension.
+Search for a PostgreSQL tutorial and open the first official result.
+Open Hugging Face in Chrome.
+Search for the official Rust language book.
+Open the official Git documentation.
+Search for the macOS keyboard shortcut to show hidden files.
+Find a diagram explaining transformer attention and open an image result.
+Open a site with today's weather forecast for Chennai.
+Search for the current time in Tokyo in Chrome.
+Open a map of Vellore in Chrome.
+Find the official VIT Vellore website and open it.
+Open Chrome and search for the University of Utah website.
+Open a fresh browser tab and search for multimodal agents.
+Switch to the next Chrome tab.
+Switch to the previous Chrome tab.
+Go back one page in the active browser tab.
+Go forward one page if possible.
+Reload the current browser page.
+Copy the URL of the active browser tab to the clipboard.
+Show me the title of the active browser tab.
+Close the current browser tab, but not the whole browser.
+Reopen the last closed Chrome tab.
+Duplicate the current Chrome tab.
+Pin the active Chrome tab.
+Unpin the active Chrome tab.
+Open a new Chrome window without closing my existing tabs.
+Move the active Chrome tab into a new window.
+Switch between the two most recently used apps.
+Find the Chrome tab that has GitHub open and switch to it.
+Find the tab containing Gmail and bring it to the front.
+Close all duplicate tabs showing the same URL, but keep one.
+Open Google, GitHub, and YouTube in three separate tabs.
+Put the GitHub tab before the YouTube tab.
+Mute the current browser tab.
+Unmute the current browser tab.
+Open a private browsing window in Chrome.
+Close only the private browsing window.
+Find the most recently downloaded file on this Mac.
+Show me the newest PDF in Downloads.
+Find the most recently modified document in Documents.
+Search my Mac for files with 'resume' in their names.
+Find PDFs with 'invoice' in their filenames.
+Find any file named 'report' regardless of extension.
+Search Downloads for a ZIP archive.
+Find the largest file in Downloads.
+Find the five largest files in Documents.
+Find all PNG images in my Desktop folder.
+Find all files modified today in Downloads.
+Find files I downloaded in the last seven days.
+Find a Word document in Documents and open it.
+Find the latest screenshot on my Desktop.
+Show me all CSV files in Downloads.
+Find my most recently created text file.
+Look for a presentation in Documents.
+Search my Mac for files containing 'Sage' in their names.
+Find the newest file whose name contains 'project'.
+Find every PDF in Downloads and sort by date modified.
+Show me the full path of the most recently modified PDF in Downloads.
+Locate the folder where the newest downloaded file is stored.
+Find files larger than 100 MB inside Downloads.
+Check whether a file called commands.txt exists in Downloads.
+Find the most recent PDF and reveal it in Finder without opening it.
+Create a folder named Sage-Test on my Desktop if it doesn't exist.
+Open Sage-Test on my Desktop.
+Create an empty text file named test.txt inside Sage-Test.
+Rename test.txt to sage-check.txt inside Sage-Test.
+Make a subfolder named Notes inside Sage-Test.
+Make another subfolder named Archive inside Sage-Test.
+Move sage-check.txt into the Notes subfolder.
+Copy sage-check.txt from Notes into Archive.
+Show me the two copies of sage-check.txt and where they are stored.
+Rename Archive to Old-Files inside Sage-Test.
+Create a folder named Browser-Research inside Sage-Test.
+Create a file named links.txt inside Browser-Research.
+Sort the files in Sage-Test alphabetically.
+Switch the Sage-Test Finder window to list view.
+Switch that Finder window to icon view.
+Show hidden files in the active Finder window.
+Hide hidden files again in Finder.
+Get Info for the Sage-Test folder.
+Copy the full filesystem path of Sage-Test.
+Create a shortcut to Sage-Test in the Finder sidebar.
+Remove Sage-Test from Finder Favorites without deleting the folder.
+Compress the Sage-Test folder into a ZIP on my Desktop.
+Reveal the resulting ZIP in Finder.
+Rename the ZIP to sage-test-backup.zip if that name is available.
+Show the size of sage-test-backup.zip.
+Open the newest PDF from Downloads in Preview.
+Open the most recent image in Downloads in Preview.
+Open a recent screenshot and zoom in.
+Rotate the opened image clockwise in Preview.
+Rotate it back to its original orientation.
+Show the first page of the PDF currently open in Preview.
+Jump to the last page of the open PDF.
+Search the current PDF for the word 'introduction'.
+Search the open PDF for 'conclusion' and jump to the first match.
+Zoom the PDF to fit the window.
+Show the page thumbnails in Preview.
+Hide Preview's thumbnail sidebar.
+Tell me how many pages the open PDF has.
+Copy the title of the open PDF as text.
+Reveal the open PDF's location in Finder.
+Find the newest PDF in Downloads and open its second page if it has one.
+Open two PDFs from Downloads in separate Preview windows if available.
+Switch between the two Preview windows.
+Minimize the active Preview window.
+Restore the minimized Preview window.
+Close the active Preview document without quitting Preview.
+Open the newest JPEG from Downloads.
+Show the dimensions of the opened image.
+Zoom the image to actual size.
+Open a Finder window and the newest PDF side by side.
+Take a screenshot of the current screen and save it to my Desktop.
+Take a screenshot of the active window and save it to my Desktop.
+Find the newest screenshot and open it.
+Minimize the active window.
+Bring the active window back from the Dock.
+Maximize the active window without entering full-screen if supported.
+Enter full-screen mode for Chrome.
+Exit full-screen mode for Chrome.
+Move the current Chrome window to the left half of the screen.
+Move Finder to the right half of the screen.
+Show all open windows of the current application.
+Show Mission Control.
+Show the Desktop.
+Return to the previous open window.
+Move focus to the next open window in Chrome.
+Close the front Finder window but keep Finder running.
+Open a second Finder window beside the first one.
+Make the front Finder window narrower.
+Bring Notes forward without closing Chrome.
+Place Notes and Chrome side by side.
+Keep the existing Chrome tabs open while opening Finder.
+Show the Dock if it is hidden.
+Hide the Dock if it is currently visible.
+Open Spotlight and search for TextEdit.
+Open Notes and create a note titled Sage Chat Test.
+Write 'Sage desktop test started' in the Sage Chat Test note.
+Add today's date to the Sage Chat Test note.
+Append 'Browser test passed' to that note.
+Find the Sage Chat Test note and open it.
+Search Notes for the word 'Sage'.
+Create a note called Research Links.
+Add the URL of the current Chrome tab to Research Links.
+Create a note called Tasks for Today.
+Add three checkbox items to Tasks for Today: browser, files, and windows.
+Mark the browser checkbox complete in Tasks for Today.
+Move the Tasks for Today note to the top of the note list if supported.
+Find the most recently edited note.
+Open the note I edited most recently.
+Copy the first line of the open note.
+Create a new TextEdit document.
+Type 'Sage can control my desktop' into TextEdit.
+Save the current TextEdit document as sage-demo.txt in Sage-Test.
+Open sage-demo.txt from Sage-Test.
+Append a new line saying 'Second test completed' to sage-demo.txt.
+Save the changes to sage-demo.txt.
+Select all text in the active TextEdit document.
+Copy the selected text to the clipboard.
+Create a TextEdit document with the heading 'Testing Sage Chat'.
+Write three lines in the document: Browser, Finder, and Notes.
+Save this document as checklist.txt in Sage-Test.
+Open checklist.txt and add 'Calendar' as the fourth line.
+Find and replace 'Browser' with 'Web Browser' in checklist.txt.
+Copy the text from checklist.txt into a new note called Test Checklist.
+Create a plain-text document named status.txt that says 'pending'.
+Save status.txt inside Sage-Test, not in Downloads.
+Open status.txt and change 'pending' to 'complete'.
+Check that status.txt was actually saved in Sage-Test.
+Show me the content of status.txt without opening an editor if possible.
+Copy the complete path of status.txt to the clipboard.
+Open the clipboard contents in a new TextEdit document.
+Undo the last typing action in TextEdit.
+Redo the last undone action in TextEdit.
+Find the active app's About window and tell me its version.
+Open macOS System Settings to the Wi-Fi section.
+Tell me which Wi-Fi network I am connected to, if any.
+Open Bluetooth settings.
+Tell me whether Bluetooth is turned on.
+Open Sound settings.
+Increase the system output volume by one step.
+Decrease the system output volume by one step.
+Mute the system output.
+Unmute the system output.
+Open Display settings.
+Increase display brightness slightly if the control is available.
+Decrease display brightness slightly if the control is available.
+Open Battery settings and tell me the battery percentage.
+Show which applications are using the most CPU in Activity Monitor.
+Find Chrome in Activity Monitor and show its CPU usage.
+Open the Storage section of System Settings.
+Tell me how much free storage is available.
+Show my Mac's operating system version.
+Find the Mac's model name.
+Open Keyboard settings.
+Open Accessibility settings.
+Enable Do Not Disturb for one hour if macOS allows it.
+Turn off Do Not Disturb if it was enabled for this test.
+Open Music and show my library.
+Pause the music if anything is playing.
+Resume the paused music if there is a paused track.
+Skip to the next track if Music is playing a queue.
+Lower the playback volume slightly.
+Open YouTube in Chrome and search for lo-fi music.
+Play the first video in the YouTube search results.
+Pause the YouTube video currently playing.
+Resume that YouTube video.
+Mute the active YouTube video.
+Unmute the active YouTube video.
+Switch the current YouTube video to full-screen mode.
+Exit YouTube full-screen mode.
+Search YouTube for a lecture about neural networks.
+Open a result from an educational channel.
+Copy the URL of the currently playing video.
+Open the copied video URL in a new browser tab.
+Search Spotify's website for instrumental study music.
+Open Google Maps and search for VIT Vellore.
+Find the route from Chennai to Vellore on Google Maps.
+Open a browser page showing today's technology news.
+Find the official release notes for the latest stable Chrome version.
+Find the newest email in my inbox and open it in Mail if configured.
+Search Mail for emails from the University of Utah.
+Search Mail for emails containing the word 'internship'.
+Find an email I received this week with an attachment.
+Open the most recent email from a university if one exists.
+Show unread emails in Mail.
+Draft an email with the subject 'Sage Mail Test' and the body 'This is a draft created by Sage.'
+Save that email as a draft; do not send it.
+Open my drafts and find Sage Mail Test.
+Open Calendar to today's date.
+Switch Calendar to week view.
+Switch Calendar to month view.
+Show my calendar for next Monday.
+Find the next event on my calendar.
+Create a calendar event called Sage Test for tomorrow at 4 PM for 15 minutes.
+Show the details of the Sage Test calendar event.
+Move the Sage Test event to 5 PM tomorrow.
+Change the Sage Test event duration to 30 minutes.
+Open the next video meeting link on my calendar without joining the call.
+Find any calendar event whose title contains 'interview'.
+Show only tomorrow's events in Calendar.
+Open Reminders and create a reminder called Review Sage Tests.
+Set the Review Sage Tests reminder for tomorrow morning.
+Mark Review Sage Tests complete if I ask you to finish the test.
+Open Chrome, search for FastAPI documentation, and copy the official URL.
+Find the newest PDF in Downloads, open it, and tell me its page count.
+Open Finder, locate a recent ZIP file, and reveal its location.
+Open YouTube, search for PyTorch tutorials, and open a video in a new tab.
+Search Google for Rust ownership and save the official documentation URL in Research Links.
+Open GitHub and locate the search bar without typing anything into it.
+Find my most recently edited TXT file and open it in TextEdit.
+Open Downloads, find the latest CSV file, and show me its full path.
+Find the latest screenshot and copy its filename into Sage Chat Test.
+Open a PDF from Documents and search inside it for 'machine learning'.
+Search both Downloads and Documents for files with 'project' in their names.
+Find the latest downloaded PDF and copy it into Sage-Test without changing the original.
+Copy the name of the newest file in Downloads into a new note.
+Open Chrome beside Finder, then show my Downloads folder in Finder.
+Open Google Drive and search for a document named 'resume' if I am signed in.
+Open Gmail and search for an email containing an attached PDF if signed in.
+Open the Google Docs homepage and create a blank document if signed in.
+Search GitHub for 'llama.cpp' and open the official repository.
+Find the README of the open GitHub repository and scroll to installation instructions.
+Search for the latest PyTorch version and write its version number in Research Links.
+Open Apple's keyboard shortcuts documentation and search within the page for 'screenshot'.
+Open two different official Python documentation pages in separate tabs.
+Find a recent PDF and place its Finder folder beside the Preview window.
+Check whether Sage-Test contains checklist.txt and status.txt and tell me which are missing.
+Open the newest local text document containing 'test' in its filename.
+Look in Downloads for a PDF; if there are none, tell me instead of opening an unrelated file.
+Open Prime Video using my previously preferred method, or use its website if no preference is known.
+Open WhatsApp using the installed app if available, otherwise open WhatsApp Web.
+Open Spotify using the installed app if available, otherwise open its website.
+Open Slack if it is installed; otherwise open the Slack website.
+Open Microsoft Word if installed; otherwise tell me it isn't installed.
+Open the default browser and search for 'agentic AI'.
+Use my default browser, not necessarily Chrome, to open GitHub.
+Open the browser I used most recently and go to YouTube.
+Find the folder I was viewing in Finder before I switched apps.
+Return to the Chrome tab I was using before I opened Finder.
+Open the newest PDF from either Desktop or Downloads, whichever is more recent.
+Search for a file named 'final' but ask me which one if several match.
+Find the largest PDF in Downloads, and tell me if Downloads has no PDFs.
+Look for a document with 'AI' in its name and show matching filenames before opening anything.
+Find a file modified yesterday and open it with the system default app.
+If Notes is not running, launch it, then create a note called App Launch Test.
+If Sage-Test already exists, use it instead of creating Sage-Test 2.
+If test.txt doesn't exist in Sage-Test, create it; otherwise open it.
+Open a document in Preview if Preview supports it, otherwise use its default app.
+If Chrome is already open, reuse the window instead of launching another copy.
+If Gmail is already open in a tab, switch to it instead of opening a duplicate tab.
+If a PDF is already open in Preview, show its page count; otherwise open the newest PDF first.
+If the latest download is an image, open it in Preview; if it is a PDF, open that instead.
+Find a tab playing audio and mute only that tab.
+Open Downloads and search for files saved in the past 24 hours.
+Show the location of the active document, but do not move or rename it.
+Make a copy of checklist.txt named checklist-backup.txt in the same folder.
+Rename only the copy to checklist-v2.txt, leaving the original unchanged.
+Compare the file sizes of checklist.txt and checklist-v2.txt.
+Find status.txt in Sage-Test and open it without creating another status.txt.
+Open the newest item in Downloads and tell me what app was used to open it.
+Create a dated subfolder inside Sage-Test using today's date.
+Move a copy of status.txt into today's subfolder, not the original.
+Open Chrome and go to Google, then search for 'macOS Finder shortcuts'.
+Open the first official Apple result from that search, not an advertisement.
+Switch back to Finder and show the Sage-Test folder.
+Open Notes, create a note named Sage Browser Run, and paste in the active browser URL.
+Return to Chrome and open another tab for the official Python documentation.
+Copy the title of that Python documentation page into Sage Browser Run.
+Open the newest PDF in Downloads, search for 'abstract', and tell me the page of the first match.
+If 'abstract' is missing, search for 'introduction' and report that instead.
+Find two PDFs in Downloads and tell me which has more pages.
+Open a screenshot and tell me its pixel width and height.
+Find three recently downloaded files and list their names in a new note.
+Open Finder, switch to list view, and sort Downloads by date added.
+Find any two image files in Downloads and open them in separate Preview windows.
+Search Notes for an existing note containing 'research' and show the matches.
+Find an email from a university with an attachment and show the attachment filename without downloading it.
+Open Calendar, find my next event, and show the title and start time.
+Open the Chrome tab whose title contains 'GitHub', then copy its URL.
+Open a new TextEdit file and paste that GitHub URL into it.
+Save the GitHub URL text file to Sage-Test as github-link.txt.
+Open System Settings, read the current battery percentage, and return to Chrome.
+Open Activity Monitor, identify the process using the most memory, and report its name.
+Create a browser research note with the titles and URLs of my three open tabs.
+Find the newest PDF in Downloads and make a copy in Sage-Test before doing anything else to it.
+Open that copied PDF and search for the first occurrence of 'references'.
+Open the folder containing the copied PDF and show its file size.
+Find a document containing 'resume' in its name and ask me which match I want if there are multiple.
+Open Google Drive in Chrome, find the search field, and search for 'project' if I'm logged in.
+Open Gmail, search for a message sent this month, and leave it unread.
+Find a website I already have open whose address contains 'docs' and switch to it.
+Close only the tab opened by the previous search, leaving my older tabs untouched.
+Open two tabs with Google and GitHub, then put the Google tab first.
+Open Chrome and Finder side by side while keeping both windows visible.
+Find the PDF I downloaded most recently and show its folder without moving it.
+Copy the name and full path of that PDF to the clipboard as two separate lines.
+Create a note called Latest PDF and paste those two lines into it.
+Return focus to the same app I was using before this command.
+List the three most recently modified files in Sage-Test and open only the newest one.
+Search Desktop and Downloads for a PDF named 'notes'; tell me where every match is.
+Use Spotlight to find TextEdit, launch it, and create a blank document.
+Type 'Sage end-to-end test' into that document and save it under Sage-Test.
+Find a PDF in Documents, open it, and scroll to the final page.
+Bring Chrome forward, create a new tab, and open the official PostgreSQL website.
+Find the documentation section on that website and copy its URL.
+Open Notes and add the URL to Research Links without erasing existing content.
+Return to the Chrome documentation tab and search that page for 'JSON'.
+Open a new Finder window in Downloads while leaving the previous Finder window open.
+Locate the most recent screenshot, open it, and show its original dimensions.
+Create a new note titled Today's Test Results and add the current date and time.
+In that note, add the titles of the active Chrome tab and the front Finder folder.
+Find the most recent file downloaded from a browser and tell me its extension.
+If the file is an archive, reveal it in Finder; if not, open it with its default app.
+Search Downloads for duplicate filenames and show me the matches without deleting anything.
+Open the folder with the most recent PDF, then show that PDF selected in Finder.
+Find the oldest file in Sage-Test and tell me its creation date.
+Take a screenshot of the current window and confirm the screenshot exists on the Desktop.
+Open that screenshot in Preview and zoom to fit the window.
+Go to Chrome, find the tab playing music, and pause the media without closing it.
+Return to the same browser tab I was using before the music tab.
+Open my calendar for this week and find all events whose title contains 'meeting'.
+Open my Mail drafts, find Sage Mail Test, and show its contents without sending it.
+Create a note listing the filenames of all TXT files in Sage-Test.
+Check whether checklist.txt and checklist-v2.txt have identical contents.
+Open Finder, search for a recent DOCX file, and report its name, folder, and modification date.
+Find a folder named 'Projects' and open it only if there is a single unambiguous match.
+Open YouTube in the browser I normally use for it, if that preference is known.
+Try opening Prime Video; if neither app nor site is accessible, explain what stopped you.
+Open Gmail without logging out of any existing account.
+Open a local document without uploading it to any website or external service.
+Find all text files named readme in my home folder but don't modify them.
+Show me which of Chrome, Safari, and Firefox are installed, and open Chrome if present.
+Try to open a document named 'does-not-exist-98765.txt' and tell me when it cannot be found.
+If no PDF is available in Downloads, stop and explain the missing prerequisite.
+If a command requires login, open the login page and let me finish authentication.
+If macOS asks for an accessibility permission, explain what permission is needed instead of repeatedly clicking.
+If you cannot access a requested folder, tell me which folder is blocked and why.
+Before deleting anything in Sage-Test, show me exactly what would be deleted and ask for approval.
+Ask before permanently emptying the Trash; do not empty it automatically.
+Find an email draft but do not send or discard it.
+Find a possible duplicate document, but don't delete either copy.
+If a file already exists at a destination, ask whether to replace, rename, or skip it.
+Open a website but do not accept cookie banners or notifications without asking.
+Show me the installed apps that could open a DOCX file without changing the default app.
+Prepare to move a file from Downloads to Sage-Test, but ask me to approve the move before changing anything.
+Create a draft email containing the current browser URL, but wait for confirmation before sending it.
+If two browser tabs match my request, show their titles and let me choose one.
+If multiple files have the same name, distinguish them by full path and modified date.
+Stop the current multi-step task if a file cannot be found and report what was completed.
+Close only the test documents you created, leaving my preexisting work open.
+Undo the last file rename if it was performed by Sage and can be safely reversed.
+Do not change the default browser; just open my requested website in Chrome.
+Search for 'Sage' on my Mac without sending filenames or file contents to an online search engine.
+Create a test folder, create a file inside it, verify the file exists, and report the exact path.
+Open Chrome, find the official Rust book, copy its URL, save it in Research Links, and return to Chrome.
+Find the latest PDF, open it in Preview, show the first page, and then reveal the PDF in Finder.
+Find the newest screenshot, duplicate it into Sage-Test, open the copy, and leave the original untouched.
+Open three official documentation sites in separate tabs and tell me their titles.
+Check whether my test files are still inside Sage-Test and report any that are missing.

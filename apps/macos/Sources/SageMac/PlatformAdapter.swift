@@ -742,11 +742,25 @@ final class PlatformAdapter {
     private var activationObserver: NSObjectProtocol?
     private var usedGrants: [String: Date] = [:]
     private var dispatchedExecutionRequests: Set<String> = []
+    private struct CloseAnchor: Codable, Equatable {
+        let binding_id: String
+        let process_id: UInt32
+        let expires_at_unix_ms: Int64
+    }
+    private struct PreparedClose {
+        let app: NSRunningApplication
+        let target: Sage_Ipc_V2_ApplicationTarget
+        let anchor: CloseAnchor
+        var dispatched = false
+    }
+    private var preparedCloses: [String: PreparedClose] = [:]
     private let applicationPreparation = ApplicationIdentityPreparation()
     private let referencePreparation = FocusedReferencePreparation()
     private let discoveryPreparation = InterfaceDiscoveryPreparation()
     private let controlHighlightOverlay = ControlHighlightOverlayController()
     private let textEntryPreparation = NativeTextEntryPreparation()
+    private let editingPreparation = NativeEditingPreparation()
+    private let windowPreparation = NativeWindowPreparation()
     private let controlActivation = NativeControlActivation()
     private let screenTextOCR = ScreenTextOCR()
 
@@ -774,11 +788,100 @@ final class PlatformAdapter {
                 data = ["accessibility_allowed": AXIsProcessTrusted()]
             case "reference": data = try await reference(payload)
             case "observe": data = try observe(payload)
+            case "foreground_application_context":
+                guard payload.isEmpty,
+                      let app = currentExternalApplication(), !app.isTerminated,
+                      app.processIdentifier > 0,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      excludedReference(app) == nil,
+                      let identifier = app.bundleIdentifier, !identifier.isEmpty,
+                      let name = app.localizedName, !name.isEmpty,
+                      name.utf8.count <= 256, identifier.utf8.count <= 256,
+                      !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                      currentExternalApplication()?.processIdentifier == app.processIdentifier else {
+                    throw failure("The current application is unavailable, changed or excluded from observation")
+                }
+                // NSWorkspace metadata only: no AX tree, window title, content,
+                // screenshot, signature preparation, launch or activation.
+                // This observation is never an application execution target.
+                data = ["available":true, "application_name":name, "application_identifier":identifier,
+                        "process_id":app.processIdentifier, "foreground_unchanged":true,
+                        "observed_at_unix_ms":Int64(Date().timeIntervalSince1970 * 1000)]
             case "application_identity":
                 let identifier = payload["application"] as? String ?? ""
                 let url = try resolveApplication(identifier)
                 result.applicationTarget = try await applicationPreparation.inspect(url)
                 data = [:]
+            case "foreground_application_identity":
+                guard let app = currentExternalApplication(), !app.isTerminated,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      excludedReference(app) == nil, let bundle = app.bundleURL else { throw failure("No current external application is available for editing") }
+                let target = try await applicationPreparation.inspect(bundle)
+                try await validateControlApplication(app, target: target)
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(app.processIdentifier)
+                data = [:]
+            case "prepare_application_window", "refresh_application_window", "observe_application_window":
+                guard request.hasApplicationTarget else { throw NativeWindowError.changed }
+                let target = request.applicationTarget
+                let app = try await windowControlApplication(target)
+                let processID = app.processIdentifier
+                if request.operation == "observe_application_window" {
+                    guard let raw = payload["anchor"] else { throw NativeWindowError.changed }
+                    let anchor = try JSONDecoder().decode(NativeWindowAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+                    let state = try await windowPreparation.read(processID: processID, anchor: anchor, deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs)/1000))
+                    data = ["binding_id":anchor.bindingID,"window_id":anchor.windowID,"state":try JSONSerialization.jsonObject(with: JSONEncoder().encode(state))]
+                } else {
+                    guard let value = payload["operation"] as? String, let operation = NativeWindowOperation(rawValue: value),
+                          let requiresForeground = payload["requires_foreground"] as? Bool else { throw NativeWindowError.changed }
+                    if requiresForeground { guard currentExternalApplication()?.processIdentifier == processID else { throw NativeWindowError.changed } }
+                    let title = payload["window_title"] as? String
+                    let anchor: NativeWindowAnchor
+                    if request.operation == "refresh_application_window" {
+                        guard let raw = payload["anchor"], !(raw is NSNull) else { throw NativeWindowError.changed }
+                        let previous = try JSONDecoder().decode(NativeWindowAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+                        guard previous.operation == operation, previous.requiresForeground == requiresForeground,
+                              title == nil || title == previous.windowTitle else { throw NativeWindowError.changed }
+                        anchor = try await windowPreparation.refresh(processID: processID, anchor: previous)
+                    } else {
+                        guard payload["anchor"] == nil || payload["anchor"] is NSNull else { throw NativeWindowError.changed }
+                        try requireAccessibility(firstUse: request)
+                        anchor = try await windowPreparation.prepare(processID: processID, operation: operation, windowTitle: title, requiresForeground: requiresForeground)
+                    }
+                    data = ["anchor":try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+                }
+                _ = try await windowControlApplication(target)
+                guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970*1000) else { throw NativeWindowError.changed }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
+            case "prepare_application_edit", "refresh_application_edit", "observe_application_edit":
+                guard request.hasApplicationTarget else { throw failure("Missing signed editing target") }
+                let target = request.applicationTarget
+                let app = try await controlApplication(target)
+                let processID = app.processIdentifier
+                if request.operation == "observe_application_edit" {
+                    guard let raw = payload["anchor"] else { throw NativeEditingError.changed }
+                    let anchor = try JSONDecoder().decode(NativeEditingAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+                    let state = try await editingPreparation.read(processID: processID, anchor: anchor, deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+                    data = ["binding_id":anchor.bindingID,"state":try JSONSerialization.jsonObject(with: JSONEncoder().encode(state))]
+                } else {
+                    guard let value = payload["operation"] as? String, let operation = NativeEditingOperation(rawValue: value) else { throw NativeEditingError.unavailable }
+                    let anchor: NativeEditingAnchor
+                    if request.operation == "refresh_application_edit" {
+                        guard let raw = payload["anchor"], !(raw is NSNull) else { throw NativeEditingError.changed }
+                        let prior = try JSONDecoder().decode(NativeEditingAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+                        anchor = try await editingPreparation.refresh(processID: processID, anchor: prior, operation: operation)
+                    } else {
+                        guard payload["anchor"] == nil || payload["anchor"] is NSNull else { throw NativeEditingError.changed }
+                        try requireAccessibility(firstUse: request)
+                        anchor = try await editingPreparation.prepare(processID: processID, operation: operation)
+                    }
+                    data = ["anchor":try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+                }
+                try await validateControlApplication(app, target: target)
+                guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else { throw NativeEditingError.changed }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
             case "observe_application":
                 guard request.hasApplicationTarget else { throw failure("Missing typed application identity") }
                 let target = request.applicationTarget
@@ -787,7 +890,45 @@ final class PlatformAdapter {
                 try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
                 result.applicationTarget = target
                 result.observedProcessID = UInt32(pid)
-                data = [:]
+                if let folder = payload["user_folder"] as? String {
+                    guard target.identifier == "com.apple.finder" else { throw failure("The folder observer requires signed Finder") }
+                    let location = try standardUserFolderURL(folder)
+                    let digest = try await windowPreparation.observeFolder(processID: pid, expected: location,
+                        deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+                    try await validateControlApplication(app, target: target)
+                    data = ["folder": folder, "folder_url_sha256": digest]
+                } else {
+                    data = [:]
+                }
+            case "prepare_application_close":
+                guard request.hasApplicationTarget else { throw failure("Missing typed application identity") }
+                let target = request.applicationTarget
+                let app = try exactRunning(target)
+                guard app.activationPolicy == .regular else { throw failure("Only a regular user application can be quit") }
+                let pid = app.processIdentifier
+                try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
+                guard !app.isTerminated, try exactRunning(target).processIdentifier == pid else { throw failure("Application changed during quit preparation") }
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                preparedCloses = preparedCloses.filter { $0.value.anchor.expires_at_unix_ms > now }
+                guard preparedCloses.count < 64 else { throw failure("Too many pending application quit requests") }
+                let anchor = CloseAnchor(binding_id: UUID().uuidString.lowercased(), process_id: UInt32(pid), expires_at_unix_ms: now + 120_000)
+                preparedCloses[anchor.binding_id] = PreparedClose(app: app, target: target, anchor: anchor)
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(pid)
+                data = ["anchor": try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+            case "observe_application_close":
+                guard request.hasApplicationTarget, let raw = payload["anchor"] else { throw failure("Missing application quit binding") }
+                let anchor = try JSONDecoder().decode(CloseAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+                guard let prepared = preparedCloses[anchor.binding_id], prepared.anchor == anchor,
+                      prepared.target == request.applicationTarget, prepared.dispatched,
+                      anchor.expires_at_unix_ms > Int64(Date().timeIntervalSince1970 * 1000),
+                      prepared.app.isTerminated,
+                      NSRunningApplication.runningApplications(withBundleIdentifier: prepared.target.identifier).isEmpty else {
+                    throw failure("The approved application has not exited, or a replacement is running")
+                }
+                result.applicationTarget = prepared.target
+                result.observedProcessID = anchor.process_id
+                data = ["closed":true, "binding_id":anchor.binding_id]
             case "observe_application_control":
                 guard request.hasApplicationTarget else { throw failure("Missing typed application identity") }
                 let target = request.applicationTarget
@@ -1371,15 +1512,7 @@ final class PlatformAdapter {
     }
 
     private func resolveApplication(_ identifier: String) throws -> URL {
-        guard !identifier.isEmpty, identifier.count <= 256,
-              !identifier.contains("/"), !identifier.contains("\\"),
-              !identifier.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              identifier != Bundle.main.bundleIdentifier else { throw failure("Specify an installed application name or bundle identifier") }
-        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)
-            ?? ["/Applications", "/System/Applications"].map { URL(fileURLWithPath: $0).appendingPathComponent(identifier + ".app") }
-                .first { FileManager.default.fileExists(atPath: $0.path) }
-        guard let url else { throw failure("Application could not be resolved to an installed bundle") }
-        return url
+        try InstalledApplicationResolver.resolve(identifier)
     }
 
     private func standardUserFolderURL(_ folder: String) throws -> URL {
@@ -1391,6 +1524,7 @@ final class PlatformAdapter {
         } else {
             let directory: FileManager.SearchPathDirectory
             switch folder {
+            case "applications": directory = .applicationDirectory
             case "desktop": directory = .desktopDirectory
             case "documents": directory = .documentDirectory
             case "downloads": directory = .downloadsDirectory
@@ -1402,7 +1536,7 @@ final class PlatformAdapter {
             }
             candidate = try FileManager.default.url(
                 for: directory,
-                in: .userDomainMask,
+                in: folder == "applications" ? .localDomainMask : .userDomainMask,
                 appropriateFor: nil,
                 create: false
             )
@@ -1410,10 +1544,10 @@ final class PlatformAdapter {
         let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
         let homePrefix = home.path.hasSuffix("/") ? home.path : home.path + "/"
         var isDirectory: ObjCBool = false
-        guard resolved.path.hasPrefix(homePrefix),
+        guard (folder == "applications" || resolved.path.hasPrefix(homePrefix)),
               FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            throw failure("The requested standard folder is unavailable or outside the home folder")
+            throw failure("The requested OS-defined standard folder is unavailable")
         }
         return resolved
     }
@@ -1443,7 +1577,7 @@ final class PlatformAdapter {
               grant.operations.count == expectedOperations.count, Set(grant.operations) == expectedOperations,
               grant.actionDigest.utf8.count == 64,
               grant.actionDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              ["open_application", "open_user_folder", "inspect_application", "set_application_control", "type_text", "activate_application_control", "set_application_toggle"].contains(actionKind),
+              ["open_application", "close_application", "open_user_folder", "inspect_application", "set_application_control", "type_text", "activate_application_control", "set_application_toggle", "edit_application", "control_application_window"].contains(actionKind),
               action["application"] as? String == target.identifier,
               target.identifier != Bundle.main.bundleIdentifier,
               case .application(let identifier) = grant.resource, identifier == target.identifier else {
@@ -1457,6 +1591,36 @@ final class PlatformAdapter {
         try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validate(target) }.value
         guard !Task.isCancelled, expires > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
             throw failure("Application grant expired during validation")
+        }
+        if actionKind == "close_application" {
+            guard let raw = payload["application_close_anchor"] else { throw failure("Missing application quit binding") }
+            let anchor = try JSONDecoder().decode(CloseAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+            guard let prepared = preparedCloses[anchor.binding_id], prepared.anchor == anchor,
+                  prepared.target == target, !prepared.dispatched, !prepared.app.isTerminated,
+                  anchor.expires_at_unix_ms > Int64(Date().timeIntervalSince1970 * 1000),
+                  prepared.app.processIdentifier == pid_t(anchor.process_id),
+                  try exactRunning(target).isEqual(prepared.app) else {
+                throw failure("Application quit binding expired, was used, or the process changed")
+            }
+            let app = prepared.app
+            let pid = app.processIdentifier
+            try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
+            let deadline = min(expires, Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000),
+                               Date(timeIntervalSince1970: Double(anchor.expires_at_unix_ms) / 1000), Date().addingTimeInterval(5))
+            try Task.checkCancellation()
+            guard Date() < deadline, !app.isTerminated,
+                  try exactRunning(target).isEqual(app) else { throw failure("Application changed before quit dispatch") }
+            preparedCloses[anchor.binding_id]?.dispatched = true
+            dispatchedExecutionRequests.insert(request.requestID)
+            // Normal termination allows the application to save or show its
+            // own confirmation. Never force termination or dismiss a prompt.
+            guard app.terminate() else { throw failure("The application declined a normal quit request") }
+            while !app.isTerminated {
+                try Task.checkCancellation()
+                guard Date() < deadline else { throw failure("The application is still open; a save or confirmation prompt may need attention") }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return (app, ["attempted":true,"binding_id":anchor.binding_id])
         }
         if actionKind == "inspect_application" {
             try requireAccessibility(firstUse: request)
@@ -1476,6 +1640,34 @@ final class PlatformAdapter {
         }
         if actionKind == "type_text" {
             return try await executeApplicationTextEntry(request, payload, action, target, expires)
+        }
+        if actionKind == "control_application_window" {
+            guard let raw = payload["application_window_anchor"], let value = action["operation"] as? String,
+                  let operation = NativeWindowOperation(rawValue: value) else { throw NativeWindowError.changed }
+            let anchor = try JSONDecoder().decode(NativeWindowAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+            guard anchor.operation == operation, (action["window_title"] as? String).map({$0 == anchor.windowTitle}) ?? true else { throw NativeWindowError.changed }
+            let app = try await windowControlApplication(target)
+            if anchor.requiresForeground { guard currentExternalApplication()?.processIdentifier == app.processIdentifier else { throw NativeWindowError.changed } }
+            _ = try await windowPreparation.refresh(processID: app.processIdentifier, anchor: anchor)
+            if anchor.requiresForeground { guard currentExternalApplication()?.processIdentifier == app.processIdentifier else { throw NativeWindowError.changed } }
+            let deadline = min(expires,Date(timeIntervalSince1970:Double(request.expiresAtUnixMs)/1000))
+            dispatchedExecutionRequests.insert(request.requestID)
+            let attempted = try await windowPreparation.execute(processID: app.processIdentifier, anchor: anchor, deadline: deadline)
+            _ = try await windowControlApplication(target)
+            return (app,["attempted":attempted,"binding_id":anchor.bindingID,"window_id":anchor.windowID])
+        }
+        if actionKind == "edit_application" {
+            guard let raw = payload["application_edit_anchor"], let value = action["operation"] as? String,
+                  let operation = NativeEditingOperation(rawValue: value) else { throw NativeEditingError.changed }
+            let anchor = try JSONDecoder().decode(NativeEditingAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+            let app = try await controlApplication(target)
+            _ = try await editingPreparation.refresh(processID: app.processIdentifier, anchor: anchor, operation: operation)
+            let deadline = min(expires, Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+            dispatchedExecutionRequests.insert(request.requestID)
+            try await foregroundPreparedApplication(app, deadline: deadline)
+            let attempted = try await editingPreparation.execute(processID: app.processIdentifier, anchor: anchor, deadline: deadline)
+            try await validateControlApplication(app, target: target)
+            return (app, ["attempted":attempted,"binding_id":anchor.bindingID])
         }
         if actionKind == "set_application_toggle" {
             let app = try await controlApplication(target)
@@ -1513,9 +1705,31 @@ final class PlatformAdapter {
                 throw failure("The standard-folder target is not signed Finder")
             }
             let folderURL = try standardUserFolderURL(folder)
+            try requireAccessibility(firstUse: request)
+            let finderURL = URL(fileURLWithPath: target.bundlePath)
             dispatchedExecutionRequests.insert(request.requestID)
-            guard NSWorkspace.shared.open(folderURL) else {
-                throw failure("macOS did not open the requested standard folder")
+            // This API is documented as thread safe. LaunchServices can block
+            // while issuing a sandbox extension; keep that off the UI actor.
+            let opening = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                configuration.createsNewApplicationInstance = false
+                configuration.allowsRunningApplicationSubstitution = false
+                return try await NSWorkspace.shared.open(
+                    [folderURL], withApplicationAt: finderURL, configuration: configuration
+                )
+            }
+            let opened = try await withTaskCancellationHandler {
+                try await opening.value
+            } onCancel: {
+                opening.cancel()
+            }
+            try Task.checkCancellation()
+            guard expires > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000),
+                  !opened.isTerminated, opened.bundleIdentifier == target.identifier,
+                  opened.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target.bundlePath else {
+                throw failure("The folder-open response differs from signed Finder")
             }
             let deadline = min(
                 expires,
@@ -1530,8 +1744,9 @@ final class PlatformAdapter {
                 try await Task.sleep(for: .milliseconds(25))
             }
             let app = try exactRunning(target)
+            guard app.isEqual(opened) else { throw failure("Finder changed during folder opening") }
             try await validateControlApplication(app, target: target)
-            return (app, ["folder": folder, "folder_opened": true])
+            return (app, ["folder": folder, "folder_open_dispatched": true])
         }
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier)
         if !running.isEmpty {
@@ -1570,13 +1785,15 @@ final class PlatformAdapter {
             }
             try await Task.sleep(for: .milliseconds(25))
         }
-        if !app.isActive {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != processID {
             try Task.checkCancellation()
             guard Date() < activationDeadline else { throw failure("Application launch expired before activation") }
             NSApp.yieldActivation(to: app)
-            guard app.activate(from: .current, options: [.activateAllWindows]) else {
-                throw failure("The app started, but macOS refused to activate it")
-            }
+            // Launch Services may already be transferring focus. The request
+            // return value cannot prove the final foreground state, and the
+            // app's cached isActive value can lag that transition. Observe the
+            // actual frontmost process below, including after a refused request.
+            _ = app.activate(from: .current, options: [.activateAllWindows])
         }
         while NSWorkspace.shared.frontmostApplication?.processIdentifier != processID {
             try Task.checkCancellation()
@@ -1705,6 +1922,14 @@ final class PlatformAdapter {
             "value_sha256": anchor.expectedValueSHA256,
             "selection_location": anchor.expectedSelectionLocation,
         ])
+    }
+
+    private func windowControlApplication(_ target: Sage_Ipc_V2_ApplicationTarget) async throws -> NSRunningApplication {
+        let app = try exactRunning(target)
+        guard excludedReference(app) == nil else { throw NativeWindowError.unavailable }
+        let processID=app.processIdentifier
+        try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(processID, target: target) }.value
+        return app
     }
 
     private func controlApplication(_ target: Sage_Ipc_V2_ApplicationTarget) async throws -> NSRunningApplication {

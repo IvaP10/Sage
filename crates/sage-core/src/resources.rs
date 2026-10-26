@@ -347,8 +347,16 @@ pub(crate) fn validate_file_path(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn target_resource(action: &Action) -> String {
+pub(crate) fn target_resource(action: &Action) -> String {
     match action {
+        Action::CreateSchedule { schedule } => format!("Background task: {}",schedule.name),
+        Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => "sage:models".into(),
+        Action::SearchConversations { .. } => "sage:conversations".into(),
+        Action::UpdateConversation { id, .. } => format!("sage:conversation:{id}"),
+        Action::EditApplication { application, .. }
+        | Action::ControlApplicationWindow { application, .. } => application
+            .clone()
+            .unwrap_or_else(|| "current foreground application".into()),
         Action::FetchPublic { url, .. } => url.clone(),
         Action::ReadFile { path, .. }
         | Action::ListDirectory { path, .. }
@@ -392,7 +400,8 @@ fn target_resource(action: &Action) -> String {
         | Action::FollowBrowserLink { .. }
         | Action::ActivateBrowserControl { .. }
         | Action::ScrollBrowserPage { .. }
-        | Action::BrowserTabControl { .. } => "paired browser".into(),
+        | Action::BrowserTabControl { .. }
+        | Action::FindBrowserText { .. } => "paired browser".into(),
         Action::SubmitForm { origin, form_id } => format!("{origin}#{form_id}"),
         Action::RunCommand { program, .. } => program.clone(),
         Action::InstallApplication { source } => source.clone(),

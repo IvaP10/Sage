@@ -6,15 +6,28 @@ final class OverlayWindowController {
     private var panel: NSPanel?
     private var status = OverlayStatus()
     private var hideTask: Task<Void, Never>?
+    private var transitionTask: Task<Void, Never>?
 
     func show(phase: VoiceOverlayPhase, text: String? = nil) {
         hideTask?.cancel()
+        transitionTask?.cancel()
         status.phase = phase
         status.text = text?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? phase.label
 
         let panel = panel ?? makePanel()
+        let wasVisible = panel.isVisible
+        if !wasVisible { status.isPresented = false }
         position(panel)
         panel.orderFrontRegardless()
+        if wasVisible {
+            status.isPresented = true
+        } else {
+            transitionTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { return }
+                self?.status.isPresented = true
+            }
+        }
 
         if let delay = phase.hideDelay {
             hideTask = Task { [weak self] in
@@ -28,12 +41,18 @@ final class OverlayWindowController {
     func hide() {
         hideTask?.cancel()
         hideTask = nil
-        panel?.orderOut(nil)
+        transitionTask?.cancel()
+        status.isPresented = false
+        transitionTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, let self, !self.status.isPresented else { return }
+            self.panel?.orderOut(nil)
+        }
     }
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 108),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 118),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -41,7 +60,7 @@ final class OverlayWindowController {
         panel.level = .floating
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
@@ -51,11 +70,25 @@ final class OverlayWindowController {
     }
 
     private func position(_ panel: NSPanel) {
-        guard let visible = NSScreen.main?.visibleFrame else { return }
+        let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main
+        guard let screen else { return }
+        let left = screen.auxiliaryTopLeftArea ?? .zero
+        let right = screen.auxiliaryTopRightArea ?? .zero
+        let attached = screen.safeAreaInsets.top > 0 && !left.isEmpty && !right.isEmpty
+        let cutoutWidth = attached ? max(0, screen.frame.width - left.width - right.width) : 0
+        status.notchWidth = min(cutoutWidth, 320)
+        let centerX = attached
+            ? screen.frame.minX + left.width + cutoutWidth / 2
+            : screen.visibleFrame.midX
+        let width = min(480, screen.visibleFrame.width - 24)
+        panel.setContentSize(NSSize(width: width, height: 118))
+        let top = attached
+            ? screen.frame.maxY - screen.safeAreaInsets.top + 8
+            : screen.visibleFrame.maxY - 8
         panel.setFrameOrigin(
             NSPoint(
-                x: visible.midX - panel.frame.width / 2,
-                y: visible.minY + 34
+                x: min(max(centerX - width / 2, screen.frame.minX + 12), screen.frame.maxX - width - 12),
+                y: top - panel.frame.height
             )
         )
     }
@@ -66,13 +99,24 @@ final class OverlayWindowController {
 private final class OverlayStatus {
     var phase: VoiceOverlayPhase = .listening
     var text = VoiceOverlayPhase.listening.label
+    var isPresented = false
+    var notchWidth: CGFloat = 0
 }
 
 private struct OverlayView: View {
     @Bindable var status: OverlayStatus
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        SageNotificationView(phase: status.phase, text: status.text)
+        SageNotificationView(phase: status.phase, text: status.text, notchWidth: status.notchWidth)
+            .scaleEffect(reduceMotion || status.isPresented ? 1 : 0.88, anchor: .top)
+            .offset(y: reduceMotion || status.isPresented ? 0 : -14)
+            .blur(radius: reduceMotion || status.isPresented ? 0 : 4)
+            .opacity(status.isPresented ? 1 : 0)
+            .animation(reduceMotion ? .easeOut(duration: 0.1)
+                : (status.isPresented ? .spring(response: 0.46, dampingFraction: 0.82) : .easeIn(duration: 0.16)),
+                value: status.isPresented)
+            .accessibilityHidden(!status.isPresented)
     }
 }
 

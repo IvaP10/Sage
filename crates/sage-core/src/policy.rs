@@ -22,10 +22,19 @@ pub enum RiskLevel {
 pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: RiskLevel) -> bool {
     matches!(
         action,
-        Action::TypeText { .. }
+        Action::CreateSchedule { .. }
+            | Action::InspectModelConnections {}
+            | Action::SelectModelConnection { .. }
+            | Action::SearchConversations { .. }
+            | Action::UpdateConversation { .. }
+            | Action::TypeText { .. }
+            | Action::ChangeSetting { .. }
+            | Action::EditApplication { .. }
+            | Action::ControlApplicationWindow { .. }
             | Action::InspectApplication { .. }
             | Action::InspectBrowserPage {}
             | Action::SearchBrowserPage { .. }
+            | Action::FindBrowserText { .. }
             | Action::ActivateBrowserControl { .. }
             | Action::ActivateApplicationControl { .. }
             | Action::SetApplicationToggle { .. }
@@ -103,6 +112,33 @@ impl PolicyEngine {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Consequential,
                 explanation: "Read the active paired page's visible text and controls for this task. This does not click, type, submit, navigate or grant access to other pages.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action,Action::CreateSchedule { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk:RiskLevel::Consequential,
+                explanation:"Authorize only the future instructions, folder access, expiry and run limit shown. This schedule can run while you are away; this approval does not authorize additional folders, destructive actions or provider data release.".into(),
+                digest:approval_digest(proposal)?,
+            });
+        }
+        if crate::model_control::is_control(&proposal.action) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: if matches!(proposal.action, Action::InspectModelConnections {}) {
+                    "Read saved model connection metadata. Credentials remain private and no connection is tested."
+                } else { "Save the model selection shown for future requests. Any later provider data release requires its own authorization." }.into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if crate::conversation_control::is_control(&proposal.action) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: if matches!(proposal.action, Action::SearchConversations { .. }) {
+                    "Read a bounded page of conversation titles and pin/archive flags. This does not read messages or grant access to conversation content."
+                } else {
+                    "Apply only the conversation metadata changes shown. Messages are retained, and changed records require a fresh review."
+                }.into(),
                 digest: approval_digest(proposal)?,
             });
         }
@@ -192,6 +228,10 @@ pub(crate) fn routine_opening(action: &Action) -> bool {
 
 pub fn classify(action: &Action) -> RiskLevel {
     match action {
+        Action::CreateSchedule { .. } => RiskLevel::Consequential,
+        Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => RiskLevel::Sensitive,
+        Action::SearchConversations { .. } | Action::UpdateConversation { .. } => RiskLevel::Sensitive,
+        Action::CloseApplication { .. } => RiskLevel::Consequential,
         Action::AskUser { .. }
         | Action::OpenApplication { .. }
         | Action::OpenUserFolder { .. }
@@ -207,6 +247,11 @@ pub fn classify(action: &Action) -> RiskLevel {
         }
         | Action::DeleteFile { .. }
         | Action::MoveFile { .. } => RiskLevel::Destructive,
+        Action::ChangeSetting { .. }
+            if crate::system_audio::AudioRequest::from_action(action).is_ok() =>
+        {
+            RiskLevel::Consequential
+        }
         Action::InstallApplication { .. } | Action::ChangeSetting { .. } => RiskLevel::Privileged,
         // UI gestures can commit an external effect, even if a model calls
         // them non-sensitive. Closing an app may discard unsaved user work.
@@ -291,6 +336,60 @@ pub fn approval_digest(proposal: &ActionProposal) -> CoreResult<String> {
 }
 
 pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
+    if matches!(proposal.action,Action::CreateSchedule { .. }) {return crate::schedule_control::preview(proposal);}
+    if crate::model_control::is_control(&proposal.action) { return crate::model_control::preview(proposal); }
+    if crate::conversation_control::is_control(&proposal.action) {
+        return crate::conversation_control::preview(proposal);
+    }
+    if matches!(proposal.action, Action::ControlApplicationWindow { .. }) {
+        let anchor = crate::application_window::WindowAnchor::from_proposal(proposal)?;
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        return Ok(format!(
+            "{}\nApplication: {}\nWindow: {}",
+            anchor.operation.label(),
+            target.identifier,
+            anchor.window_title
+        ));
+    }
+    if matches!(proposal.action, Action::ChangeSetting { .. }) {
+        use crate::system_audio::AudioRequest;
+        let anchor = crate::system_audio::AudioAnchor::from_proposal(proposal)?;
+        return Ok(match AudioRequest::from_action(&proposal.action)? {
+            AudioRequest::Muted(muted) => format!(
+                "{} default output on {}",
+                if muted { "Mute" } else { "Unmute" },
+                anchor.before.name
+            ),
+            AudioRequest::Volume(_) | AudioRequest::Delta(_) => format!(
+                "Set default output volume on {}: {:.2}% → {:.2}%{}",
+                anchor.before.name,
+                anchor.before.peak_percent().unwrap_or_default(),
+                anchor.expected.peak_percent().unwrap_or_default(),
+                if anchor.before.mutes.iter().any(|v| v.value) {
+                    " (output is currently muted)"
+                } else {
+                    ""
+                }
+            ),
+        });
+    }
+    if matches!(proposal.action, Action::EditApplication { .. }) {
+        let anchor = crate::application_edit::EditingAnchor::from_proposal(proposal)?;
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        return Ok(format!(
+            "{}\nApplication: {}\nWindow: {}\nTarget: {}{}",
+            anchor.operation.label(),
+            target.identifier,
+            anchor.window_title,
+            anchor.label,
+            anchor
+                .before
+                .document_url
+                .as_deref()
+                .map(|url| format!("\nDocument: {url}"))
+                .unwrap_or_default()
+        ));
+    }
     if let Action::SearchFiles {
         root,
         query,
@@ -439,6 +538,14 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
         return Ok(format!(
             "Open one new Chrome tab\nURL: {url}\nBundle: {}\nSigner: {}\nCode identity: {}\nThe Chrome companion creates one tab and verifies its exact address. Sage does not inspect the previously paired page or claim the destination content loaded.",
             target.bundle_path, target.signer, target.code_digest
+        ));
+    }
+    if matches!(proposal.action, Action::CloseApplication { .. }) {
+        let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+        let anchor = crate::application_target::ApplicationCloseAnchor::from_proposal(proposal)?;
+        return Ok(format!(
+            "Quit {} normally\nBundle: {}\nProcess: {}\nSigner: {}\nUnsaved-document prompts remain open. Sage will not force quit or discard changes.",
+            target.identifier, target.bundle_path, anchor.process_id, target.signer
         ));
     }
     if matches!(
@@ -681,6 +788,22 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
         return Ok(format!(
             "Search this page\nField: {}\nQuery: {query}\nURL: {destination}",
             selector.label.as_deref().unwrap_or("Search")
+        ));
+    }
+    if let Action::FindBrowserText { query } = &proposal.action {
+        let target: crate::browser_target::BrowserTarget =
+            serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(|| {
+                CoreError::PermissionRequired("Paired browser target is unavailable".into())
+            })?)?;
+        target.validate()?;
+        if proposal.target_resource != target.origin {
+            return Err(CoreError::PermissionRequired(
+                "Browser approval target differs from the paired tab".into(),
+            ));
+        }
+        return Ok(format!(
+            "Find visible text on the active paired page\nQuery: {query}\nOrigin: {}\nSage will select a matching phrase if present and verify the result without returning surrounding page text.",
+            target.origin
         ));
     }
     if let Action::FollowBrowserLink { selector } = &proposal.action {

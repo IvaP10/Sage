@@ -95,20 +95,19 @@ struct SetupView: View {
             description("This check does not enable wake listening or universal dictation. Choose those separately in Settings.")
         case .access:
             SettingsCard(title: "App controls", systemImage: "cursorarrow.click") {
-                configuration("Accessibility permission", value: setup.accessibilityAllowed ? "Allowed" : "Not allowed")
-                description("Accessibility lets Sage read and operate supported controls in other apps. This check only reads the current app’s controls. It does not click, type, switch apps or grant ongoing action approval. Excluded apps are respected.")
+                configuration("App access", value: setup.accessibilityAllowed ? "Allowed" : "Not allowed")
+                if !setup.accessibilityAllowed {
+                    description("Allow Sage to read and control apps in System Settings.")
+                }
                 if !setup.accessibilityAllowed && !setup.accessibilityRequested {
-                    Button("Request Accessibility access…") { setup.requestAccessibility() }.buttonStyle(SageBorderedButtonStyle())
+                    Button("Allow app access…") { setup.requestAccessibility() }.buttonStyle(SageBorderedButtonStyle())
                 }
                 Button("Open System Settings…") { setup.openSystemSettings() }.buttonStyle(.link).font(.system(size: 12))
-                description("In Privacy & Security, find Accessibility or Device Control and Data Access, then enable this copy of Sage. You may need to restart it afterward. Switch to an app window, then return here to check its controls.")
-                checkControl(.appControls, title: "Check app controls")
+                checkControl(.appControls, title: "Check controls")
             }
             SettingsCard(title: "Browser companion", systemImage: "globe") {
-                description("The Chrome companion opens and verifies a new tab for the destination you request. This needs the companion connection; opening a new tab does not need Accessibility access or page pairing.")
-                description("To use a page’s controls, open that page in Chrome and click the companion’s toolbar button to pair it. Pairing can expire when the tab or browser changes.")
                 BrowserCompanionSetup(model: model)
-                description("This check asks the paired page for a fresh connection binding. It does not read page text or navigate.")
+                description("Pair a page from the extension to use its controls.")
                 checkControl(.browser, title: "Check paired page")
             }
         case .files:

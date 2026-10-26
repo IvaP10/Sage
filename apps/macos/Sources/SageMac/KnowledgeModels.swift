@@ -44,6 +44,42 @@ struct SkillRecord: Decodable, Identifiable {
     let id: String; let name: String; let description: String; let enabled: Bool
     let sourcePaused: Bool
     let preview: String; let reviewDigestCandidate: String
+    let parameters: [SkillParameterRecord]?
+    let skillRevision: Int?
+    let parentSkillId: String?
+    let parameterCandidates: [SkillParameterCandidateRecord]?
+    let parameterEditingComplete: Bool?
+
+    var canUseDefaults: Bool { (parameters ?? []).allSatisfy(\.hasDefault) }
+}
+struct SkillParameterCandidateRecord: Decodable, Identifiable {
+    let actionId: String
+    let pointer: String
+    let label: String
+    let kind: String
+    let valueJson: String
+    let valuePreview: String
+    let parameter: String?
+    let hasDefault: Bool
+    let defaultJson: String
+    var id: String { actionId + "|" + pointer }
+    var defaultPreview: String {
+        (try? JSONSerialization.jsonObject(with: Data(defaultJson.utf8), options: [.fragmentsAllowed])) as? String ?? defaultJson
+    }
+}
+struct SkillParameterRecord: Decodable, Identifiable {
+    let name: String
+    let description: String
+    let kind: String
+    let hasDefault: Bool
+    let defaultText: String
+    var id: String { name }
+}
+struct SkillPreviewRecord: Decodable {
+    let id: String
+    let digest: String
+    let requestId: String?
+    let text: String
 }
 struct WorkflowRecord: Decodable, Identifiable {
     let id: String; let name: String; let enabled: Bool; let sourcePaused: Bool
@@ -138,6 +174,7 @@ struct WorkflowData: Decodable {
     let routineLearningEnabled: Bool?
     let routines: [RoutineRecord]?
     let routineFamilies: [RoutineFamilyRecord]?
+    let skillPreview: SkillPreviewRecord?
 }
 
 func decodeKnowledge<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {

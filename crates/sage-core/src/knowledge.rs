@@ -1007,6 +1007,7 @@ mod v2_tests {
             LocalStore::open_encrypted(path, &crate::secrets::SecretBytes::new(vec![31; 32]))
                 .unwrap();
         store.migrate_knowledge().unwrap();
+        store.migrate_workflows().unwrap();
         store
     }
 

@@ -132,9 +132,14 @@ async function binding() {
 
 const tabControlOperations = new Set([
   "zoom_in", "reset_zoom", "mute", "unmute", "enter_fullscreen", "exit_fullscreen", "scroll_to_top",
-  "reload", "go_back", "go_forward",
+  "reload", "go_back", "go_forward", "close_tab", "previous_tab", "next_tab", "bookmark_page",
+  "reopen_last_closed_tab",
 ]);
 const navigationTabControlOperations = new Set(["reload", "go_back", "go_forward"]);
+const tabSwitchControlOperations = new Set(["previous_tab", "next_tab"]);
+const tabMetadataControlOperations = new Set([
+  ...navigationTabControlOperations, "close_tab", ...tabSwitchControlOperations, "reopen_last_closed_tab",
+]);
 const presetZoomFactors = [0.25, 1 / 3, 0.5, 2 / 3, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
 
 function expectedTabControlState(operation, before) {
@@ -166,6 +171,23 @@ function expectedTabControlState(operation, before) {
     && Number.isSafeInteger(before.navigation_generation) && before.navigation_generation > 0
     && before.navigation_generation < Number.MAX_SAFE_INTEGER)
     return { kind: "navigation", navigation_generation: before.navigation_generation + 1 };
+  if (operation === "close_tab" && before?.kind === "tab_presence"
+    && Number.isSafeInteger(before.tab_id) && before.tab_id >= 0
+    && Number.isSafeInteger(before.window_id) && before.window_id >= 0 && before.exists === true)
+    return { kind: "tab_presence", tab_id: before.tab_id, window_id: before.window_id, exists: false };
+  if (operation === "bookmark_page" && before?.kind === "bookmark"
+    && typeof before.url === "string" && before.url.length > 0 && before.url.length <= 8192
+    && typeof before.exists === "boolean")
+    return { kind: "bookmark", url: before.url, exists: true };
+  if (operation === "reopen_last_closed_tab" && before?.kind === "restorable_tab_session"
+    && typeof before.session_id === "string" && before.session_id.length > 0 && before.session_id.length <= 128)
+    return { kind: "restored_tab_session", session_id: before.session_id, tab_id: -1, window_id: -1 };
+  if (tabSwitchControlOperations.has(operation) && before?.kind === "tab_selection"
+    && Number.isSafeInteger(before.source_tab_id) && before.source_tab_id >= 0
+    && Number.isSafeInteger(before.destination_tab_id) && before.destination_tab_id >= 0
+    && before.destination_tab_id !== before.source_tab_id
+    && Number.isSafeInteger(before.window_id) && before.window_id >= 0)
+    return { kind: "active_tab", tab_id: before.destination_tab_id, window_id: before.window_id };
   throw Error("Current browser tab state cannot safely perform this control");
 }
 
@@ -173,6 +195,42 @@ async function observeTabControlState(target, operation) {
   if (!tabControlOperations.has(operation)) throw Error("Unsupported browser tab control");
   if (navigationTabControlOperations.has(operation))
     return { kind: "navigation", navigation_generation: target.navigation_generation };
+  if (operation === "close_tab") {
+    const tab = await chrome.tabs.get(target.tab_id);
+    if (!tab || tab.windowId !== target.window_id) throw Error("Prepared browser tab no longer exists");
+    return { kind: "tab_presence", tab_id: target.tab_id, window_id: target.window_id, exists: true };
+  }
+  if (operation === "bookmark_page") {
+    const matches = await chrome.bookmarks.search({ url: target.url });
+    return {
+      kind: "bookmark",
+      url: target.url,
+      exists: matches.some(item => item.url === target.url),
+    };
+  }
+  if (operation === "reopen_last_closed_tab") {
+    const recentlyClosed = await chrome.sessions.getRecentlyClosed({ maxResults: 1 });
+    const sessionId = recentlyClosed[0]?.tab?.sessionId;
+    if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128)
+      throw Error("The most recently closed Chrome item is not a restorable tab");
+    return { kind: "restorable_tab_session", session_id: sessionId };
+  }
+  if (tabSwitchControlOperations.has(operation)) {
+    const tabs = await chrome.tabs.query({ windowId: target.window_id });
+    const ordered = tabs.filter(tab => Number.isSafeInteger(tab.id) && Number.isInteger(tab.index))
+      .sort((a, b) => a.index - b.index);
+    const currentIndex = ordered.findIndex(tab => tab.id === target.tab_id);
+    const destinationIndex = currentIndex + (operation === "previous_tab" ? -1 : 1);
+    const destination = ordered[destinationIndex];
+    if (currentIndex < 0 || !destination || destination.id === target.tab_id)
+      throw Error("There is no adjacent tab in that direction");
+    return {
+      kind: "tab_selection",
+      source_tab_id: target.tab_id,
+      destination_tab_id: destination.id,
+      window_id: target.window_id,
+    };
+  }
   if (operation === "scroll_to_top") {
     const position = await dom(target, "scroll_position", {});
     if (!Number.isFinite(position.scroll_x) || Math.abs(position.scroll_x) > 10_000_000
@@ -216,40 +274,109 @@ async function waitForTabNavigation(target, minimumGeneration, checkAlive) {
   throw Error("Chrome did not start the requested navigation in time; completion is unverified");
 }
 
-async function readTabNavigation(payload) {
+async function waitForTabClose(target, checkAlive) {
+  const deadline = Date.now() + 350;
+  while (Date.now() <= deadline) {
+    checkAlive();
+    const tabs = await chrome.tabs.query({ windowId: target.window_id });
+    if (!tabs.some(tab => tab.id === target.tab_id)) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw Error("Chrome did not close the prepared tab in time; completion is unverified");
+}
+
+async function readTabControlMetadata(payload) {
   const target = payload.browser_target || {};
-  const minimumGeneration = payload.minimum_navigation_generation;
   const operation = payload.operation;
-  if (!navigationTabControlOperations.has(operation)
+  if (!tabMetadataControlOperations.has(operation)
     || !Number.isSafeInteger(target.tab_id) || target.tab_id < 0
     || !Number.isSafeInteger(target.window_id) || target.window_id < 0
-    || !Number.isSafeInteger(target.navigation_generation) || target.navigation_generation < 1
-    || !Number.isSafeInteger(minimumGeneration) || minimumGeneration <= target.navigation_generation
-    || minimumGeneration > Number.MAX_SAFE_INTEGER)
-    throw Error("Prepared browser navigation readback is invalid");
-  const generation = generations.get(target.tab_id) || 0;
-  if (generation < minimumGeneration)
-    throw Error("The browser tab has not reached the prepared navigation generation");
-  const tab = await chrome.tabs.get(target.tab_id);
-  if (!tab || tab.id !== target.tab_id || tab.windowId !== target.window_id)
-    throw Error("The browser tab changed before navigation readback");
-  if (paired?.tabId === target.tab_id && paired.windowId === target.window_id) {
-    const candidateUrl = tab.pendingUrl || tab.url;
-    let candidateOrigin;
-    try {
-      const parsed = new URL(candidateUrl);
-      if (["http:", "https:"].includes(parsed.protocol)) candidateOrigin = parsed.origin;
-    } catch {}
-    if (candidateOrigin !== paired.origin) {
+    || !Number.isSafeInteger(target.navigation_generation) || target.navigation_generation < 1)
+    throw Error("Prepared browser tab metadata readback is invalid");
+  if (navigationTabControlOperations.has(operation)) {
+    const minimumGeneration = payload.minimum_navigation_generation;
+    if (!Number.isSafeInteger(minimumGeneration) || minimumGeneration <= target.navigation_generation
+      || minimumGeneration > Number.MAX_SAFE_INTEGER)
+      throw Error("Prepared browser navigation generation is invalid");
+    const generation = generations.get(target.tab_id) || 0;
+    if (generation < minimumGeneration)
+      throw Error("The browser tab has not reached the prepared navigation generation");
+    const tab = await chrome.tabs.get(target.tab_id);
+    if (!tab || tab.id !== target.tab_id || tab.windowId !== target.window_id)
+      throw Error("The browser tab changed before navigation readback");
+    if (paired?.tabId === target.tab_id && paired.windowId === target.window_id) {
+      const candidateUrl = tab.pendingUrl || tab.url;
+      let candidateOrigin;
+      try {
+        const parsed = new URL(candidateUrl);
+        if (["http:", "https:"].includes(parsed.protocol)) candidateOrigin = parsed.origin;
+      } catch {}
+      if (candidateOrigin !== paired.origin) {
+        paired = undefined;
+        await chrome.action.setBadgeText({ text: "" });
+        await chrome.action.setTitle({ title: "Pair this tab with Sage" });
+      }
+    }
+    return {
+      tab_id: tab.id,
+      window_id: tab.windowId,
+      state: { kind: "navigation", navigation_generation: generation },
+    };
+  }
+  if (tabSwitchControlOperations.has(operation)) {
+    const active = await chrome.tabs.query({ active: true, windowId: target.window_id });
+    if (active.length !== 1 || !Number.isSafeInteger(active[0].id))
+      throw Error("Chrome did not return one active tab for the prepared window");
+    if (paired?.tabId === target.tab_id && paired.windowId === target.window_id
+      && active[0].id !== target.tab_id) {
       paired = undefined;
       await chrome.action.setBadgeText({ text: "" });
       await chrome.action.setTitle({ title: "Pair this tab with Sage" });
     }
+    return {
+      tab_id: active[0].id,
+      window_id: target.window_id,
+      state: { kind: "active_tab", tab_id: active[0].id, window_id: target.window_id },
+    };
   }
+  if (operation === "reopen_last_closed_tab") {
+    const restoredSessionId = payload.restored_session_id;
+    const restoredTabId = payload.restored_tab_id;
+    const restoredWindowId = payload.restored_window_id;
+    const expected = payload.expected_state || {};
+    if (typeof restoredSessionId !== "string" || restoredSessionId !== expected.session_id
+      || !Number.isSafeInteger(restoredTabId) || restoredTabId < 0
+      || !Number.isSafeInteger(restoredWindowId) || restoredWindowId < 0)
+      throw Error("Restored tab identity does not match the prepared session");
+    const tab = await chrome.tabs.get(restoredTabId);
+    if (!tab || tab.windowId !== restoredWindowId)
+      throw Error("The restored Chrome tab is no longer available");
+    const active = await chrome.tabs.query({ active: true, windowId: restoredWindowId });
+    if (active.length !== 1 || active[0].id !== restoredTabId)
+      throw Error("Chrome did not activate the restored tab");
+    if (paired?.tabId === target.tab_id && paired.windowId === target.window_id) {
+      paired = undefined;
+      await chrome.action.setBadgeText({ text: "" });
+      await chrome.action.setTitle({ title: "Pair this tab with Sage" });
+    }
+    return {
+      tab_id: restoredTabId,
+      window_id: restoredWindowId,
+      state: {
+        kind: "restored_tab_session",
+        session_id: restoredSessionId,
+        tab_id: restoredTabId,
+        window_id: restoredWindowId,
+      },
+    };
+  }
+  const tabs = await chrome.tabs.query({ windowId: target.window_id });
+  if (tabs.some(tab => tab.id === target.tab_id))
+    throw Error("The requested browser tab is still open");
   return {
-    tab_id: tab.id,
-    window_id: tab.windowId,
-    state: { kind: "navigation", navigation_generation: generation },
+    tab_id: target.tab_id,
+    window_id: target.window_id,
+    state: { kind: "tab_presence", tab_id: target.tab_id, window_id: target.window_id, exists: false },
   };
 }
 
@@ -259,15 +386,17 @@ async function handle(request, replyPort, record, state) {
   const payload = request.payload || {};
   const openTabRequest = request.operation === "execute" && payload.action?.type === "open_browser_tab";
   const verifyTabRequest = request.operation === "observe_open_tab";
-  const navigationReadbackRequest = request.operation === "tab_navigation_readback";
-  const requiresPair = !openTabRequest && !verifyTabRequest && !navigationReadbackRequest;
+  const tabMetadataReadbackRequest = request.operation === "tab_control_metadata_readback";
+  const closesPairedTab = request.operation === "execute" && payload.action?.type === "browser_tab_control"
+    && payload.action?.operation === "close_tab";
+  const requiresPair = !openTabRequest && !verifyTabRequest && !tabMetadataReadbackRequest;
   const usedGrants = state.usedGrants;
   let dispatched = false;
   const checkAlive = () => {
     if (record.cancelled || replyPort !== port) throw Error(dispatched
       ? "Stop was requested after a browser operation was dispatched; the page may have changed"
       : "Browser request cancelled before dispatch");
-    if ((requiresPair && !paired) || request.expires_at_unix_ms <= Date.now()) throw Error(dispatched
+    if ((requiresPair && !paired && !(dispatched && closesPairedTab)) || request.expires_at_unix_ms <= Date.now()) throw Error(dispatched
       ? "Browser request expired after a browser operation was dispatched; the page may have changed"
       : requiresPair ? "Browser request is stale or unpaired" : "Browser request is stale");
   };
@@ -277,8 +406,8 @@ async function handle(request, replyPort, record, state) {
       response.data = await createApprovedTab(request, payload, state, checkAlive, () => { dispatched = true; });
     } else if (verifyTabRequest) {
       response.data = await verifyCreatedTab(request, payload, state, checkAlive);
-    } else if (navigationReadbackRequest) {
-      response.data = await readTabNavigation(payload);
+    } else if (tabMetadataReadbackRequest) {
+      response.data = await readTabControlMetadata(payload);
       checkAlive();
     } else {
     const target = await binding();
@@ -455,6 +584,22 @@ async function handle(request, replyPort, record, state) {
       if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
         throw Error("Browser document or active tab changed during scroll readback");
       response.data = { ...observed, browser_target: targetAfter };
+    } else if (request.operation === "find_text_readback") {
+      if (!sameTarget(target, payload.browser_target)) throw Error("Prepared browser text-search target is stale");
+      if (typeof payload.query !== "string" || !payload.query.trim() || payload.query.length > 128
+        || /[\u0000-\u001f\u007f]/.test(payload.query))
+        throw Error("Browser text-search query is invalid");
+      const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      checkAlive();
+      if (active.length !== 1 || active[0].id !== target.tab_id)
+        throw Error("The paired tab must be active for text-search verification");
+      const observed = await dom(target, "observe_find_text", { query: payload.query });
+      checkAlive();
+      const targetAfter = await binding();
+      const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+        throw Error("Browser document or active tab changed during text-search readback");
+      response.data = { ...observed, browser_target: targetAfter };
     } else if (request.operation === "tab_control_readback") {
       if (!sameTarget(target, payload.browser_target)) throw Error("Prepared browser tab-control target is stale");
       if (!tabControlOperations.has(payload.operation)) throw Error("Unsupported browser tab control readback");
@@ -475,6 +620,7 @@ async function handle(request, replyPort, record, state) {
       const requiredOperations = action.type === "inspect_browser_page" ? ["observe"] : action.type === "navigate_url"
         ? ["network", "control"]
         : action.type === "browser_tab_control" ? ["observe", "control"]
+        : action.type === "find_browser_text" ? ["observe", "control"]
         : action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "follow_browser_link" || action.type === "scroll_browser_page" || action.type === "activate_browser_control" || action.type === "search_browser_page"
           ? ["observe", "control", "network"]
           : [];
@@ -507,7 +653,7 @@ async function handle(request, replyPort, record, state) {
           || preparedLinkUrl.username || preparedLinkUrl.password || preparedLinkUrl.search || preparedLinkUrl.hash
           || preparedLinkUrl.href === target.url)
           throw Error("Prepared link differs from the approved same-origin destination");
-      } else if (action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "browser_tab_control" || action.type === "activate_browser_control" || action.type === "inspect_browser_page") {
+      } else if (action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "browser_tab_control" || action.type === "find_browser_text" || action.type === "activate_browser_control" || action.type === "inspect_browser_page") {
         const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         checkAlive();
         if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired tab must be active before changing a control");
@@ -528,6 +674,17 @@ async function handle(request, replyPort, record, state) {
         if (new TextEncoder().encode(JSON.stringify(observation)).length > 32768)
           throw Error("The paired page snapshot exceeds its 32 KiB bound");
         response.data = { observation, browser_target: targetAfter };
+      } else if (action.type === "find_browser_text") {
+        if (typeof action.query !== "string" || !action.query.trim() || action.query.length > 128
+          || /[\u0000-\u001f\u007f]/.test(action.query))
+          throw Error("Browser text-search query is invalid");
+        const result = await dom(target, "find_text", { query: action.query });
+        checkAlive();
+        const targetAfter = await binding();
+        const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (!sameTarget(target, targetAfter) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+          throw Error("Browser document or active tab changed during text search");
+        response.data = { found: result.found === true, browser_target: targetAfter };
       } else if (action.type === "activate_browser_control") {
         const activated = await dom(target, "activate_control", { action, activation_anchor: payload.browser_activation_anchor });
         checkAlive();
@@ -587,6 +744,40 @@ async function handle(request, replyPort, record, state) {
           await chrome.tabs.goBack(target.tab_id);
         } else if (operation === "go_forward") {
           await chrome.tabs.goForward(target.tab_id);
+        } else if (operation === "close_tab") {
+          await chrome.tabs.remove(target.tab_id);
+        } else if (operation === "bookmark_page") {
+          const matches = await chrome.bookmarks.search({ url: target.url });
+          if (!matches.some(item => item.url === target.url)) {
+            const tab = await chrome.tabs.get(target.tab_id);
+            const title = typeof tab.title === "string" && tab.title.trim()
+              ? tab.title.trim().slice(0, 256) : new URL(target.url).hostname;
+            const created = await chrome.bookmarks.create({ title, url: target.url });
+            if (!created || created.url !== target.url)
+              throw Error("Chrome did not create the prepared page bookmark");
+          }
+        } else if (operation === "reopen_last_closed_tab") {
+          const sessionId = before?.session_id;
+          const recentlyClosed = await chrome.sessions.getRecentlyClosed({ maxResults: 1 });
+          if (typeof sessionId !== "string" || recentlyClosed[0]?.tab?.sessionId !== sessionId)
+            throw Error("The most recently closed tab changed after preparation");
+          const restored = await chrome.sessions.restore(sessionId);
+          const restoredTab = restored?.tab;
+          if (!restoredTab || !Number.isSafeInteger(restoredTab.id) || restoredTab.id < 0
+            || !Number.isSafeInteger(restoredTab.windowId) || restoredTab.windowId < 0)
+            throw Error("Chrome restored a window or returned no verifiable tab identity");
+          const activated = await chrome.tabs.update(restoredTab.id, { active: true });
+          if (!activated || activated.id !== restoredTab.id || activated.windowId !== restoredTab.windowId)
+            throw Error("Chrome restored the tab but did not activate its verified identity");
+          response.data = {
+            session_id: sessionId,
+            tab_id: restoredTab.id,
+            window_id: restoredTab.windowId,
+          };
+        } else if (tabSwitchControlOperations.has(operation)) {
+          const activated = await chrome.tabs.update(expected.tab_id, { active: true });
+          if (!activated || activated.id !== expected.tab_id || activated.windowId !== expected.window_id)
+            throw Error("Chrome did not activate the prepared adjacent tab");
         } else if (operation === "scroll_to_top") {
           const result = await dom(target, "scroll_to_top", {
             start_x: before.scroll_x,
@@ -604,6 +795,17 @@ async function handle(request, replyPort, record, state) {
         if (navigationTabControlOperations.has(operation)) {
           const generation = await waitForTabNavigation(target, expected.navigation_generation, checkAlive);
           response.data = { navigation_generation: generation };
+        } else if (operation === "close_tab") {
+          await waitForTabClose(target, checkAlive);
+          response.data = { tab_id: target.tab_id, window_id: target.window_id };
+        } else if (operation === "reopen_last_closed_tab") {
+          // The restored tab identity is returned by sessions.restore and is
+          // independently checked by the metadata-only observer.
+        } else if (tabSwitchControlOperations.has(operation)) {
+          const active = await chrome.tabs.query({ active: true, windowId: target.window_id });
+          if (active.length !== 1 || active[0].id !== expected.tab_id)
+            throw Error("Chrome did not activate the prepared adjacent tab");
+          response.data = { tab_id: expected.tab_id, window_id: expected.window_id };
         } else {
           const targetAfter = await binding();
           const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -1187,6 +1389,23 @@ export async function pageOperation(origin, operation, payload) {
         throw Error("Browser scroll position is outside the supported range");
       return { scroll_x: scrollX, scroll_y: scrollY };
     };
+    if (operation === "find_text" || operation === "observe_find_text") {
+      const query = payload.query;
+      if (typeof query !== "string" || !query.trim() || query.length > 128
+        || /[\u0000-\u001f\u007f]/.test(query))
+        throw Error("Browser text-search query is invalid");
+      const selection = window.getSelection();
+      if (!selection) return { searched: false, found: false };
+      if (operation === "find_text") selection.removeAllRanges();
+      const matched = operation === "find_text"
+        ? window.find(query, false, false, true, false, false, false) === true
+        : String(selection).toLowerCase() === query.toLowerCase();
+      const selected = String(selection).replace(/\s+/g, " ").trim();
+      return {
+        searched: true,
+        found: matched && selected.toLowerCase() === query.replace(/\s+/g, " ").trim().toLowerCase(),
+      };
+    }
     if (operation === "scroll_position") return scrollPosition();
     if (operation === "scroll_page") {
       const startY = Number(payload.start_y), pixels = Number(payload.pixels);

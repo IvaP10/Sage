@@ -63,7 +63,16 @@ impl ApplicationTarget {
             )?)?;
         target.validate()?;
         let action_matches = match &proposal.action {
-            crate::domain::Action::OpenApplication { application }
+            crate::domain::Action::EditApplication {
+                application: Some(application),
+                ..
+            }
+            | crate::domain::Action::ControlApplicationWindow {
+                application: Some(application),
+                ..
+            }
+            | crate::domain::Action::OpenApplication { application }
+            | crate::domain::Action::CloseApplication { application }
             | crate::domain::Action::OpenUserFolder { application, .. }
             | crate::domain::Action::OpenBrowserTab { application, .. }
             | crate::domain::Action::InspectApplication { application }
@@ -104,6 +113,42 @@ impl ApplicationTarget {
         };
         target.validate()?;
         Ok(target)
+    }
+}
+
+/// A normal quit is bound to the exact process retained by the native adapter.
+/// It cannot be transferred to another instance or upgraded to force-quit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationCloseAnchor {
+    pub binding_id: uuid::Uuid,
+    pub process_id: u32,
+    pub expires_at_unix_ms: i64,
+}
+
+impl ApplicationCloseAnchor {
+    pub fn validate(&self) -> CoreResult<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        if self.binding_id.get_version_num() != 4
+            || self.process_id == 0
+            || self.expires_at_unix_ms <= now
+            || self.expires_at_unix_ms > now.saturating_add(125_000)
+        {
+            return Err(CoreError::CapabilityRejected(
+                "Application close binding is invalid or expired".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn from_proposal(proposal: &crate::domain::ActionProposal) -> CoreResult<Self> {
+        if !matches!(proposal.action, crate::domain::Action::CloseApplication { .. }) {
+            return Err(CoreError::InvalidAction("No application close was requested".into()));
+        }
+        let anchor: Self = serde_json::from_str(proposal.metadata.get("application_close_anchor")
+            .ok_or_else(|| CoreError::CapabilityRejected("Application close was not prepared".into()))?)?;
+        anchor.validate()?;
+        Ok(anchor)
     }
 }
 

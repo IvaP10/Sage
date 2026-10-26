@@ -13,9 +13,9 @@ struct BrowserCompanionSetup: View {
     }
 
     private var connectionLabel: String {
-        guard model.connectionState == .connected else { return "Sage Core is unavailable" }
-        guard model.browserConnectionCheckedAt != nil else { return "Checking companion connection…" }
-        return model.browserCompanionConnected ? "Connected for new tabs" : "Not connected for new tabs"
+        guard model.connectionState == .connected else { return "Sage disconnected" }
+        guard model.browserConnectionCheckedAt != nil else { return "Checking…" }
+        return model.browserCompanionConnected ? "Connected" : "Not connected"
     }
 
     var body: some View {
@@ -24,30 +24,22 @@ struct BrowserCompanionSetup: View {
                 Label(connectionLabel, systemImage: model.browserCompanionConnected && model.connectionState == .connected ? "checkmark.circle" : "circle.dashed")
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
-                Button("Refresh connection", action: model.refreshState)
+                Button("Refresh", action: model.refreshState)
                     .buttonStyle(SageBorderedButtonStyle())
                     .disabled(model.connectionState != .connected)
             }
-            if let checkedAt = model.browserConnectionCheckedAt, model.connectionState == .connected {
-                Text("Connection checked \(checkedAt, style: .time). Refresh after changing the companion.")
-                    .font(.system(size: 11)).foregroundStyle(SageTheme.muted)
-            }
-            Text("In Chrome’s Extensions page, turn on Developer mode and choose Load unpacked. Select the bundled companion folder, then paste its extension ID below.")
+            Text("Chrome Extensions: enable Developer mode, load this folder, then paste its ID.")
                 .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
-            Button("Show companion folder…") {
+            Button("Show extension folder…") {
                 let folder = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/BrowserCompanion")
                 NSWorkspace.shared.activateFileViewerSelecting([folder])
             }.buttonStyle(SageBorderedButtonStyle())
-            TextField("Sage Browser Companion extension ID", text: $extensionID)
+            TextField("Extension ID", text: $extensionID)
                 .textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced))
                 .accessibilityLabel("Sage Browser Companion extension ID")
-            Button(busy ? "Registering…" : "Register with this Sage profile") {
+            Button(busy ? "Connecting…" : "Connect") {
                 register()
             }.buttonStyle(SageBorderedButtonStyle()).disabled(!validID || busy)
-            Text("After registering, keep Sage open and reload the companion in Chrome to connect immediately. Page pairing is optional and is needed only to read or operate a particular page.")
-                .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
-            Text("Chrome requires tab-address access so Sage can verify the new tab it opens. Chrome’s permission covers tab URLs and titles, but this companion reads only Sage-created tabs and pages you explicitly pair with its toolbar button. Page reads and actions keep their own approvals.")
-                .font(.system(size: 11.5)).foregroundStyle(SageTheme.muted)
             if !status.isEmpty {
                 Text(status).font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                     .fixedSize(horizontal: false, vertical: true).accessibilityLabel(status)
@@ -63,10 +55,10 @@ struct BrowserCompanionSetup: View {
         let selectedID = extensionID
         let application = Bundle.main.bundleURL
         busy = true
-        status = "Registering the selected extension…"
+        status = ""
         Task {
             do {
-                let message = try await Task.detached(priority: .userInitiated) {
+                try await Task.detached(priority: .userInitiated) {
                     let paths = try SageRuntimePaths.current()
                     let worker = application.appendingPathComponent("Contents/Helpers/sage-browser-worker")
                     guard FileManager.default.isExecutableFile(atPath: worker.path) else {
@@ -95,9 +87,8 @@ struct BrowserCompanionSetup: View {
                     guard process.terminationStatus == 0 else {
                         throw SageClientError.connectionFailed(message.isEmpty ? "Browser registration failed." : message)
                     }
-                    return message
                 }.value
-                status = message
+                status = "Registered. Reload the extension in Chrome."
                 model.refreshState()
             } catch { status = error.localizedDescription }
             busy = false

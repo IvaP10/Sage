@@ -94,6 +94,10 @@ pub struct Task {
     pub synthesized_skill_sources: Vec<String>,
     #[serde(default)]
     pub synthesized_skill_lineages: Vec<(String, String, Vec<String>)>,
+    /// Reviewed definitions used by this run. Definitions convey no scope or
+    /// grants; changing or deleting one prevents further skill dispatch.
+    #[serde(default)]
+    pub reviewed_skill_bindings: BTreeMap<Uuid, String>,
     /// Marks an explicit foreground-reference lookup as consumed. Raw
     /// selection text stays in the active run only and is never serialized.
     #[serde(default)]
@@ -144,6 +148,7 @@ impl Task {
             compiled_routine: None,
             synthesized_skill_sources: Vec::new(),
             synthesized_skill_lineages: Vec::new(),
+            reviewed_skill_bindings: BTreeMap::new(),
             reference_captured: false,
             background: false,
             contract: None,

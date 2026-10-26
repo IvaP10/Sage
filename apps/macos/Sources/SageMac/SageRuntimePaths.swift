@@ -58,14 +58,16 @@ struct SageRuntimePaths {
         applicationSupport: URL, environment: [String: String], developmentBuild: Bool,
         bundleIdentifier: String? = nil, applicationBundleURL: URL? = nil
     ) throws -> SageRuntimePaths {
+        let developmentBundle = bundleIdentifier == "com.ivanpadeliya.sage.development"
+            || bundleIdentifier?.hasPrefix("com.ivanpadeliya.sage.development.") == true
         if !developmentBuild,
            environment["SAGE_DEVELOPMENT_DATA_DIRECTORY"] != nil
-                || bundleIdentifier == "com.ivanpadeliya.sage.development" {
+                || developmentBundle {
             throw SageRuntimePathError.developmentBuildRequired
         }
         let isolated = developmentBuild
             && (environment["SAGE_DEVELOPMENT_DATA_DIRECTORY"] != nil
-                || bundleIdentifier == "com.ivanpadeliya.sage.development")
+                || developmentBundle)
         let directory: URL
         if developmentBuild, let override = environment["SAGE_DEVELOPMENT_DATA_DIRECTORY"] {
             guard override.hasPrefix("/"),

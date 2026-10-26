@@ -22,6 +22,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WORLD_MODEL_FEATURE: &str = "world_model_v1";
 const APPLICATION_CONTROL_FEATURE: &str = "application_control_v1";
 const APPLICATION_TEXT_ENTRY_FEATURE: &str = "application_text_entry_v1";
+const APPLICATION_EDITING_FEATURE: &str = "application_editing_v1";
+const APPLICATION_WINDOW_FEATURE: &str = "application_window_control_v1";
+const APPLICATION_CLOSE_FEATURE: &str = "application_close_v1";
 const APPLICATION_ACTIVATION_FEATURE: &str = "application_activation_v1";
 const APPLICATION_TOGGLE_FEATURE: &str = "application_toggle_v1";
 const PROCEDURE_EXECUTION_FEATURE: &str = "procedure_execution_v1";
@@ -134,6 +137,12 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
         && client_features.contains(&build_feature)
     {
         negotiated.push(build_feature);
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::application_context::FEATURE)
+    {
+        negotiated.push(crate::application_context::FEATURE.to_owned());
     }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
@@ -266,6 +275,27 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
             .any(|feature| feature == APPLICATION_TEXT_ENTRY_FEATURE)
     {
         negotiated.push(APPLICATION_TEXT_ENTRY_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features
+            .iter()
+            .any(|feature| feature == APPLICATION_EDITING_FEATURE)
+    {
+        negotiated.push(APPLICATION_EDITING_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && client_features
+            .iter()
+            .any(|feature| feature == APPLICATION_WINDOW_FEATURE)
+    {
+        negotiated.push(APPLICATION_WINDOW_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == APPLICATION_CLOSE_FEATURE)
+    {
+        negotiated.push(APPLICATION_CLOSE_FEATURE.to_owned());
     }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
@@ -407,8 +437,12 @@ where
                     maximum_protocol_version: PROTOCOL_VERSION,
                     core_instance_id: instance_id,
                     supported_features: vec![
+                        crate::application_context::FEATURE.into(),
                         APPLICATION_CONTROL_FEATURE.into(),
                         APPLICATION_TEXT_ENTRY_FEATURE.into(),
+                        APPLICATION_EDITING_FEATURE.into(),
+                        APPLICATION_WINDOW_FEATURE.into(),
+                        APPLICATION_CLOSE_FEATURE.into(),
                         APPLICATION_ACTIVATION_FEATURE.into(),
                         APPLICATION_TOGGLE_FEATURE.into(),
                         NATIVE_FILE_STREAM_FEATURE.into(),
@@ -1329,6 +1363,7 @@ pub(super) async fn handle_command(
             false
         }
         Some(Command::KnowledgeCommand(c)) if c.operation == "list" => false,
+        Some(Command::WorldModelCommand(c)) if super::dispatch::is_global_stop(c) => false,
         Some(Command::WorkflowCommand(c)) if c.operation == "list" => false,
         _ => true,
     };
@@ -1570,6 +1605,13 @@ pub(super) async fn handle_command(
             }))
         }
         Command::WorldModelCommand(command) => {
+            if command.operation == "stop_all_tasks" {
+                if !super::dispatch::is_global_stop(&command) {
+                    return Err(CoreError::Protocol("Global Stop accepts no target or payload".into()));
+                }
+                core.stop_all_tasks().await?;
+                return Ok(Some(snapshot_event(core.snapshot(true).await)));
+            }
             let snapshot = core.world_model_command(command).await?;
             Ok(Some(wire::CoreEvent {
                 event_id: Uuid::new_v4().to_string(),
@@ -2774,6 +2816,51 @@ mod protocol_v2_tests {
                 Vec::new()
             }
         );
+    }
+
+    #[test]
+    fn native_editing_feature_requires_an_authenticated_mac_adapter() {
+        for kind in [wire::ClientKind::Diagnostic, wire::ClientKind::Browser] {
+            assert!(
+                negotiate_features(kind as i32, &[APPLICATION_EDITING_FEATURE.into()]).is_empty()
+            );
+        }
+        assert_eq!(
+            negotiate_features(
+                wire::ClientKind::Macos as i32,
+                &[APPLICATION_EDITING_FEATURE.into()]
+            )
+            .len(),
+            usize::from(cfg!(target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn native_window_feature_requires_an_authenticated_mac_adapter() {
+        for kind in [wire::ClientKind::Diagnostic, wire::ClientKind::Browser] {
+            assert!(
+                negotiate_features(kind as i32, &[APPLICATION_WINDOW_FEATURE.into()]).is_empty()
+            );
+        }
+        assert_eq!(
+            negotiate_features(
+                wire::ClientKind::Macos as i32,
+                &[APPLICATION_WINDOW_FEATURE.into()]
+            )
+            .len(),
+            usize::from(cfg!(target_os = "macos"))
+        );
+        assert!(negotiate_features(wire::ClientKind::Macos as i32, &[]).is_empty());
+    }
+
+    #[test]
+    fn application_context_feature_requires_a_mac_adapter() {
+        let feature = vec![crate::application_context::FEATURE.to_owned()];
+        for kind in [wire::ClientKind::Browser,wire::ClientKind::Diagnostic] {
+            assert!(negotiate_features(kind as i32,&feature).is_empty());
+        }
+        assert_eq!(negotiate_features(wire::ClientKind::Macos as i32,&feature).len(),usize::from(cfg!(target_os="macos")));
+        assert!(negotiate_features(wire::ClientKind::Macos as i32,&[]).is_empty());
     }
 
     #[test]

@@ -268,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let globalShortcutController = GlobalShortcutController()
     private let globalDictationShortcutController = GlobalShortcutController(signature: 0x53444943)
     private var companionOverlayController: CompanionOverlayController?
+    private var desktopCompanionController: DesktopCompanionController?
     private var dictationFieldControl: DictationFieldControl?
     private var browserIdentityWarmup: Task<Void, Never>?
 
@@ -280,6 +281,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func configureCompanion(model: AppModel, openMainWindow: @escaping @MainActor () -> Void) {
         self.model = model
+        if desktopCompanionController == nil {
+            desktopCompanionController = DesktopCompanionController(model: model) { [weak self] in self?.toggleCompanion() }
+        }
+        model.onDesktopCompanionPreferenceChange = { [weak self] enabled in self?.desktopCompanionController?.setEnabled(enabled) }
+        desktopCompanionController?.setEnabled(model.desktopCompanionEnabled)
         if companionOverlayController == nil {
             companionOverlayController = CompanionOverlayController(
                 model: model,

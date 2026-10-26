@@ -43,6 +43,7 @@ sage-protocol = { path = "../sage-protocol" }
 sage-inference-protocol = { path = "../sage-inference-protocol" }
 sage-worker-fd = { path = "../sage-worker-fd" }
 sage-host-memory = { path = "../sage-host-memory" }
+sage-system-audio = { path = "../sage-system-audio" }
 sage-peer = { path = "../sage-peer" }
 sage-model-package = { path = "../sage-model-package", optional = true }
 sage-qwen35-runtime = { path = "../sage-qwen35-runtime", optional = true }

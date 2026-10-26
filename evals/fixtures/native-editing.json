@@ -1,0 +1,245 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "anchor": {
+        "binding_id": "12345678-1234-4234-8234-1234567890a0",
+        "process_id": 42,
+        "window_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "window_title": "Fixture document",
+        "control_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "label": "Draft",
+        "operation": "copy",
+        "field_utf16_length": 7,
+        "expires_at_unix_ms": 0,
+        "before": {
+          "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+          "selection_location": 5,
+          "selection_length": 2,
+          "clipboard_sha256": null,
+          "clipboard_change_count": 12,
+          "document_url": null,
+          "document_edited": null
+        },
+        "expected": {
+          "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+          "selection_location": 5,
+          "selection_length": 2,
+          "clipboard_sha256": "65607de0a69ab2c3979891a88d8ce774b39903610f06da14dc40ae264478b9f6",
+          "clipboard_change_count": null,
+          "document_url": null,
+          "document_edited": null
+        }
+      },
+      "observed": {
+        "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+        "selection_location": 5,
+        "selection_length": 2,
+        "clipboard_sha256": "65607de0a69ab2c3979891a88d8ce774b39903610f06da14dc40ae264478b9f6",
+        "clipboard_change_count": 13,
+        "document_url": null,
+        "document_edited": null
+      }
+    },
+    {
+      "anchor": {
+        "binding_id": "12345678-1234-4234-8234-1234567890a1",
+        "process_id": 42,
+        "window_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "window_title": "Fixture document",
+        "control_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "label": "Draft",
+        "operation": "paste",
+        "field_utf16_length": 7,
+        "expires_at_unix_ms": 0,
+        "before": {
+          "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+          "selection_location": 5,
+          "selection_length": 2,
+          "clipboard_sha256": "a810bf845a307382118e6e6aef21a79f6a26b1b3ad2225fe97b7ee4c125e3380",
+          "clipboard_change_count": 12,
+          "document_url": null,
+          "document_edited": null
+        },
+        "expected": {
+          "value_sha256": "af6720313ec60e15cb237222d704897abcdd213cf9c23d4f2670f8f4e0221e65",
+          "selection_location": 6,
+          "selection_length": 0,
+          "clipboard_sha256": "a810bf845a307382118e6e6aef21a79f6a26b1b3ad2225fe97b7ee4c125e3380",
+          "clipboard_change_count": 12,
+          "document_url": null,
+          "document_edited": null
+        }
+      },
+      "observed": {
+        "value_sha256": "af6720313ec60e15cb237222d704897abcdd213cf9c23d4f2670f8f4e0221e65",
+        "selection_location": 6,
+        "selection_length": 0,
+        "clipboard_sha256": "a810bf845a307382118e6e6aef21a79f6a26b1b3ad2225fe97b7ee4c125e3380",
+        "clipboard_change_count": 12,
+        "document_url": null,
+        "document_edited": null
+      }
+    },
+    {
+      "anchor": {
+        "binding_id": "12345678-1234-4234-8234-1234567890a2",
+        "process_id": 42,
+        "window_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "window_title": "Fixture document",
+        "control_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "label": "Draft",
+        "operation": "select_all",
+        "field_utf16_length": 7,
+        "expires_at_unix_ms": 0,
+        "before": {
+          "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+          "selection_location": 5,
+          "selection_length": 2,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": null,
+          "document_edited": null
+        },
+        "expected": {
+          "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+          "selection_location": 0,
+          "selection_length": 7,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": null,
+          "document_edited": null
+        }
+      },
+      "observed": {
+        "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+        "selection_location": 0,
+        "selection_length": 7,
+        "clipboard_sha256": null,
+        "clipboard_change_count": null,
+        "document_url": null,
+        "document_edited": null
+      }
+    },
+    {
+      "anchor": {
+        "binding_id": "12345678-1234-4234-8234-1234567890a3",
+        "process_id": 42,
+        "window_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "window_title": "Fixture document",
+        "control_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "label": "Draft",
+        "operation": "undo",
+        "field_utf16_length": 7,
+        "expires_at_unix_ms": 0,
+        "before": {
+          "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+          "selection_location": 5,
+          "selection_length": 2,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": null,
+          "document_edited": null
+        },
+        "expected": {
+          "value_sha256": null,
+          "selection_location": null,
+          "selection_length": null,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": null,
+          "document_edited": null
+        }
+      },
+      "observed": {
+        "value_sha256": "ebf12ef47cf575b3ba9a3cc019c5310146fdac88f6d1be6618d6e91158c2f174",
+        "selection_location": 5,
+        "selection_length": 0,
+        "clipboard_sha256": null,
+        "clipboard_change_count": null,
+        "document_url": null,
+        "document_edited": null
+      }
+    },
+    {
+      "anchor": {
+        "binding_id": "12345678-1234-4234-8234-1234567890a4",
+        "process_id": 42,
+        "window_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "window_title": "Fixture document",
+        "control_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "label": "Draft",
+        "operation": "redo",
+        "field_utf16_length": 7,
+        "expires_at_unix_ms": 0,
+        "before": {
+          "value_sha256": "08c88fb01418c4726c58e5c35149a489572e179c1895c7b21b312eb6477da4b3",
+          "selection_location": 5,
+          "selection_length": 2,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": null,
+          "document_edited": null
+        },
+        "expected": {
+          "value_sha256": null,
+          "selection_location": null,
+          "selection_length": null,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": null,
+          "document_edited": null
+        }
+      },
+      "observed": {
+        "value_sha256": "ebf12ef47cf575b3ba9a3cc019c5310146fdac88f6d1be6618d6e91158c2f174",
+        "selection_location": 5,
+        "selection_length": 0,
+        "clipboard_sha256": null,
+        "clipboard_change_count": null,
+        "document_url": null,
+        "document_edited": null
+      }
+    },
+    {
+      "anchor": {
+        "binding_id": "12345678-1234-4234-8234-1234567890a5",
+        "process_id": 42,
+        "window_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "window_title": "Fixture document",
+        "control_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "label": "Fixture document",
+        "operation": "save",
+        "field_utf16_length": 0,
+        "expires_at_unix_ms": 0,
+        "before": {
+          "value_sha256": null,
+          "selection_location": null,
+          "selection_length": null,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": "file:///tmp/sage-editing-fixture.txt",
+          "document_edited": true
+        },
+        "expected": {
+          "value_sha256": null,
+          "selection_location": null,
+          "selection_length": null,
+          "clipboard_sha256": null,
+          "clipboard_change_count": null,
+          "document_url": "file:///tmp/sage-editing-fixture.txt",
+          "document_edited": false
+        }
+      },
+      "observed": {
+        "value_sha256": null,
+        "selection_location": null,
+        "selection_length": null,
+        "clipboard_sha256": null,
+        "clipboard_change_count": null,
+        "document_url": "file:///tmp/sage-editing-fixture.txt",
+        "document_edited": false
+      }
+    }
+  ]
+}

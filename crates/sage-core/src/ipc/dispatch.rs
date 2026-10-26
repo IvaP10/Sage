@@ -360,6 +360,12 @@ impl CommandDispatcher {
         // Signal Stop at admission, even when a control command is awaiting
         // storage or its response queue is full. Saving Stop still uses the lane.
         let stop_signalled = match command.command.as_ref() {
+            Some(wire::ui_command::Command::WorldModelCommand(request))
+                if is_global_stop(request) =>
+            {
+                self.core.signal_stop_all();
+                true
+            }
             Some(wire::ui_command::Command::ControlTask(control))
                 if control.operation == wire::control_task::Operation::Cancel as i32 =>
             {
@@ -375,7 +381,7 @@ impl CommandDispatcher {
         let sender = if intent_control
             || correction
             || streamed_submit
-            || matches!(command.command.as_ref(), Some(wire::ui_command::Command::WorldModelCommand(command)) if command.operation == "cancel_setup_check")
+            || matches!(command.command.as_ref(), Some(wire::ui_command::Command::WorldModelCommand(command)) if command.operation == "cancel_setup_check" || is_global_stop(command))
             || matches!(
                 command.command,
                 Some(
@@ -424,6 +430,13 @@ impl CommandDispatcher {
         }
         Ok(())
     }
+}
+
+pub(crate) fn is_global_stop(request: &wire::WorldModelCommand) -> bool {
+    request.operation == "stop_all_tasks"
+        && request.id.is_empty()
+        && request.json.is_empty()
+        && request.upnp_renderer_observation_target.is_none()
 }
 
 fn is_observation_command(command: &wire::UiCommand) -> bool {
@@ -812,6 +825,86 @@ mod tests {
         timeout(Duration::from_secs(1), dropped.notified())
             .await
             .unwrap();
+        assert_eq!(
+            core.snapshot(true)
+                .await
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .unwrap()
+                .status,
+            TaskStatus::Cancelled
+        );
+        drop(dispatcher);
+        drop(receiver);
+    }
+
+    #[tokio::test]
+    async fn global_stop_is_signalled_even_when_its_durable_control_cannot_be_queued() {
+        let data = tempfile::tempdir().unwrap();
+        let provider = Arc::new(StalledModel {
+            entered: Notify::new(),
+            dropped: Arc::new(Notify::new()),
+        });
+        let core = SageCore::new(
+            crate::config::CoreConfig::for_test(data.path()),
+            provider.clone(),
+        )
+        .unwrap();
+        let id = core
+            .submit_task("Wait for a global Stop test")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), provider.entered.notified())
+            .await
+            .unwrap();
+        let (responses, receiver) = mpsc::channel(1);
+        let dispatcher = CommandDispatcher::new(core.clone(), responses);
+        dispatcher.enqueue(stop("invalid-task".into())).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while receiver.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        dispatcher.enqueue(stop("invalid-task".into())).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while dispatcher.control.capacity() != 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..8 {
+            dispatcher.enqueue(stop("invalid-task".into())).unwrap();
+        }
+        let command = wire::WorldModelCommand {
+            operation: "stop_all_tasks".into(),
+            ..Default::default()
+        };
+        assert!(is_global_stop(&command));
+        let malformed = wire::WorldModelCommand {
+            json: "{}".into(),
+            ..command.clone()
+        };
+        assert!(!is_global_stop(&malformed));
+        let error = dispatcher
+            .enqueue(wire::UiCommand {
+                request_id: Uuid::new_v4().to_string(),
+                command: Some(wire::ui_command::Command::WorldModelCommand(command)),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("Interruption was signalled"));
+        timeout(Duration::from_secs(2), provider.dropped.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            core.submit_task("Cannot dispatch before Stop is saved")
+                .await,
+            Err(CoreError::Cancelled)
+        ));
+        core.stop_all_tasks().await.unwrap();
         assert_eq!(
             core.snapshot(true)
                 .await

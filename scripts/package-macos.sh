@@ -46,7 +46,22 @@ esac
 sh "$repository_root/scripts/check-macos-signing.sh"
 signing_identity=${SAGE_MACOS_SIGN_IDENTITY:--}
 
+# Keep local validation responsive unless a build owner explicitly opts in to
+# more compiler work. Apply the same bound to Rust and Swift.
+build_jobs=${SAGE_MACOS_BUILD_JOBS:-1}
+case "$build_jobs" in
+  ''|*[!0-9]*|???*) echo "SAGE_MACOS_BUILD_JOBS must be an integer from 1 to 64" >&2; exit 1 ;;
+esac
+if [ "$build_jobs" -lt 1 ] || [ "$build_jobs" -gt 64 ]; then
+  echo "SAGE_MACOS_BUILD_JOBS must be an integer from 1 to 64" >&2
+  exit 1
+fi
+
 swift_package_build() {
+  set -- --jobs "$build_jobs" "$@"
+  if [ -n "${SAGE_MACOS_SWIFT_MODULE_CACHE:-}" ]; then
+    set -- -Xswiftc -module-cache-path -Xswiftc "$SAGE_MACOS_SWIFT_MODULE_CACHE" "$@"
+  fi
   if [ -n "${SAGE_MACOS_SDK:-}" ]; then
     if [ "$swift_build_system" = "native" ]; then
       "$SAGE_BUILD_CACHE_WRAPPER" swift build --package-path apps/macos --sdk "$SAGE_MACOS_SDK" --build-system native "$@"
@@ -70,7 +85,7 @@ disk_image=${SAGE_MACOS_DMG_PATH:-$output_root/Sage-1.0.1-macos-$architecture-pr
 
 SAGE_BUILD_ID=$(python3 "$repository_root/scripts/build-provenance.py" --source-id)
 export SAGE_BUILD_ID
-cargo build --profile "$rust_profile" --locked \
+cargo build --profile "$rust_profile" --jobs "$build_jobs" --locked \
   -p sage-core -p sage-browser-worker -p sage-inference-worker -p sage-document-worker
 swift_package_build -c "$configuration" --product SageMac
 swift_package_build -c "$configuration" --product sage-pdf-ocr-worker

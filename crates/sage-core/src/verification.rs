@@ -9,6 +9,26 @@ pub struct Verifier;
 pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
     use sha2::{Digest, Sha256};
     proposal.expected_outcome = match &proposal.action {
+        Action::CreateSchedule { .. } => ExpectedOutcome::ScheduleCreated {definition:Box::new(crate::schedule_control::from_proposal(proposal)?)},
+        Action::InspectModelConnections {} => ExpectedOutcome::ModelSettingsRead,
+        Action::SelectModelConnection { .. } => ExpectedOutcome::ModelSettingsSelected { state:crate::model_control::expected(proposal)? },
+        Action::SearchConversations { .. } => ExpectedOutcome::ConversationSearch {
+            request_digest: crate::conversation_control::hash(&proposal.action)?,
+        },
+        Action::UpdateConversation { .. } => ExpectedOutcome::ConversationUpdated {
+            state: crate::conversation_control::expected(proposal)?,
+        },
+        Action::ControlApplicationWindow { .. } => ExpectedOutcome::ApplicationWindowChanged {
+            target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+            anchor: crate::application_window::WindowAnchor::from_proposal(proposal)?,
+        },
+        Action::ChangeSetting { .. } => ExpectedOutcome::AudioOutputChanged {
+            anchor: crate::system_audio::AudioAnchor::from_proposal(proposal)?,
+        },
+        Action::EditApplication { .. } => ExpectedOutcome::ApplicationEdited {
+            target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+            anchor: Box::new(crate::application_edit::EditingAnchor::from_proposal(proposal)?),
+        },
         Action::InspectBrowserPage {} => {
             let target: crate::browser_target::BrowserTarget =
                 serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
@@ -291,9 +311,15 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
         Action::DeleteFile { path } => ExpectedOutcome::Condition {
             condition: Condition::FileAbsent { path: path.clone() },
         },
-        Action::OpenApplication { .. }
-        | Action::OpenUserFolder { .. }
-        | Action::InspectApplication { .. } => ExpectedOutcome::SignedApplication {
+        Action::CloseApplication { .. } => ExpectedOutcome::ClosedApplication {
+            target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+            anchor: crate::application_target::ApplicationCloseAnchor::from_proposal(proposal)?,
+        },
+        Action::OpenUserFolder { folder, .. } => ExpectedOutcome::OpenedUserFolder {
+            target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
+            folder: *folder,
+        },
+        Action::OpenApplication { .. } | Action::InspectApplication { .. } => ExpectedOutcome::SignedApplication {
             target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
         },
         Action::OpenBrowserTab {
@@ -511,6 +537,26 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
                 pixels: *pixels,
             }
         }
+        Action::FindBrowserText { query } => {
+            let target: crate::browser_target::BrowserTarget =
+                serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
+                    || CoreError::InvalidAction("Paired browser target is unavailable".into()),
+                )?)?;
+            target.validate()?;
+            if proposal.target_resource != target.origin
+                || query.trim().is_empty()
+                || query.len() > 128
+                || query.chars().any(char::is_control)
+            {
+                return Err(CoreError::InvalidAction(
+                    "Browser text search scope or query is invalid".into(),
+                ));
+            }
+            ExpectedOutcome::BrowserTextFound {
+                target,
+                query_sha256: format!("{:x}", Sha256::digest(query.as_bytes())),
+            }
+        }
         Action::BrowserTabControl { operation } => {
             let target: crate::browser_target::BrowserTarget =
                 serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
@@ -576,6 +622,21 @@ impl Verifier {
             return Err(CoreError::VerificationFailed("Observation expired".into()));
         }
         let verified = match expected {
+            ExpectedOutcome::ScheduleCreated { definition } => observation.evidence.iter().any(|evidence|matches!(evidence,
+                Evidence::ScheduleCreated {id,definition_digest} if *id==definition.id && definition.digest().is_ok_and(|digest|digest==*definition_digest))),
+            ExpectedOutcome::ModelSettingsRead => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ModelSettings { .. })),
+            ExpectedOutcome::ModelSettingsSelected { state } => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ModelSettings { state:observed } if observed == state)),
+            ExpectedOutcome::ConversationSearch { request_digest } => crate::features::valid_lower_hex_digest(request_digest)
+                && observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ConversationSearch { request_digest: observed, result_digest }
+                    if observed == request_digest && crate::features::valid_lower_hex_digest(result_digest))),
+            ExpectedOutcome::ConversationUpdated { state } => observation.evidence.iter().any(|evidence| matches!(evidence,
+                Evidence::ConversationState { state: observed } if observed == state)),
+            ExpectedOutcome::ApplicationWindowChanged {target,anchor} => target.validate().is_ok() && observation.evidence.iter().any(|evidence|matches!(evidence,
+                Evidence::ApplicationWindowState {target:observed,process_id,binding_id,window_id,state} if observed==target&&*process_id==anchor.process_id&&*binding_id==anchor.binding_id&&*window_id==anchor.window_id&&anchor.confirms(state))),
+            ExpectedOutcome::AudioOutputChanged { anchor } => observation.evidence.iter().any(|evidence| matches!(evidence,
+                Evidence::AudioOutputState { binding_id, state } if *binding_id == anchor.binding_id && anchor.confirms(state))),
+            ExpectedOutcome::ApplicationEdited { target, anchor } => target.validate().is_ok() && observation.evidence.iter().any(|evidence| matches!(evidence,
+                Evidence::ApplicationEdited { target: observed, process_id, binding_id, operation, state } if observed == target && *process_id == anchor.process_id && *binding_id == anchor.binding_id && *operation == anchor.operation && anchor.confirms(state))),
             ExpectedOutcome::DirectoryPage { path, page_size, cursor } => observation.evidence.iter().any(|evidence| matches!(evidence,
                 Evidence::DirectoryPage { path: observed, page_size: observed_size, cursor: observed_cursor, page_sha256, snapshot_sha256, total_entries }
                 if observed == &path.to_string_lossy() && observed_size == page_size && observed_cursor == cursor
@@ -585,17 +646,36 @@ impl Verifier {
             ExpectedOutcome::BrowserInspected { target } => target.validate().is_ok() && observation.evidence.iter().any(|evidence|
                 matches!(evidence, Evidence::BrowserInspection { target: observed, snapshot_sha256 } if observed == target && crate::features::valid_lower_hex_digest(snapshot_sha256))),
             ExpectedOutcome::BrowserTabControlled { target, operation, after, .. } => target.validate().is_ok() && observation.evidence.iter().any(|evidence| {
-                if operation.is_navigation() {
-                    matches!(evidence, Evidence::BrowserTabNavigation { tab_id, window_id, operation: observed_operation, state }
-                        if *tab_id == target.tab_id && *window_id == target.window_id
-                            && observed_operation == operation && browser_tab_state_matches(state, after))
+                if operation.is_tab_metadata_change() {
+                    matches!(evidence, Evidence::BrowserTabMetadata { tab_id, window_id, operation: observed_operation, state }
+                        if observed_operation == operation && browser_tab_state_matches(state, after)
+                            && browser_tab_metadata_identity_matches(target, after, *tab_id, *window_id, state))
                 } else {
                     matches!(evidence, Evidence::BrowserTabState { target: observed, state }
                         if observed == target && browser_tab_state_matches(state, after))
                 }
             }),
+            ExpectedOutcome::BrowserTextFound {
+                target,
+                query_sha256,
+            } => target.validate().is_ok()
+                && crate::features::valid_lower_hex_digest(query_sha256)
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::BrowserTextFound { target: observed_target, query_sha256: observed_hash, searched: true, .. }
+                    if observed_target == target && observed_hash == query_sha256)),
             ExpectedOutcome::SignedApplication { target } => target.validate().is_ok() && observation.evidence.iter().any(
                 |evidence| matches!(evidence, Evidence::SignedApplication { target: observed, process_id } if observed == target && *process_id > 0)),
+            ExpectedOutcome::OpenedUserFolder { target, folder } => target.validate().is_ok()
+                && target.identifier == "com.apple.finder"
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::OpenedUserFolder { target:observed,process_id,folder:observed_folder,folder_url_sha256 }
+                        if observed == target && *process_id > 0 && observed_folder == folder
+                            && crate::features::valid_lower_hex_digest(folder_url_sha256))),
+            ExpectedOutcome::ClosedApplication { target, anchor } => target.validate().is_ok()
+                && anchor.process_id > 0 && anchor.binding_id.get_version_num() == 4
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::ClosedApplication { target:observed, process_id, binding_id }
+                    if observed == target && *process_id == anchor.process_id && *binding_id == anchor.binding_id)),
             ExpectedOutcome::OpenedBrowserTab { target, url, new_window: expected_window } => target.validate().is_ok() && observation.evidence.iter().any(
                 |evidence| matches!(evidence, Evidence::OpenedBrowserTab { target: observed, process_id, requested_url, observed_url, binding_id, new_tab, new_window, window_id, .. }
                     if observed == target && *process_id > 0 && requested_url == url && *new_tab
@@ -981,6 +1061,76 @@ fn browser_tab_state_matches(
                 navigation_generation: expected,
             },
         ) => *observed >= *expected,
+        (
+            crate::domain::BrowserTabState::TabPresence {
+                tab_id: observed_tab,
+                window_id: observed_window,
+                exists: observed_exists,
+            },
+            crate::domain::BrowserTabState::TabPresence {
+                tab_id: expected_tab,
+                window_id: expected_window,
+                exists: expected_exists,
+            },
+        ) => {
+            observed_tab == expected_tab
+                && observed_window == expected_window
+                && observed_exists == expected_exists
+        }
+        (
+            crate::domain::BrowserTabState::Bookmark {
+                url: observed_url,
+                exists: observed_exists,
+            },
+            crate::domain::BrowserTabState::Bookmark {
+                url: expected_url,
+                exists: expected_exists,
+            },
+        ) => observed_url == expected_url && (!expected_exists || *observed_exists),
+        (
+            crate::domain::BrowserTabState::RestoredTabSession {
+                session_id: observed_session,
+                tab_id: observed_tab,
+                window_id: observed_window,
+            },
+            crate::domain::BrowserTabState::RestoredTabSession {
+                session_id: expected_session,
+                tab_id: expected_tab,
+                window_id: expected_window,
+            },
+        ) => {
+            observed_session == expected_session
+                && *observed_tab >= 0
+                && *observed_window >= 0
+                && (*expected_tab < 0 || observed_tab == expected_tab)
+                && (*expected_window < 0 || observed_window == expected_window)
+        }
+        _ => false,
+    }
+}
+
+fn browser_tab_metadata_identity_matches(
+    target: &crate::browser_target::BrowserTarget,
+    expected: &crate::domain::BrowserTabState,
+    evidence_tab_id: i32,
+    evidence_window_id: i32,
+    observed: &crate::domain::BrowserTabState,
+) -> bool {
+    match expected {
+        crate::domain::BrowserTabState::Navigation { .. } => {
+            evidence_tab_id == target.tab_id && evidence_window_id == target.window_id
+        }
+        crate::domain::BrowserTabState::TabPresence {
+            tab_id, window_id, ..
+        } => evidence_tab_id == *tab_id && evidence_window_id == *window_id,
+        crate::domain::BrowserTabState::ActiveTab { tab_id, window_id } => {
+            evidence_tab_id == *tab_id && evidence_window_id == *window_id
+        }
+        crate::domain::BrowserTabState::RestoredTabSession { .. } => {
+            matches!(observed,
+                crate::domain::BrowserTabState::RestoredTabSession { tab_id, window_id, .. }
+                    if *tab_id == evidence_tab_id && *window_id == evidence_window_id)
+        }
         _ => false,
     }
 }
@@ -988,6 +1138,53 @@ fn browser_tab_state_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_success_requires_the_requested_folder_not_just_a_running_finder() {
+        let target = crate::application_target::ApplicationTarget {
+            identifier:"com.apple.finder".into(), bundle_path:"/System/Library/CoreServices/Finder.app".into(),
+            ..crate::preparation::tests::target()
+        };
+        let expected = ExpectedOutcome::OpenedUserFolder { target:target.clone(), folder:crate::domain::UserFolder::Downloads };
+        let observation = |evidence| Observation { observed_at:chrono::Utc::now(),
+            provenance:crate::domain::Provenance::external(crate::domain::ProvenanceSource::OperatingSystem,"test"),
+            summary:"Folder location observation".into(), evidence:vec![evidence] };
+        let correct = Evidence::OpenedUserFolder { target:target.clone(),process_id:42,
+            folder:crate::domain::UserFolder::Downloads,folder_url_sha256:"ab".repeat(32) };
+        assert!(Verifier.verify(&expected,&observation(correct.clone())).is_ok());
+        for evidence in [
+            Evidence::SignedApplication { target:target.clone(),process_id:42 },
+            Evidence::OpenedUserFolder { target:target.clone(),process_id:42,
+                folder:crate::domain::UserFolder::Documents,folder_url_sha256:"ab".repeat(32) },
+            Evidence::OpenedUserFolder { target:target.clone(),process_id:0,
+                folder:crate::domain::UserFolder::Downloads,folder_url_sha256:"ab".repeat(32) },
+            Evidence::OpenedUserFolder { target:crate::preparation::tests::target(),process_id:42,
+                folder:crate::domain::UserFolder::Downloads,folder_url_sha256:"ab".repeat(32) },
+            Evidence::OpenedUserFolder { target,process_id:42,
+                folder:crate::domain::UserFolder::Downloads,folder_url_sha256:"not a digest".into() },
+        ] { assert!(Verifier.verify(&expected,&observation(evidence)).is_err()); }
+    }
+
+    #[test]
+    fn application_quit_requires_the_exact_prepared_process_and_independent_exit_evidence() {
+        let target = crate::preparation::tests::target();
+        let anchor = crate::application_target::ApplicationCloseAnchor {
+            binding_id:uuid::Uuid::new_v4(), process_id:125,
+            expires_at_unix_ms:chrono::Utc::now().timestamp_millis()+60_000,
+        };
+        let expected = ExpectedOutcome::ClosedApplication { target:target.clone(),anchor:anchor.clone() };
+        let observation = |evidence| Observation { observed_at:chrono::Utc::now(),
+            provenance:crate::domain::Provenance::external(crate::domain::ProvenanceSource::OperatingSystem,"test"),
+            summary:"Quit observation".into(), evidence:vec![evidence] };
+        for evidence in [
+            Evidence::ApplicationState { application:target.identifier.clone(),running:false },
+            Evidence::SignedApplication { target:target.clone(),process_id:anchor.process_id },
+            Evidence::ClosedApplication { target:target.clone(),process_id:anchor.process_id+1,binding_id:anchor.binding_id },
+            Evidence::ClosedApplication { target:target.clone(),process_id:anchor.process_id,binding_id:uuid::Uuid::new_v4() },
+            Evidence::ClosedApplication { target:crate::application_target::ApplicationTarget { signer:"OTHER".into(),..target.clone() },process_id:anchor.process_id,binding_id:anchor.binding_id },
+        ] { assert!(Verifier.verify(&expected,&observation(evidence)).is_err()); }
+        assert!(Verifier.verify(&expected,&observation(Evidence::ClosedApplication {
+            target,process_id:anchor.process_id,binding_id:anchor.binding_id })).is_ok());
+    }
     #[test]
     fn app_success_requires_the_prepared_signature_and_a_running_process() {
         let target = crate::application_target::ApplicationTarget {

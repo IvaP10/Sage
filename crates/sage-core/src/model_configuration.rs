@@ -94,7 +94,7 @@ struct SavedConnection {
     removing: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedState {
     revision: u64,
@@ -430,6 +430,24 @@ impl ModelConfiguration {
         })
     }
 
+    /// Metadata readback for broker tools. No credential is loaded or tested.
+    pub(crate) fn durable_view(&self) -> CoreResult<ConfigurationView> {
+        let view = self.view()?;
+        if view.locked {
+            return Err(CoreError::PermissionRequired(
+                "Open saved history before reading model settings".into(),
+            ));
+        }
+        let persisted = self.store.with_connection(|db| Ok(read_state(db)?))?;
+        let runtime = self.runtime.read().expect("model state poisoned");
+        if persisted != runtime.saved || persisted.revision != view.revision {
+            return Err(invalid(
+                "Model settings changed during readback. Refresh before continuing.",
+            ));
+        }
+        Ok(view)
+    }
+
     pub async fn save(self: &Arc<Self>, input: SaveConnection) -> CoreResult<ConfigurationView> {
         self.run_update(CONFIGURATION_RESPONSE_TIMEOUT, move |models| async move {
             models.save_owned(input).await
@@ -594,14 +612,38 @@ impl ModelConfiguration {
         expected_revision: u64,
     ) -> CoreResult<ConfigurationView> {
         self.run_update(CONFIGURATION_RESPONSE_TIMEOUT, move |models| async move {
-            let mut state = models.require_revision(expected_revision)?;
-            state.selection = selection;
-            validate_state(&state)?;
-            models.commit(&mut state, expected_revision, |_| Ok(()))?;
-            models.install(state, true);
-            models.view()
+            models.select_owned(selection, expected_revision)
         })
         .await
+    }
+
+    fn select_owned(
+        &self,
+        selection: Selection,
+        expected_revision: u64,
+    ) -> CoreResult<ConfigurationView> {
+        let mut state = self.require_revision(expected_revision)?;
+        state.selection = selection;
+        validate_state(&state)?;
+        self.commit(&mut state, expected_revision, |_| Ok(()))?;
+        self.install(state, true);
+        self.view()
+    }
+
+    /// Unlike credential updates, a selection needs no asynchronous OS work.
+    /// Complete it under the same lane without creating a detached mutation
+    /// that could commit after its task has been cancelled.
+    pub(crate) fn select_for_action(
+        &self,
+        selection: Selection,
+        expected_revision: u64,
+    ) -> CoreResult<ConfigurationView> {
+        let _guard = self.lane.try_lock().map_err(|_| {
+            CoreError::Busy(
+                "A model settings change is still finishing. Refresh after it completes.".into(),
+            )
+        })?;
+        self.select_owned(selection, expected_revision)
     }
 
     pub async fn remove(
@@ -857,6 +899,23 @@ impl LocalStore {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn task_selection_never_queues_a_detached_update_behind_busy_settings() {
+        let (_root, _store, _vault, models) = fixture();
+        let guard = models.lane.lock().await;
+        assert!(matches!(
+            models.select_for_action(Selection::Disabled, 0),
+            Err(CoreError::Busy(_))
+        ));
+        drop(guard);
+        assert_eq!(models.view().unwrap().revision, 0);
+        assert_eq!(models.view().unwrap().selection, Selection::Startup);
+        models.select_for_action(Selection::Disabled, 0).unwrap();
+        assert_eq!(
+            models.durable_view().unwrap().selection,
+            Selection::Disabled
+        );
+    }
     #[tokio::test]
     async fn a_keyless_local_connection_is_persisted_and_never_reuses_a_different_servers_key() {
         let (_root, store, vault, models) = fixture();

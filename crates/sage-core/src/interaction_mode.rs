@@ -37,7 +37,9 @@ impl InteractionMode {
         match self {
             Self::Guide => matches!(
                 action,
-                Action::FetchPublic { .. }
+                Action::InspectModelConnections {}
+                    | Action::SearchConversations { .. }
+                    | Action::FetchPublic { .. }
                     | Action::InspectApplication { .. }
                     | Action::InspectBrowserPage {}
                     | Action::ReadFile { .. }
@@ -54,7 +56,9 @@ impl InteractionMode {
         match self {
             Self::Guide => matches!(
                 name,
-                "fetch_public"
+                "inspect_model_connections"
+                    | "search_conversations"
+                    | "fetch_public"
                     | "inspect_application"
                     | "inspect_browser_page"
                     | "read_file"

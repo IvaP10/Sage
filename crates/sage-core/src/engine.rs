@@ -2921,6 +2921,8 @@ pub struct SageCore {
     pending_approvals: Mutex<HashMap<Uuid, PendingApproval>>,
     pending_questions: Mutex<HashMap<Uuid, PendingQuestion>>,
     control_changed: Notify,
+    global_stop_generation: std::sync::atomic::AtomicU64,
+    global_stop_in_progress: std::sync::atomic::AtomicBool,
     runtime: crate::runtime::RunRegistry,
     policy: PolicyEngine,
     capabilities: CapabilityBroker,
@@ -2930,6 +2932,7 @@ pub struct SageCore {
     resolver: ResourceResolver,
     files: Arc<crate::execution::files::FileBroker>,
     documents: Arc<crate::document_cache::DocumentCache>,
+    audio: Arc<crate::system_audio::AudioService>,
     observer: Arc<dyn Observer>,
     verifier: Verifier,
     pub adapters: Arc<AdapterBridge>,
@@ -3130,6 +3133,14 @@ impl SageCore {
         let adapters = Arc::new(AdapterBridge::new(store.clone()));
         let files = Arc::new(crate::execution::files::FileBroker::default());
         let documents = Arc::new(crate::document_cache::DocumentCache::default());
+        let audio = Arc::new(crate::system_audio::AudioService::default());
+        let model = crate::model_configuration::ModelConfiguration::new(
+            store.clone(),
+            secret_store.clone(),
+            model,
+        )?;
+        let mut resolver = ResourceResolver::platform_default(config.data_dir.clone())?;
+        resolver.protect_paths(&config.protected_paths)?;
         broker.register(Arc::new(
             NativeExecutor::new(
                 config.recovery_dir.clone(),
@@ -3137,13 +3148,14 @@ impl SageCore {
                 files.clone(),
                 store.clone(),
             )
-            .with_document_cache(documents.clone()),
+            .with_document_cache(documents.clone())
+            .with_audio(audio.clone())
+            .with_models(model.clone())
+            .with_schedule_resolver(resolver.clone()),
         ));
         broker.register(Arc::new(BrowserExecutor(adapters.clone())));
         // Installing a binary cannot enable a domain. VM execution and signed
         // privileged handlers need independently qualified feature manifests.
-        let mut resolver = ResourceResolver::platform_default(config.data_dir.clone())?;
-        resolver.protect_paths(&config.protected_paths)?;
         let availability = ExecutorAvailability {
             browser_dom: false,
             accessibility: false,
@@ -3155,21 +3167,18 @@ impl SageCore {
         execution_timings.restore(store.load_execution_timings()?);
         let timing_persistence = crate::scheduling::TimingPersistence::new(store.clone());
         let peer_identity = crate::peer_identity::PeerIdentityVault::new(secret_store.clone());
-        let model = crate::model_configuration::ModelConfiguration::new(
-            store.clone(),
-            secret_store.clone(),
-            model,
-        )?;
         Ok(Arc::new(Self {
             config,
-            model,
+            model: model.clone(),
             secret_store,
-            store,
+            store: store.clone(),
             events: EventHub::default(),
             tasks: RwLock::new(tasks),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
             control_changed: Notify::new(),
+            global_stop_generation: std::sync::atomic::AtomicU64::new(0),
+            global_stop_in_progress: std::sync::atomic::AtomicBool::new(false),
             runtime,
             policy: PolicyEngine,
             capabilities,
@@ -3179,7 +3188,20 @@ impl SageCore {
             resolver,
             files,
             documents,
-            observer: Arc::new(PlatformObserver(adapters.clone())),
+            observer: Arc::new(crate::schedule_control::ScheduleObserver {
+                store: store.clone(),
+                inner: Arc::new(crate::model_control::ModelSettingsObserver {
+                    models: model.clone(),
+                    inner: Arc::new(crate::conversation_control::ConversationObserver {
+                        store: store.clone(),
+                        inner: Arc::new(crate::system_audio::AudioObserver {
+                            audio: audio.clone(),
+                            inner: Arc::new(PlatformObserver(adapters.clone())),
+                        }),
+                    }),
+                }),
+            }),
+            audio,
             verifier: Verifier,
             adapters,
             submission_lock: Mutex::new(()),
@@ -4567,6 +4589,8 @@ impl SageCore {
     }
 
     async fn submit_run(self: &Arc<Self>, submission: RunSubmission) -> CoreResult<Uuid> {
+        let stop_generation = self.global_stop_generation.load(std::sync::atomic::Ordering::Acquire);
+        self.check_global_stop(stop_generation)?;
         let RunSubmission {
             request,
             conversation_id,
@@ -4587,6 +4611,7 @@ impl SageCore {
         };
         self.unlock_storage().await?;
         let _submission = self.submission_lock.lock().await;
+        self.check_global_stop(stop_generation)?;
         if (model_check_revision.is_some() || folder_check)
             && let Some(command) = &command
             && self.store.setup_submission_cancelled(command)?
@@ -4743,6 +4768,8 @@ impl SageCore {
         task.message_id = Some(Uuid::new_v4());
         task.background = background_expiry.is_some();
         if let Some((previous, _)) = &continuation {
+            task.reviewed_skill_bindings = previous.reviewed_skill_bindings.clone();
+            self.store.validate_skill_bindings(&task.reviewed_skill_bindings)?;
             task.continuation_of = Some(previous.id);
             task.control_scope_id = Some(previous.control_scope());
             // Copy evidence, never old actions, approvals or capabilities. The
@@ -4792,6 +4819,8 @@ impl SageCore {
             })
             .map_err(CoreError::InvalidAction)?;
         } else if let Some(graph) = graph {
+            task.reviewed_skill_bindings = crate::skills::graph_bindings(&graph)?;
+            self.store.validate_skill_bindings(&task.reviewed_skill_bindings)?;
             let graph = if procedure.is_some() {
                 // Procedure action IDs and node bindings are compiled against
                 // this exact fresh task. Generic skill instantiation clears
@@ -4912,6 +4941,7 @@ impl SageCore {
             .map_or((None, None), |(sender, receiver)| {
                 (Some(sender), Some(receiver))
             });
+        self.check_global_stop(stop_generation)?;
         let lease = if let Some((previous, owner)) = &continuation {
             self.runtime.continue_run(previous.id, owner, task_id)?
         } else {
@@ -4920,6 +4950,7 @@ impl SageCore {
         // Acquire the cache before the durable acceptance: once commit succeeds
         // there is no await at which its execution owner could be dropped.
         let mut tasks = self.tasks.write().await;
+        self.check_global_stop(stop_generation)?;
         let continued = if let Some((mut previous, _)) = continuation {
             let event =
                 self.store
@@ -4984,6 +5015,9 @@ impl SageCore {
             return self.stop_task(task_id).await;
         }
         if status == TaskStatus::Running {
+            if self.global_stop_in_progress.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(CoreError::Cancelled);
+            }
             let store = self.store.clone();
             crate::execution::io::bounded_read(move |_| {
                 if let Some((checkpoint, _)) = store.load_task_checkpoint(task_id)?
@@ -5244,6 +5278,78 @@ impl SageCore {
         held
     }
 
+    fn check_global_stop(&self, generation: u64) -> CoreResult<()> {
+        if self
+            .global_stop_in_progress
+            .load(std::sync::atomic::Ordering::Acquire)
+            || generation
+                != self
+                    .global_stop_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Immediate cancellation is independent of storage, the task cache and
+    /// ordinary command queues. A saturated queue leaves admission closed until
+    /// the same control is retried and its durable stop has been confirmed.
+    pub(crate) fn signal_stop_all(&self) {
+        self.global_stop_in_progress
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.global_stop_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        for task_id in self.runtime.stop_all() {
+            self.signal_stop(task_id);
+        }
+        self.control_changed.notify_waiters();
+    }
+
+    pub async fn stop_all_tasks(&self) -> CoreResult<()> {
+        self.signal_stop_all();
+        // Match scheduler -> submission lock order, then fence submissions
+        // which were still preparing when the immediate signal was received.
+        let _scheduler = self.scheduler_lane.lock().await;
+        let _submission = self.submission_lock.lock().await;
+        self.signal_stop_all();
+        let tasks = self
+            .tasks
+            .read()
+            .await
+            .values()
+            .filter(|task| task.status.is_active())
+            .map(|task| (task.id, task.control_scope()))
+            .collect::<Vec<_>>();
+        let affected = tasks.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+        for id in &affected {
+            self.signal_stop(*id);
+            self.capabilities.revoke_task(*id).await;
+        }
+        self.pending_approvals
+            .lock()
+            .await
+            .retain(|_, pending| !affected.contains(&pending.task_id));
+        self.pending_questions
+            .lock()
+            .await
+            .retain(|_, pending| !affected.contains(&pending.task_id));
+        self.store
+            .stop_control_scopes(&tasks.iter().map(|(_, scope)| *scope).collect())?;
+        let mut failure = None;
+        for (id, _) in tasks {
+            if let Err(error) = self.persist_stopped_run(id).await {
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.global_stop_in_progress
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     async fn stop_task(&self, task_id: Uuid) -> CoreResult<()> {
         self.signal_stop(task_id);
         let requested = self.get_task(task_id).await?;
@@ -5498,7 +5604,39 @@ impl SageCore {
             && initial.tool_results.is_empty()
             && let Some(answer) = crate::direct_answers::answer(&initial.request)
         {
-            return self.finish_answer(task_id, answer).await;
+            // This answer was computed by the bounded local grammar, not a
+            // model's unexecuted imperative. "Show the current date" requires
+            // no UI action and must not trip the model completion guard.
+            return self
+                .finalize_task(task_id, crate::finalization::Finish::Answer(answer))
+                .await
+                .map(|_| ());
+        }
+        if !initial.is_setup_check()
+            && initial.model_connection_check.is_none()
+            && !initial.workflow_run
+            && initial.continuation_of.is_none()
+            && initial.actions.is_empty()
+            && initial.tool_results.is_empty()
+            && crate::application_context::requests_current_application(&initial.request)
+        {
+            if initial.background || initial.recovery_attempt || initial.reference_captured {
+                return Err(CoreError::PermissionRequired(
+                    "Submit a fresh foreground request to identify the current application".into(),
+                ));
+            }
+            self.update_task(task_id, |task| {
+                task.reference_captured = true;
+                task.touch();
+                Ok(())
+            }).await?;
+            let observation = self.adapters.request(
+                "native", crate::application_context::OPERATION, json!({}),
+            ).await?;
+            let current = crate::application_context::ApplicationContext::from_observation(
+                observation, chrono::Utc::now().timestamp_millis(),
+            )?;
+            return self.finish_answer(task_id, current.answer()).await;
         }
         let mut repairs = 0;
         loop {
@@ -5593,6 +5731,17 @@ impl SageCore {
                 // scheduler before asking the planner for another turn.
                 if workflow && !current.ready_actions().is_empty() {
                     continue;
+                }
+                if current.is_complete()
+                    && let Some(selection) = current.tool_results.iter().rev().find(|result| {
+                        matches!(result.tool.as_str(),"select_model_connection"|"create_schedule")
+                            && result.verdict == crate::contracts::Verdict::Confirmed
+                    })
+                {
+                    return self
+                        .finalize_task(task_id, crate::finalization::Finish::Answer(selection.summary.clone()))
+                        .await
+                        .map(|_| ());
                 }
             }
             self.set_task_status(task_id, TaskStatus::Planning, "Preparing the next response")
@@ -5768,6 +5917,7 @@ impl SageCore {
             }
             let context = TurnContext {
                 planning,
+                previous_calls: crate::model::previous_tool_calls(&task)?,
                 results: task
                     .tool_results
                     .iter()
@@ -5818,6 +5968,63 @@ impl SageCore {
                     return Err(crate::model_configuration::model_changed());
                 }
             }
+            let turn = match turn {
+                ModelTurn::Skills(plan) if task.model_connection_check.is_none() => {
+                    let graph = self.store.expand_skill_plan(&plan, task_id)?;
+                    if plan.preview {
+                        let preview = crate::skills::preview_graph(&graph, task_id)?;
+                        return self
+                            .finalize_task(
+                                task_id,
+                                crate::finalization::Finish::Answer(format!(
+                                    "Preview — no actions have run.\n\n{preview}"
+                                )),
+                            )
+                            .await
+                            .map(|_| ());
+                    }
+                    for node in &graph.nodes {
+                        self.enforce_interaction_mode(&node.proposal.action)?;
+                    }
+                    ModelTurn::Actions(graph)
+                }
+                ModelTurn::SkillDraft(request) if task.model_connection_check.is_none() => {
+                    if self.interaction_mode() == crate::interaction_mode::InteractionMode::Guide {
+                        return Err(CoreError::PolicyDenied(
+                            "Guide mode cannot save skill drafts".into(),
+                        ));
+                    }
+                    let source = self.get_task(request.source_task_id).await?;
+                    if source.conversation_id != task.conversation_id
+                        || task.conversation_id.is_none()
+                        || !self.store.skill_source_visible(
+                            source.id,
+                            task.conversation_id.expect("checked conversation"),
+                        )?
+                    {
+                        return Err(CoreError::PermissionRequired(
+                            "Use a verified source task from this conversation".into(),
+                        ));
+                    }
+                    let draft = self.store.draft_parameterized_skill(&source, request)?;
+                    self.store.append_audit(
+                        Some(task_id),
+                        None,
+                        "skill_draft_created",
+                        &json!({"skill_id":draft.id,"source_task_id":source.id}),
+                    )?;
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(
+                        format!("Saved ‘{}’ as a draft. Review its steps and parameters in Settings → Skills before enabling it.", draft.name)
+                    )).await.map(|_| ());
+                }
+                ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => {
+                    return Err(CoreError::Model(
+                        "A model connection check cannot use skills".into(),
+                    ));
+                }
+                turn => turn,
+            };
+            let turn = crate::model::guard_named_application_plan(&task.request, turn);
             match turn {
                 ModelTurn::Answer(answer) if task.model_connection_check.is_some() => {
                     return self
@@ -5828,6 +6035,7 @@ impl SageCore {
                     return Err(CoreError::Model("The connection check returned tool actions instead of the requested answer. No tool was executed.".into()));
                 }
                 ModelTurn::Answer(answer) => return self.finish_answer(task_id, answer).await,
+                ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => unreachable!("skill turns were compiled above"),
                 ModelTurn::Actions(graph) => {
                     let count = graph.nodes.len();
                     if task.actions.len().saturating_add(count) > contract.max_steps as usize {
@@ -5838,6 +6046,11 @@ impl SageCore {
                         return Ok(());
                     }
                     self.update_task(task_id, |task| {
+                        for (id, digest) in crate::skills::graph_bindings(&graph)? {
+                            if task.reviewed_skill_bindings.insert(id, digest.clone()).is_some_and(|old| old != digest) {
+                                return Err(CoreError::ApprovalRejected("A skill changed during this task".into()));
+                            }
+                        }
                         task.append_plan(graph).map_err(CoreError::InvalidAction)
                     })
                     .await?;
@@ -6337,6 +6550,18 @@ impl SageCore {
         }
         let availability = self.current_availability().await;
         self.compiler.compile(proposal.clone(), &availability)?;
+        if matches!(proposal.action, Action::CreateSchedule { .. }) {
+            proposal = crate::schedule_control::prepare_async(self.resolver.clone(), proposal, task.created_at).await?;
+        }
+        if crate::model_control::is_control(&proposal.action) {
+            crate::model_control::prepare(&self.model, &mut proposal)?;
+        }
+        if crate::conversation_control::is_control(&proposal.action) {
+            self.store.prepare_conversation_control(&mut proposal)?;
+        }
+        if matches!(proposal.action, Action::ChangeSetting { .. }) {
+            self.audio.prepare(&mut proposal).await?;
+        }
         if proposal.action.domain() == crate::domain::ExecutionDomain::Browser
             && !matches!(proposal.action, Action::OpenBrowserTab { .. })
         {
@@ -6351,6 +6576,7 @@ impl SageCore {
                 Action::SetBrowserControl { .. }
                     | Action::InspectBrowserPage {}
                     | Action::SearchBrowserPage { .. }
+                    | Action::FindBrowserText { .. }
                     | Action::FillBrowserField { .. }
                     | Action::SelectBrowserOption { .. }
                     | Action::FollowBrowserLink { .. }
@@ -6558,6 +6784,25 @@ impl SageCore {
             proposal
                 .metadata
                 .insert("browser_open_session".into(), browser_session);
+        } else if let Action::CloseApplication { application } = &proposal.action {
+            let target = self.prepared_application(application).await?;
+            let session = self.adapters.session_id("native").await.ok_or_else(||
+                CoreError::ExecutorUnavailable("Native adapter is unavailable".into()))?;
+            let response = self.adapters.request_in_session("native", &session,
+                "prepare_application_close", json!({"application_target":target})).await?;
+            let observed: crate::application_target::ApplicationTarget =
+                serde_json::from_value(response["application_target"].clone())?;
+            let anchor: crate::application_target::ApplicationCloseAnchor =
+                serde_json::from_value(response["anchor"].clone())?;
+            anchor.validate()?;
+            if observed != target || response["observed_process_id"].as_u64() != Some(u64::from(anchor.process_id)) {
+                return Err(CoreError::VerificationFailed("Application changed during close preparation".into()));
+            }
+            proposal.action = Action::CloseApplication { application:target.identifier.clone() };
+            proposal.target_resource = target.identifier.clone();
+            proposal.metadata.insert("application_target".into(), serde_json::to_string(&target)?);
+            proposal.metadata.insert("application_close_anchor".into(), serde_json::to_string(&anchor)?);
+            proposal.metadata.insert("application_close_session".into(), session);
         } else if let Action::OpenApplication { application }
         | Action::InspectApplication { application } = &proposal.action
         {
@@ -6594,6 +6839,10 @@ impl SageCore {
         } else if matches!(proposal.action, Action::SetApplicationControl { .. }) {
             self.prepare_application_control(&mut proposal, None)
                 .await?;
+        } else if matches!(proposal.action, Action::EditApplication { .. }) {
+            self.prepare_application_edit(&mut proposal, None).await?;
+        } else if matches!(proposal.action, Action::ControlApplicationWindow { .. }) {
+            self.prepare_application_window(&mut proposal, None).await?;
         } else if matches!(proposal.action, Action::TypeText { .. }) {
             self.prepare_application_text_entry(&mut proposal, None)
                 .await?;
@@ -6690,6 +6939,11 @@ impl SageCore {
         // must be checked again before issuing a new single-use grant.
         self.wait_until_runnable(task_id).await?;
         let _effect_lease = self.effect_ownership.acquire_action(&prepared).await?;
+        // Keep creation, fresh observation and its saved verification ahead of
+        // any firing or native schedule-management operation.
+        let _schedule_creation = if matches!(proposal.action, Action::CreateSchedule { .. }) {
+            Some(self.scheduler_lane.lock().await)
+        } else { None };
         self.wait_until_runnable(task_id).await?;
         contract.validate(task_id)?;
         self.validate_routine_binding(&task)?;
@@ -6769,8 +7023,22 @@ impl SageCore {
             if !matches!(refreshed.action, Action::NavigateUrl { .. }) {
                 refreshed.target_resource = current.origin;
             }
+        } else if matches!(refreshed.action, Action::CreateSchedule { .. }) {
+            refreshed = crate::schedule_control::prepare_async(self.resolver.clone(), refreshed, task.created_at).await?;
+        } else if crate::model_control::is_control(&refreshed.action) {
+            crate::model_control::prepare(&self.model, &mut refreshed)?;
+        } else if crate::conversation_control::is_control(&refreshed.action) {
+            self.store.prepare_conversation_control(&mut refreshed)?;
+        } else if matches!(refreshed.action, Action::ChangeSetting { .. }) {
+            self.audio.refresh(&proposal).await?;
         } else if matches!(refreshed.action, Action::SetApplicationControl { .. }) {
             self.prepare_application_control(&mut refreshed, Some(&proposal))
+                .await?;
+        } else if matches!(refreshed.action, Action::EditApplication { .. }) {
+            self.prepare_application_edit(&mut refreshed, Some(&proposal))
+                .await?;
+        } else if matches!(refreshed.action, Action::ControlApplicationWindow { .. }) {
+            self.prepare_application_window(&mut refreshed, Some(&proposal))
                 .await?;
         } else if matches!(refreshed.action, Action::TypeText { .. }) {
             self.prepare_application_text_entry(&mut refreshed, Some(&proposal))
@@ -6871,6 +7139,7 @@ impl SageCore {
     }
 
     fn validate_routine_binding(&self, task: &Task) -> CoreResult<()> {
+        self.store.validate_skill_bindings(&task.reviewed_skill_bindings)?;
         if let Some(expected) = &task.compiled_routine
             && self
                 .store
@@ -8005,6 +8274,15 @@ impl SageCore {
                 value["enabled"] = json!(skill.is_reviewed() && !source_paused);
                 value["review_digest_candidate"] = json!(skill.digest()?);
                 value["preview"] = json!(skill.preview()?);
+                value["parameters"] = json!(crate::skills::parameter_view(skill));
+                let candidates = crate::skills::parameter_candidates(skill)?;
+                let editable = skill.template.as_ref().is_none_or(|template| {
+                    template.bindings.iter().all(|binding| candidates.iter().any(|candidate| candidate.matches(binding)))
+                });
+                value["parameter_candidates"] = json!(candidates);
+                value["parameter_editing_complete"] = json!(editable);
+                value["skill_revision"] = json!(skill.template.as_ref().map(|template| template.revision).unwrap_or(1));
+                value["parent_skill_id"] = json!(skill.template.as_ref().and_then(|template| template.parent.as_ref()).map(|parent| parent.id));
                 Ok(value)
             })
             .collect::<CoreResult<Vec<_>>>()?;
@@ -8539,6 +8817,226 @@ impl SageCore {
         }) {
             return Err(CoreError::ApprovalRejected(
                 "The signed app or native control changed while awaiting approval".into(),
+            ));
+        }
+        proposal.metadata.extend(metadata);
+        Ok(())
+    }
+
+    async fn prepare_application_window(
+        &self,
+        proposal: &mut crate::domain::ActionProposal,
+        previous: Option<&crate::domain::ActionProposal>,
+    ) -> CoreResult<()> {
+        let Action::ControlApplicationWindow {
+            application,
+            operation,
+            window_title,
+        } = &proposal.action
+        else {
+            return Err(CoreError::InvalidAction("Not a window operation".into()));
+        };
+        let (operation, window_title) = (*operation, window_title.clone());
+        if !self
+            .adapters
+            .supports_feature("native", "application_window_control_v1")
+            .await
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "Native window control is unavailable".into(),
+            ));
+        }
+        let session = self.adapters.session_id("native").await.ok_or_else(|| {
+            CoreError::ExecutorUnavailable("Native client is disconnected".into())
+        })?;
+        let requires_foreground = previous
+            .map(|previous| {
+                previous
+                    .metadata
+                    .get("application_window_scope")
+                    .map(String::as_str)
+                    == Some("current")
+            })
+            .unwrap_or(application.is_none());
+        let target = if let Some(previous) = previous {
+            if previous.metadata.get("application_window_session") != Some(&session) {
+                return Err(CoreError::ApprovalRejected(
+                    "Native window session changed".into(),
+                ));
+            }
+            crate::application_target::ApplicationTarget::from_proposal(previous)?
+        } else if let Some(application) = application {
+            self.prepared_application(application).await?
+        } else {
+            let value = self
+                .adapters
+                .request_in_session(
+                    "native",
+                    &session,
+                    "foreground_application_identity",
+                    json!({}),
+                )
+                .await?;
+            serde_json::from_value(value["application_target"].clone())?
+        };
+        target.validate()?;
+        let prior = previous
+            .map(crate::application_window::WindowAnchor::from_proposal)
+            .transpose()?;
+        let response=self.adapters.request_in_session("native",&session,if previous.is_some(){"refresh_application_window"}else{"prepare_application_window"},
+            json!({"application_target":target,"operation":operation,"window_title":window_title,"requires_foreground":requires_foreground,"anchor":prior})).await?;
+        let observed: crate::application_target::ApplicationTarget =
+            serde_json::from_value(response["application_target"].clone())?;
+        let anchor: crate::application_window::WindowAnchor =
+            serde_json::from_value(response["anchor"].clone())?;
+        anchor.validate()?;
+        if observed != target
+            || anchor.operation != operation
+            || anchor.requires_foreground != requires_foreground
+            || window_title
+                .as_ref()
+                .is_some_and(|title| title != &anchor.window_title)
+            || response["observed_process_id"].as_u64() != Some(u64::from(anchor.process_id))
+            || prior.as_ref().is_some_and(|prior| prior != &anchor)
+        {
+            return Err(CoreError::ApprovalRejected(
+                "The prepared window or native process changed".into(),
+            ));
+        }
+        proposal.action = Action::ControlApplicationWindow {
+            application: Some(target.identifier.clone()),
+            operation,
+            window_title,
+        };
+        proposal.target_resource = target.identifier.clone();
+        let metadata = BTreeMap::from([
+            ("application_target".into(), serde_json::to_string(&target)?),
+            (
+                "application_window_anchor".into(),
+                serde_json::to_string(&anchor)?,
+            ),
+            ("application_window_session".into(), session),
+            (
+                "application_window_scope".into(),
+                if requires_foreground {
+                    "current".into()
+                } else {
+                    "named".into()
+                },
+            ),
+        ]);
+        if previous.is_some_and(|previous| {
+            metadata
+                .iter()
+                .any(|(key, value)| previous.metadata.get(key) != Some(value))
+        }) {
+            return Err(CoreError::ApprovalRejected(
+                "The approved window binding changed".into(),
+            ));
+        }
+        proposal.metadata.extend(metadata);
+        Ok(())
+    }
+
+    async fn prepare_application_edit(
+        &self,
+        proposal: &mut crate::domain::ActionProposal,
+        previous: Option<&crate::domain::ActionProposal>,
+    ) -> CoreResult<()> {
+        let Action::EditApplication {
+            application,
+            operation,
+        } = &proposal.action
+        else {
+            return Err(CoreError::InvalidAction(
+                "Not a native editing operation".into(),
+            ));
+        };
+        let operation = *operation;
+        if !self
+            .adapters
+            .supports_feature("native", "application_editing_v1")
+            .await
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native client does not support standard editing".into(),
+            ));
+        }
+        let session = self.adapters.session_id("native").await.ok_or_else(|| {
+            CoreError::ExecutorUnavailable("The native client is disconnected".into())
+        })?;
+        let target = if let Some(previous) = previous {
+            if previous.metadata.get("application_edit_session") != Some(&session) {
+                return Err(CoreError::ApprovalRejected(
+                    "Native editing session changed while awaiting approval".into(),
+                ));
+            }
+            crate::application_target::ApplicationTarget::from_proposal(previous)?
+        } else if let Some(application) = application {
+            self.prepared_application(application).await?
+        } else {
+            let value = self
+                .adapters
+                .request_in_session(
+                    "native",
+                    &session,
+                    "foreground_application_identity",
+                    json!({}),
+                )
+                .await?;
+            serde_json::from_value(value["application_target"].clone())?
+        };
+        target.validate()?;
+        let prior = previous
+            .map(crate::application_edit::EditingAnchor::from_proposal)
+            .transpose()?;
+        let response = self
+            .adapters
+            .request_in_session(
+                "native",
+                &session,
+                if previous.is_some() {
+                    "refresh_application_edit"
+                } else {
+                    "prepare_application_edit"
+                },
+                json!({"application_target":target,"operation":operation,"anchor":prior}),
+            )
+            .await?;
+        let observed: crate::application_target::ApplicationTarget =
+            serde_json::from_value(response["application_target"].clone())?;
+        let anchor: crate::application_edit::EditingAnchor =
+            serde_json::from_value(response["anchor"].clone())?;
+        anchor.validate()?;
+        if observed != target
+            || anchor.operation != operation
+            || response["observed_process_id"].as_u64() != Some(u64::from(anchor.process_id))
+            || prior.as_ref().is_some_and(|prior| prior != &anchor)
+        {
+            return Err(CoreError::ApprovalRejected(
+                "The editing target or prepared state changed".into(),
+            ));
+        }
+        proposal.action = Action::EditApplication {
+            application: Some(target.identifier.clone()),
+            operation,
+        };
+        proposal.target_resource = target.identifier.clone();
+        let metadata = BTreeMap::from([
+            ("application_target".into(), serde_json::to_string(&target)?),
+            (
+                "application_edit_anchor".into(),
+                serde_json::to_string(&anchor)?,
+            ),
+            ("application_edit_session".into(), session),
+        ]);
+        if previous.is_some_and(|previous| {
+            metadata
+                .iter()
+                .any(|(key, value)| previous.metadata.get(key) != Some(value))
+        }) {
+            return Err(CoreError::ApprovalRejected(
+                "The native edit changed while awaiting approval".into(),
             ));
         }
         proposal.metadata.extend(metadata);
@@ -10212,6 +10710,8 @@ impl SageCore {
             "configure_learning"
                 | "review_routine"
                 | "review_skill"
+                | "parameterize_skill"
+                | "delete_skill"
                 | "forget_routine"
                 | "synthesize_skill"
                 | "save_workflow"
@@ -10220,6 +10720,11 @@ impl SageCore {
         } else {
             None
         };
+        if command.operation == "delete_skill" {
+            let skill_id = Uuid::parse_str(&command.id).map_err(|_| CoreError::InvalidAction("Invalid skill ID".into()))?;
+            let active = self.tasks.read().await.values().filter(|task| task.status.is_active() && task.reviewed_skill_bindings.contains_key(&skill_id)).map(|task| task.id).collect::<Vec<_>>();
+            for task_id in active { self.stop_task(task_id).await?; }
+        }
         if let Some(disable) = disable_learning {
             self.store
                 .save_setting("routine_learning.enabled", &!disable)?;
@@ -10322,12 +10827,57 @@ impl SageCore {
                 self.store
                     .capture_skill(&self.get_task(id()?).await?, &command.name)?;
             }
-            "run_skill" => {
+            "parameterize_skill" => {
+                let request = serde_json::from_str::<crate::skills::ParameterizeRequest>(&command.json)?;
+                self.store.parameterize_skill(id()?, request)?;
+            }
+            "run_skill" | "preview_skill" => {
                 let skill = self
                     .store
                     .skill(id()?)?
                     .filter(|s| s.is_reviewed())
                     .ok_or_else(|| CoreError::InvalidAction("Skill unavailable".into()))?;
+                #[derive(serde::Deserialize, Default)]
+                #[serde(deny_unknown_fields)]
+                struct Inputs {
+                    #[serde(default)]
+                    arguments: BTreeMap<String, serde_json::Value>,
+                    #[serde(default)]
+                    digest: Option<String>,
+                    #[serde(default)]
+                    request_id: Option<Uuid>,
+                }
+                let inputs: Inputs = if command.json.is_empty() {
+                    Inputs::default()
+                } else {
+                    serde_json::from_str(&command.json)?
+                };
+                let digest = skill.digest()?;
+                if inputs
+                    .digest
+                    .as_ref()
+                    .is_some_and(|expected| *expected != digest)
+                {
+                    return Err(CoreError::ApprovalRejected(
+                        "Skill changed since its input form was opened".into(),
+                    ));
+                }
+                let call = crate::skills::SkillCall {
+                    id: skill.id,
+                    digest,
+                    arguments: inputs.arguments,
+                };
+                let preview_task = Uuid::new_v4();
+                let graph = self.store.instantiate_skill(&call, preview_task)?;
+                if command.operation == "preview_skill" {
+                    use sha2::{Digest, Sha256};
+                    let mut snapshot = self.workflow_snapshot()?;
+                    snapshot["skill_preview"] = json!({"id":skill.id,"digest":call.digest,
+                        "request_id":inputs.request_id,
+                        "arguments_digest":format!("{:x}",Sha256::digest(serde_json::to_vec(&call.arguments)?)),
+                        "text":crate::skills::preview_graph(&graph, preview_task)?});
+                    return Ok(snapshot);
+                }
                 let lineages = if skill.synthesized_from.is_empty() {
                     Vec::new()
                 } else {
@@ -10341,7 +10891,7 @@ impl SageCore {
                     request: format!("Run skill: {}", skill.name),
                     conversation_id: conversation,
                     task_id: None,
-                    graph: Some(skill.graph),
+                    graph: Some(graph),
                     procedure: None,
                     resources: Vec::new(),
                     authority: RunAuthority::Interactive { command: None },
@@ -10380,6 +10930,7 @@ impl SageCore {
                     .graph
                     .validate(skill.source_task_id)
                     .map_err(CoreError::InvalidAction)?;
+                crate::skills::validate_template(&skill)?;
                 for node in &skill.graph.nodes {
                     let mut proposal = self.resolver.prepare_proposal(&node.proposal)?;
                     crate::verification::bind_required_outcome(&mut proposal)?;
@@ -10468,6 +11019,11 @@ impl SageCore {
                 if let crate::workflows::Trigger::Once { at } = schedule.trigger {
                     schedule.next_run_at = at;
                 }
+                if let crate::workflows::Trigger::Weekly { weekdays, hour, minute } = &schedule.trigger {
+                    schedule.next_run_at = crate::workflows::next_weekly_occurrence(
+                        weekdays, *hour, *minute, schedule.next_run_at.max(Utc::now()) - chrono::Duration::milliseconds(1),
+                    )?;
+                }
                 let baseline = if self.store.folder_snapshot_needs_baseline(&schedule)? {
                     let path = match &schedule.trigger {
                         crate::workflows::Trigger::FolderChanged { path } => path.clone(),
@@ -10533,6 +11089,16 @@ impl SageCore {
             .supports_feature("native", "application_text_entry_v1")
             .await
             && permission;
+        availability.native_editing = self
+            .adapters
+            .supports_feature("native", "application_editing_v1")
+            .await
+            && permission;
+        availability.native_window_control = self
+            .adapters
+            .supports_feature("native", "application_window_control_v1")
+            .await
+            && permission;
         availability.native_activation = self
             .adapters
             .supports_feature("native", "application_activation_v1")
@@ -10559,6 +11125,8 @@ impl SageCore {
 
     async fn available_tools(&self) -> Vec<ToolDescriptor> {
         let availability = self.current_availability().await;
+        let close_available = availability.accessibility
+            && self.adapters.supports_feature("native", "application_close_v1").await;
         let interaction_mode = self.interaction_mode();
         default_tools()
             .into_iter()
@@ -10567,12 +11135,19 @@ impl SageCore {
                 "browser" if tool.name == "open_browser_tab" => availability.browser_tab_opening,
                 "browser" => availability.browser_dom,
                 "native" if tool.name == "open_application" => availability.accessibility,
+                "native" if tool.name == "close_application" => close_available,
                 "native" if tool.name == "inspect_application" => availability.native_inspection,
                 "native" if tool.name == "set_application_control" => {
                     availability.accessibility && availability.learned_application_control
                 }
                 "native" if tool.name == "type_text" => {
                     availability.accessibility && availability.native_text_entry
+                }
+                "native" if tool.name == "edit_application" => {
+                    availability.accessibility && availability.native_editing
+                }
+                "native" if tool.name == "control_application_window" => {
+                    availability.accessibility && availability.native_window_control
                 }
                 "native" if tool.name == "set_application_toggle" => {
                     availability.accessibility && availability.native_toggle
@@ -10608,7 +11183,9 @@ impl SageCore {
     }
 
     async fn resume_interrupted(self: &Arc<Self>, task_id: Uuid) -> CoreResult<()> {
+        let stop_generation = self.global_stop_generation.load(std::sync::atomic::Ordering::Acquire);
         let _submission = self.submission_lock.lock().await;
+        self.check_global_stop(stop_generation)?;
         if self.runtime.is_active(task_id) {
             return Err(CoreError::Busy(
                 "The previous execution is still stopping; wait before resuming".into(),
@@ -10650,6 +11227,7 @@ impl SageCore {
                 "This work has an Undo record. Check its result, then start a new request to continue from the current state.".into(),
             ));
         }
+        self.check_global_stop(stop_generation)?;
         let lease = self.runtime.begin_scoped(task_id, task.control_scope())?;
         lease.mark_accepted();
         if task.budget_exhausted || task.actions.len() >= 32 {
@@ -11084,6 +11662,7 @@ impl SageCore {
                 let ready = match &schedule.trigger {
                     Trigger::Once { at } => *at <= Utc::now(),
                     Trigger::Interval { .. } => true,
+                    Trigger::Weekly { .. } => true,
                     Trigger::FolderChanged { .. } => schedule.trigger_pending,
                     Trigger::Condition { condition } => {
                         let matches = match condition {
@@ -11394,6 +11973,251 @@ mod tests {
 
     use super::*;
 
+    struct SkillRuntimeFixture {
+        source: PathBuf,
+        destination: std::sync::Mutex<PathBuf>,
+        mode: std::sync::atomic::AtomicU8,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SkillRuntimeFixture {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: "skill-runtime-fixture".into(),
+                display_name: "Skill fixture".into(),
+                local: true,
+                roles: vec![crate::model::ModelRole::Reasoning],
+            }
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            Err(CoreError::Model(
+                "Fixture does not repair a denied request".into(),
+            ))
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            if !context.results.is_empty() {
+                return Ok(ModelTurn::Answer("Verified artifact is ready".into()));
+            }
+            let mode = self.mode.load(std::sync::atomic::Ordering::SeqCst);
+            if mode == 0 {
+                return Ok(proposal_turn(
+                    context.planning.task_id,
+                    Action::WriteFile {
+                        path: self.source.clone(),
+                        content: "Recorded contents".into(),
+                        overwrite: false,
+                    },
+                ));
+            }
+            let reference = |name: &str| -> serde_json::Value {
+                serde_json::from_str(
+                    &context
+                        .planning
+                        .untrusted_context
+                        .iter()
+                        .find(|item| item.source == name)
+                        .expect("required skill context")
+                        .content,
+                )
+                .unwrap()
+            };
+            let (kind, payload) = if mode == 1 {
+                let sources = reference("verified_skill_sources");
+                let source = &sources[0];
+                (
+                    "draft_skill",
+                    json!({
+                        "source_task_id":source["task_id"],"name":"Reusable fixture artifact","description":"Creates an artifact at the requested destination", "parent":null,
+                        "parameters":[{"name":"destination","description":"Output path","kind":"text","default":null},{"name":"contents","description":"Output text","kind":"text","default":null}],
+                        "bindings":[{"action_id":source["actions"][0]["action_id"],"pointer":"/path","parameter":"destination"},{"action_id":source["actions"][0]["action_id"],"pointer":"/content","parameter":"contents"}]
+                    }),
+                )
+            } else {
+                let catalog = reference("reviewed_skills");
+                let skill = &catalog[0];
+                (
+                    if mode == 2 {
+                        "preview_skills"
+                    } else {
+                        "run_skill"
+                    },
+                    json!({"id":skill["id"],"digest":skill["digest"],"arguments":{"destination":self.destination.lock().unwrap().clone(),"contents":"A different literal value 🧪"}}),
+                )
+            };
+            crate::model::parse_turn(&json!({"goal":"Reuse a verified workflow","answer":"","actions":[{"kind":kind,"payload":payload,"depends_on":[]}]}).to_string(),context.planning.task_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn model_driven_skills_capture_review_preview_and_execute_through_the_real_file_broker() {
+        let data = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let root = files.path().canonicalize().unwrap();
+        let source_path = root.join("recorded.txt");
+        let destination = root.join("new-artifact.txt");
+        let model = Arc::new(SkillRuntimeFixture {
+            source: source_path.clone(),
+            destination: std::sync::Mutex::new(destination.clone()),
+            mode: std::sync::atomic::AtomicU8::new(0),
+        });
+        let core = SageCore::new(CoreConfig::for_test(data.path()), model.clone()).unwrap();
+        let scopes = || {
+            vec![crate::contracts::ResourceScope {
+                root: root.clone(),
+                effects: BTreeSet::from([
+                    crate::contracts::Effect::Read,
+                    crate::contracts::Effect::Create,
+                ]),
+            }]
+        };
+        let source = core
+            .submit_scoped(
+                "Prepare the fixture artifact".into(),
+                None,
+                false,
+                None,
+                scopes(),
+            )
+            .await
+            .unwrap();
+        let source = completed(&core, source).await;
+        assert_eq!(
+            source.status,
+            TaskStatus::Succeeded,
+            "{:?}",
+            source.final_outcome
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source_path).unwrap(),
+            "Recorded contents"
+        );
+        let conversation = source.conversation_id;
+
+        model.mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let draft_task = core
+            .submit_scoped(
+                "Save the verified process with reusable inputs".into(),
+                conversation,
+                false,
+                None,
+                scopes(),
+            )
+            .await
+            .unwrap();
+        let drafted = completed(&core, draft_task).await;
+        assert_eq!(
+            drafted.status,
+            TaskStatus::Answered,
+            "{:?}",
+            drafted.final_outcome
+        );
+        let skill = core.store.skills().unwrap().pop().unwrap();
+        assert!(!skill.enabled && !skill.is_reviewed());
+        assert_eq!(skill.template.as_ref().unwrap().parameters.len(), 2);
+        core.workflow_command(sage_protocol::sage::ipc::v2::WorkflowCommand {
+            operation: "review_skill".into(),
+            id: skill.id.to_string(),
+            json: json!({"digest":skill.digest().unwrap()}).to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        model.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let preview_task = core
+            .submit_scoped(
+                "Preview the reusable artifact".into(),
+                conversation,
+                false,
+                None,
+                scopes(),
+            )
+            .await
+            .unwrap();
+        let preview = completed(&core, preview_task).await;
+        assert_eq!(
+            preview.status,
+            TaskStatus::Answered,
+            "{:?}",
+            preview.final_outcome
+        );
+        assert!(preview.actions.is_empty());
+        assert!(
+            preview
+                .final_outcome
+                .unwrap()
+                .contains("no actions have run")
+        );
+        assert!(!destination.exists());
+
+        model.mode.store(3, std::sync::atomic::Ordering::SeqCst);
+        let run = core
+            .submit_scoped(
+                "Use the reusable artifact".into(),
+                conversation,
+                false,
+                None,
+                scopes(),
+            )
+            .await
+            .unwrap();
+        let run = completed(&core, run).await;
+        assert_eq!(run.status, TaskStatus::Succeeded, "{:?}", run.final_outcome);
+        assert_eq!(
+            run.reviewed_skill_bindings.get(&skill.id),
+            Some(&skill.digest().unwrap())
+        );
+        assert_eq!(run.completed_count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "A different literal value 🧪"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source_path).unwrap(),
+            "Recorded contents"
+        );
+
+        // Reuse of the same reviewed skill in a fresh unscoped request must
+        // request current authority rather than inherit the source task grant.
+        let denied_path = root.join("denied-artifact.txt");
+        *model.destination.lock().unwrap() = denied_path.clone();
+        let denied = core
+            .submit_task("Use the reusable artifact with a new destination")
+            .await
+            .unwrap();
+        let approval = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(approval) = core
+                    .snapshot(true)
+                    .await
+                    .pending_approvals
+                    .into_iter()
+                    .find(|approval| approval.task_id == denied)
+                {
+                    break approval;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!denied_path.exists());
+        core.resolve_approval(
+            approval.approval_id,
+            denied,
+            approval.action_id,
+            &approval.digest,
+            ApprovalResolution::Denied,
+        )
+        .await
+        .unwrap();
+        assert_ne!(completed(&core, denied).await.status, TaskStatus::Succeeded);
+        assert!(!denied_path.exists());
+    }
+
     #[tokio::test]
     async fn echoed_action_request_is_finalized_as_a_clear_failure() {
         let data = tempdir().unwrap();
@@ -11520,6 +12344,7 @@ mod tests {
             ("What's today's date?", "Today is "),
             ("What time is it right now?", "UTC offset "),
             ("What's 27 times 14?", "The result is 378."),
+            ("Show the current date", "Today is "),
         ] {
             let task_id = core
                 .submit_scoped(request.into(), None, false, None, Vec::new())
@@ -11535,6 +12360,53 @@ mod tests {
                 "{request}: {:?}",
                 task.final_outcome
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn application_context_answers_require_fresh_negotiated_observations_without_model_or_effects() {
+        use sage_protocol::sage::ipc::v2 as wire;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for scenario in ["valid", "stale", "changed", "extra_content", "not_negotiated", "timeout"] {
+            let data = tempdir().unwrap();
+            let core = SageCore::new(CoreConfig::for_test(data.path()), Arc::new(UnconfiguredModelProvider)).unwrap();
+            let session = Uuid::new_v4().to_string();
+            let (requests, mut receiver) = tokio::sync::mpsc::channel::<wire::AdapterRequest>(4);
+            let features = if scenario == "not_negotiated" { vec![] } else { vec![crate::application_context::FEATURE.into()] };
+            core.adapters.register("native", &session, wire::ClientKind::Macos as i32,
+                crate::execution::bridge::AdapterEndpoint { requests, cancellations: None, terminate: tokio::sync::watch::channel(false).0 }, &features).await.unwrap();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let observed = seen.clone();
+            let worker_core = core.clone();
+            let worker_session = session.clone();
+            let worker = tokio::spawn(async move {
+                while let Some(request) = receiver.recv().await {
+                    observed.fetch_add(1,Ordering::SeqCst);
+                    assert_eq!(request.operation,crate::application_context::OPERATION);
+                    assert_eq!(request.json,"{}");
+                    assert!(request.grant.is_none() && request.application_target.is_none());
+                    assert!(request.expires_at_unix_ms <= chrono::Utc::now().timestamp_millis()+350);
+                    if scenario == "timeout" { continue; }
+                    let mut value = json!({"available":true,"application_name":"Unlisted Editor","application_identifier":"dev.example.edit",
+                        "process_id":42,"foreground_unchanged":scenario != "changed",
+                        "observed_at_unix_ms":chrono::Utc::now().timestamp_millis()-if scenario == "stale" {1_000} else {0}});
+                    if scenario == "extra_content" { value["selected_text"]=json!("Unexpected content"); }
+                    worker_core.adapters.complete(&worker_session,wire::AdapterResult {
+                        request_id:request.request_id, success:true, json:value.to_string(),
+                        effect_state:wire::AdapterEffectState::NotDispatched as i32,..Default::default()
+                    }).await.unwrap();
+                }
+            });
+            let id = core.submit_task("Which application is frontmost right now?").await.unwrap();
+            let task = timeout(Duration::from_secs(2),completed(&core,id)).await.unwrap();
+            assert!(task.actions.is_empty() && task.tool_results.is_empty());
+            assert!(task.reference_captured);
+            assert_eq!(task.status==TaskStatus::Answered,scenario=="valid","{scenario}: {task:?}");
+            assert_eq!(seen.load(Ordering::SeqCst),usize::from(scenario!="not_negotiated"));
+            if scenario=="valid" {
+                assert_eq!(task.final_outcome.as_deref(),Some("You are using Unlisted Editor (dev.example.edit)."));
+            }
+            worker.abort();
         }
     }
 
@@ -15345,6 +16217,7 @@ mod tests {
                     id: Uuid::new_v4(),
                     name: "Assemble current fixture inputs".into(),
                     skill_ids: vec![skill.id],
+                    skill_arguments: BTreeMap::new(),
                     enabled: true,
                 };
                 core.store.save_workflow(&workflow).unwrap();
@@ -15964,6 +16837,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "Shared preparation".into(),
             skill_ids: vec![draft.id],
+            skill_arguments: BTreeMap::new(),
             enabled: true,
         };
         core.store.save_workflow(&workflow).unwrap();
@@ -17769,6 +18643,613 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn browser_local_controls_run_through_approval_dispatch_and_fresh_verification() {
+        use sage_protocol::sage::ipc::v2 as wire;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for find in [false, true] {
+            for (valid_readback, stale_target) in [(true, false), (false, false), (true, true)] {
+                let data = tempdir().unwrap();
+                let core = SageCore::new(
+                    CoreConfig::for_test(data.path()),
+                    Arc::new(UnconfiguredModelProvider),
+                )
+                .unwrap();
+                let (requests, mut request_rx) = tokio::sync::mpsc::channel(8);
+                core.adapters
+                    .register(
+                        "browser",
+                        "browser-local-fixture",
+                        wire::ClientKind::Browser as i32,
+                        crate::execution::bridge::AdapterEndpoint {
+                            requests,
+                            cancellations: None,
+                            terminate: tokio::sync::watch::channel(false).0,
+                        },
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let executions = Arc::new(AtomicUsize::new(0));
+                let observations = Arc::new(AtomicUsize::new(0));
+                let worker_executions = executions.clone();
+                let worker_observations = observations.clone();
+                let worker_core = core.clone();
+                let worker = tokio::spawn(async move {
+                    let target = crate::browser_target::BrowserTarget {
+                        tab_id: 7,
+                        window_id: 4,
+                        frame_id: 0,
+                        document_id: "local-control-document".into(),
+                        navigation_generation: 1,
+                        origin: "https://example.com".into(),
+                        url: "https://example.com/settings".into(),
+                    };
+                    let mut bindings = 0;
+                    while let Some(request) = request_rx.recv().await {
+                        let payload: serde_json::Value =
+                            serde_json::from_str(&request.json).unwrap();
+                        let value = match request.operation.as_str() {
+                            "binding" => {
+                                bindings += 1;
+                                let mut current = target.clone();
+                                if stale_target && bindings > 1 {
+                                    current.document_id = "replacement-document".into();
+                                }
+                                serde_json::to_value(current).unwrap()
+                            }
+                            "prepare_tab_control" => {
+                                assert!(!find);
+                                assert_eq!(payload["operation"], "zoom_in");
+                                json!({"browser_target":target,"state":{"kind":"zoom","factor":1.0,"default_factor":1.0}})
+                            }
+                            "execute" => {
+                                assert_eq!(
+                                    payload["action"]["type"],
+                                    if find {
+                                        "find_browser_text"
+                                    } else {
+                                        "browser_tab_control"
+                                    }
+                                );
+                                let grant = request.grant.as_ref().expect("one-use browser grant");
+                                assert_eq!(grant.worker_session, "browser-local-fixture");
+                                assert!(grant.operations.contains(&"observe".to_owned()));
+                                assert!(grant.operations.contains(&"control".to_owned()));
+                                assert_eq!(
+                                    request.browser_target.as_ref().unwrap().document_id,
+                                    target.document_id
+                                );
+                                worker_executions.fetch_add(1, Ordering::SeqCst);
+                                json!({"browser_target":target,"found":true})
+                            }
+                            "find_text_readback" => {
+                                assert!(find);
+                                assert_eq!(payload["query"], "billing details");
+                                worker_observations.fetch_add(1, Ordering::SeqCst);
+                                json!({"browser_target":target,"searched":true,"found":valid_readback})
+                            }
+                            "tab_control_readback" => {
+                                assert!(!find);
+                                worker_observations.fetch_add(1, Ordering::SeqCst);
+                                json!({"browser_target":target,"state":{"kind":"zoom","factor":if valid_readback { 1.1 } else { 0.5 },"default_factor":1.0}})
+                            }
+                            operation => panic!("unexpected operation: {operation}"),
+                        };
+                        worker_core
+                            .adapters
+                            .complete(
+                                "browser-local-fixture",
+                                wire::AdapterResult {
+                                    request_id: request.request_id,
+                                    success: true,
+                                    json: value.to_string(),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                });
+                let mut events = core.events().subscribe();
+                let task_id = core
+                    .submit_task(if find {
+                        "Find the word 'billing details' on this page."
+                    } else {
+                        "Zoom in on this page."
+                    })
+                    .await
+                    .unwrap();
+                let approval = timeout(Duration::from_secs(3), async {
+                    loop {
+                        let event = events.recv().await.unwrap();
+                        if let CoreEventKind::ApprovalRequested {
+                            approval_id,
+                            action_id,
+                            digest,
+                            ..
+                        } = event.kind
+                        {
+                            break (approval_id, action_id, digest);
+                        }
+                    }
+                })
+                .await
+                .expect("browser approval");
+                assert_eq!(executions.load(Ordering::SeqCst), 0);
+                core.resolve_approval(
+                    approval.0,
+                    task_id,
+                    approval.1,
+                    &approval.2,
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    },
+                )
+                .await
+                .unwrap();
+                let task = completed(&core, task_id).await;
+                worker.abort();
+                assert_eq!(
+                    executions.load(Ordering::SeqCst),
+                    usize::from(!stale_target),
+                    "{task:?}"
+                );
+                assert_eq!(
+                    observations.load(Ordering::SeqCst),
+                    usize::from(!stale_target),
+                    "{task:?}"
+                );
+                assert_eq!(
+                    task.status == TaskStatus::Succeeded,
+                    valid_readback && !stale_target,
+                    "{task:?}"
+                );
+                assert_eq!(
+                    task.completed_count(),
+                    usize::from(valid_readback && !stale_target)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_editing_binds_foreground_and_requires_approval_and_fresh_readback() {
+        use crate::application_edit::EditingOperation as Op;
+        use sage_protocol::sage::ipc::v2 as wire;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for operation in Op::ALL {
+            for (wrong_readback, changed_before) in [(false, false), (true, false), (false, true)] {
+                let data = tempdir().unwrap();
+                let core = SageCore::new(
+                    CoreConfig::for_test(data.path()),
+                    Arc::new(UnconfiguredModelProvider),
+                )
+                .unwrap();
+                let session = Uuid::new_v4().to_string();
+                let (requests, mut receiver) =
+                    tokio::sync::mpsc::channel::<wire::AdapterRequest>(8);
+                core.adapters
+                    .register(
+                        "native",
+                        &session,
+                        wire::ClientKind::Macos as i32,
+                        crate::execution::bridge::AdapterEndpoint {
+                            requests,
+                            cancellations: None,
+                            terminate: tokio::sync::watch::channel(false).0,
+                        },
+                        &[
+                            "application_editing_v1".into(),
+                            "native_readiness_v1".into(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let executions = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::new(AtomicUsize::new(0));
+                let worker_executions = executions.clone();
+                let worker_observed = observed.clone();
+                let worker_core = core.clone();
+                let worker_session = session.clone();
+                let target = crate::preparation::tests::target();
+                let target_id = target.identifier.clone();
+                let (anchor, readback) = crate::application_edit::tests::fixture(operation);
+                let worker = tokio::spawn(async move {
+                    while let Some(request) = receiver.recv().await {
+                        let payload: serde_json::Value =
+                            serde_json::from_str(&request.json).unwrap();
+                        let value = match request.operation.as_str() {
+                            "readiness" => json!({"accessibility_allowed":true}),
+                            "foreground_application_identity" => json!({}),
+                            "prepare_application_edit" => {
+                                assert_eq!(payload["operation"], json!(operation));
+                                json!({"anchor":anchor})
+                            }
+                            "refresh_application_edit" => {
+                                assert_eq!(
+                                    payload["anchor"],
+                                    serde_json::to_value(&anchor).unwrap()
+                                );
+                                let mut current = anchor.clone();
+                                if changed_before {
+                                    current.control_id = "e".repeat(64);
+                                }
+                                json!({"anchor":current})
+                            }
+                            "execute" => {
+                                assert_eq!(payload["action"]["type"], "edit_application");
+                                assert_eq!(payload["action"]["application"], target.identifier);
+                                assert_eq!(
+                                    payload["application_edit_anchor"],
+                                    serde_json::to_value(&anchor).unwrap()
+                                );
+                                let grant = request.grant.as_ref().unwrap();
+                                assert_eq!(grant.worker_session, worker_session);
+                                assert_eq!(
+                                    request.application_target.as_ref().unwrap().identifier,
+                                    target.identifier
+                                );
+                                worker_executions.fetch_add(1, Ordering::SeqCst);
+                                json!({"attempted":true,"binding_id":anchor.binding_id})
+                            }
+                            "observe_application_edit" => {
+                                worker_observed.fetch_add(1, Ordering::SeqCst);
+                                let mut current = readback.clone();
+                                if wrong_readback {
+                                    if operation == Op::Save {
+                                        current.document_edited = Some(true);
+                                    } else if matches!(operation, Op::Undo | Op::Redo) {
+                                        current = anchor.before.clone();
+                                    } else {
+                                        current.value_sha256 = Some("f".repeat(64));
+                                    }
+                                }
+                                json!({"binding_id":anchor.binding_id,"state":current})
+                            }
+                            other => panic!("Unexpected native editing operation: {other}"),
+                        };
+                        worker_core
+                            .adapters
+                            .complete(
+                                &worker_session,
+                                wire::AdapterResult {
+                                    request_id: request.request_id,
+                                    success: true,
+                                    json: value.to_string(),
+                                    application_target: Some(target.to_wire()),
+                                    observed_process_id: 42,
+                                    effect_state: if request.operation == "execute" {
+                                        wire::AdapterEffectState::Dispatched as i32
+                                    } else {
+                                        wire::AdapterEffectState::NotDispatched as i32
+                                    },
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                });
+                let request = match operation {
+                    Op::Copy => "Copy selected text.",
+                    Op::Paste => "Paste clipboard text.",
+                    Op::SelectAll => "Select all the text here.",
+                    Op::Undo => "Undo my last edit.",
+                    Op::Redo => "Redo my last edit.",
+                    Op::Save => "Save this document.",
+                };
+                let mut events = core.events().subscribe();
+                let started = std::time::Instant::now();
+                let id = core.submit_task(request).await.unwrap();
+                let approval = timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let CoreEventKind::ApprovalRequested {
+                            approval_id,
+                            action_id,
+                            digest,
+                            ..
+                        } = events.recv().await.unwrap().kind
+                        {
+                            break (approval_id, action_id, digest);
+                        }
+                    }
+                })
+                .await
+                .expect("native edit approval");
+                assert_eq!(executions.load(Ordering::SeqCst), 0);
+                let task = core.get_task(id).await.unwrap();
+                assert!(
+                    matches!(&task.actions[&approval.1].proposal.action,Action::EditApplication {application:Some(application),operation:current} if application == &target_id && *current == operation)
+                );
+                core.resolve_approval(
+                    approval.0,
+                    id,
+                    approval.1,
+                    &approval.2,
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    },
+                )
+                .await
+                .unwrap();
+                let task = completed(&core, id).await;
+                let elapsed = started.elapsed().as_micros();
+                worker.abort();
+                assert_eq!(
+                    executions.load(Ordering::SeqCst),
+                    usize::from(!changed_before),
+                    "{task:?}"
+                );
+                assert_eq!(
+                    observed.load(Ordering::SeqCst),
+                    usize::from(!changed_before),
+                    "{task:?}"
+                );
+                assert_eq!(
+                    task.status == TaskStatus::Succeeded,
+                    !wrong_readback && !changed_before,
+                    "{task:?}"
+                );
+                eprintln!(
+                    "native_editing_fixture operation={operation:?} wrong_readback={wrong_readback} changed_before={changed_before} elapsed_us={elapsed}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_window_requires_bound_approval_and_fresh_independent_readback() {
+        use crate::application_window::WindowOperation as Op;
+        use sage_protocol::sage::ipc::v2 as wire;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for operation in [Op::Minimize, Op::Restore] {
+            for (wrong_readback, changed_before) in [(false, false), (true, false), (false, true)] {
+                let data = tempdir().unwrap();
+                let core = SageCore::new(
+                    CoreConfig::for_test(data.path()),
+                    Arc::new(UnconfiguredModelProvider),
+                )
+                .unwrap();
+                let session = Uuid::new_v4().to_string();
+                let (requests, mut receiver) =
+                    tokio::sync::mpsc::channel::<wire::AdapterRequest>(8);
+                core.adapters
+                    .register(
+                        "native",
+                        &session,
+                        wire::ClientKind::Macos as i32,
+                        crate::execution::bridge::AdapterEndpoint {
+                            requests,
+                            cancellations: None,
+                            terminate: tokio::sync::watch::channel(false).0,
+                        },
+                        &[
+                            "application_window_control_v1".into(),
+                            "native_readiness_v1".into(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let executions = Arc::new(AtomicUsize::new(0));
+                let observations = Arc::new(AtomicUsize::new(0));
+                let worker_executions = executions.clone();
+                let worker_observations = observations.clone();
+                let worker_core = core.clone();
+                let worker_session = session.clone();
+                let target = crate::preparation::tests::target();
+                let target_id = target.identifier.clone();
+                let anchor = crate::application_window::tests::fixture(operation);
+                let worker = tokio::spawn(async move {
+                    while let Some(request) = receiver.recv().await {
+                        let payload: serde_json::Value =
+                            serde_json::from_str(&request.json).unwrap();
+                        let value = match request.operation.as_str() {
+                            "readiness" => json!({"accessibility_allowed": true}),
+                            "foreground_application_identity" => json!({}),
+                            "prepare_application_window" => {
+                                assert_eq!(payload["operation"], json!(operation));
+                                assert_eq!(payload["requires_foreground"], true);
+                                json!({"anchor": anchor})
+                            }
+                            "refresh_application_window" => {
+                                assert_eq!(payload["anchor"], json!(anchor));
+                                let mut current = anchor.clone();
+                                if changed_before {
+                                    current.window_id = "e".repeat(64);
+                                }
+                                json!({"anchor": current})
+                            }
+                            "execute" => {
+                                assert_eq!(payload["action"]["type"], "control_application_window");
+                                assert_eq!(payload["action"]["application"], target.identifier);
+                                assert_eq!(payload["application_window_anchor"], json!(anchor));
+                                assert_eq!(
+                                    request.grant.as_ref().unwrap().worker_session,
+                                    worker_session
+                                );
+                                assert_eq!(
+                                    request.application_target.as_ref().unwrap().identifier,
+                                    target.identifier
+                                );
+                                worker_executions.fetch_add(1, Ordering::SeqCst);
+                                json!({"attempted":true, "binding_id":anchor.binding_id, "window_id":anchor.window_id})
+                            }
+                            "observe_application_window" => {
+                                worker_observations.fetch_add(1, Ordering::SeqCst);
+                                json!({"binding_id":anchor.binding_id, "window_id":anchor.window_id,
+                                    "state":if wrong_readback {&anchor.before} else {&anchor.expected}})
+                            }
+                            other => panic!("Unexpected native window operation: {other}"),
+                        };
+                        worker_core
+                            .adapters
+                            .complete(
+                                &worker_session,
+                                wire::AdapterResult {
+                                    request_id: request.request_id,
+                                    success: true,
+                                    json: value.to_string(),
+                                    application_target: Some(target.to_wire()),
+                                    observed_process_id: 42,
+                                    effect_state: if request.operation == "execute" {
+                                        wire::AdapterEffectState::Dispatched as i32
+                                    } else {
+                                        wire::AdapterEffectState::NotDispatched as i32
+                                    },
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                });
+                let mut events = core.events().subscribe();
+                let started = std::time::Instant::now();
+                let id = core
+                    .submit_task(match operation {
+                        Op::Minimize => "Minimize this window.",
+                        Op::Restore => "Restore the minimized window.",
+                    })
+                    .await
+                    .unwrap();
+                let approval = timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let CoreEventKind::ApprovalRequested {
+                            approval_id,
+                            action_id,
+                            digest,
+                            ..
+                        } = events.recv().await.unwrap().kind
+                        {
+                            break (approval_id, action_id, digest);
+                        }
+                    }
+                })
+                .await
+                .expect("native window approval");
+                assert_eq!(executions.load(Ordering::SeqCst), 0);
+                let task = core.get_task(id).await.unwrap();
+                assert!(matches!(&task.actions[&approval.1].proposal.action,
+                    Action::ControlApplicationWindow {application:Some(application), operation:current, ..}
+                        if application == &target_id && *current == operation));
+                core.resolve_approval(
+                    approval.0,
+                    id,
+                    approval.1,
+                    &approval.2,
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    },
+                )
+                .await
+                .unwrap();
+                let task = completed(&core, id).await;
+                worker.abort();
+                assert_eq!(
+                    executions.load(Ordering::SeqCst),
+                    usize::from(!changed_before),
+                    "{task:?}"
+                );
+                assert_eq!(
+                    observations.load(Ordering::SeqCst),
+                    usize::from(!changed_before),
+                    "{task:?}"
+                );
+                assert_eq!(
+                    task.status == TaskStatus::Succeeded,
+                    !wrong_readback && !changed_before,
+                    "{task:?}"
+                );
+                eprintln!(
+                    "native_window_fixture operation={operation:?} wrong_readback={wrong_readback} changed_before={changed_before} elapsed_us={}",
+                    started.elapsed().as_micros()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn system_audio_requires_approval_and_fresh_independent_readback_without_a_model() {
+        use crate::system_audio::{AudioRequest as R, tests::FixtureBackend};
+        use std::sync::atomic::Ordering;
+        for (request, expected) in [
+            ("Increase system volume.", R::Delta(5.0)),
+            ("Decrease system volume.", R::Delta(-5.0)),
+            ("Mute the speakers.", R::Muted(true)),
+            ("Unmute system audio.", R::Muted(false)),
+            ("Set output volume to 37.5%.", R::Volume(37.5)),
+            ("Raise the volume by 12.5 percent.", R::Delta(12.5)),
+        ] {
+            for (wrong_readback, changed_before) in [(false, false), (true, false), (false, true)] {
+                let data = tempdir().unwrap();
+                let core = SageCore::new(
+                    CoreConfig::for_test(data.path()),
+                    Arc::new(UnconfiguredModelProvider),
+                )
+                .unwrap();
+                let backend = FixtureBackend::new();
+                if expected == R::Muted(false) {
+                    backend.state.lock().unwrap().mutes[0].value = true;
+                }
+                backend
+                    .ignore_writes
+                    .store(wrong_readback, Ordering::SeqCst);
+                core.audio.set_backend_for_test(backend.clone());
+                let mut events = core.events().subscribe();
+                let start = std::time::Instant::now();
+                let id = core.submit_task(request).await.unwrap();
+                let approval = timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let CoreEventKind::ApprovalRequested {
+                            approval_id,
+                            action_id,
+                            digest,
+                            ..
+                        } = events.recv().await.unwrap().kind
+                        {
+                            break (approval_id, action_id, digest);
+                        }
+                    }
+                })
+                .await
+                .expect("audio approval");
+                assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+                let task = core.get_task(id).await.unwrap();
+                assert_eq!(task.actions[&approval.1].proposal.action, expected.action());
+                if changed_before {
+                    backend.state.lock().unwrap().device_id = 43;
+                }
+                core.resolve_approval(
+                    approval.0,
+                    id,
+                    approval.1,
+                    &approval.2,
+                    ApprovalResolution::Approved {
+                        native_authentication_satisfied: false,
+                    },
+                )
+                .await
+                .unwrap();
+                let task = completed(&core, id).await;
+                assert_eq!(
+                    backend.writes.load(Ordering::SeqCst),
+                    usize::from(!changed_before),
+                    "{task:?}"
+                );
+                assert_eq!(
+                    task.status == TaskStatus::Succeeded,
+                    !wrong_readback && !changed_before,
+                    "{task:?}"
+                );
+                eprintln!(
+                    "system_audio_fixture request={expected:?} wrong_readback={wrong_readback} changed_before={changed_before} elapsed_us={}",
+                    start.elapsed().as_micros()
+                );
+            }
+        }
+    }
+
     struct BrowserActivationFixture;
 
     #[async_trait]
@@ -18423,6 +19904,672 @@ mod tests {
             result.tool_results[0].label.sensitivity,
             crate::contracts::Sensitivity::Private
         );
+    }
+
+    struct ConversationManagementProvider {
+        query: String,
+        title: String,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ConversationManagementProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            assert!(
+                context
+                    .planning
+                    .available_tools
+                    .iter()
+                    .any(|tool| tool.name == "search_conversations")
+            );
+            match context.results.last() {
+                None => Ok(proposal_turn(
+                    context.planning.task_id,
+                    Action::SearchConversations {
+                        query: self.query.clone(),
+                        archived: None,
+                        max_results: 10,
+                        cursor: None,
+                    },
+                )),
+                Some(result) if result.tool == "search_conversations" => {
+                    let page: crate::conversation_control::SearchPage =
+                        serde_json::from_value(result.output.clone())?;
+                    assert!(page.complete);
+                    assert_eq!(page.matches.len(), 1);
+                    let found = &page.matches[0];
+                    Ok(proposal_turn(
+                        context.planning.task_id,
+                        Action::UpdateConversation {
+                            id: found.conversation.id,
+                            expected_digest: found.digest.clone(),
+                            title: Some(self.title.clone()),
+                            pinned: Some(true),
+                            archived: None,
+                        },
+                    ))
+                }
+                Some(result) => {
+                    assert_eq!(result.tool, "update_conversation");
+                    assert_eq!(result.verdict, crate::contracts::Verdict::Confirmed);
+                    Ok(ModelTurn::Answer(format!(
+                        "The conversation is now titled {:?} and pinned.",
+                        result.output["conversation"]["title"].as_str().unwrap()
+                    )))
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_metadata_model_tools_use_exact_approvals_and_verified_store_results() {
+        for stale_review in [false, true] {
+            let data = tempdir().unwrap();
+            let core = SageCore::new(
+                CoreConfig::for_test(data.path()),
+                Arc::new(ConversationManagementProvider {
+                    query: "Old project discussion".into(),
+                    title: "Current project discussion".into(),
+                }),
+            )
+            .unwrap();
+            let target = core
+                .store
+                .ensure_conversation(None, "Old project discussion")
+                .unwrap();
+            let mut events = core.events().subscribe();
+            let task_id = core
+                .submit_task("Rename and pin my old project conversation")
+                .await
+                .unwrap();
+            let mut approvals = 0;
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if let CoreEventKind::ApprovalRequested {
+                        approval_id,
+                        action_id,
+                        digest,
+                        ..
+                    } = event.kind
+                    {
+                        approvals += 1;
+                        if approvals == 2 && stale_review {
+                            core.store
+                                .update_conversation(
+                                    target.id,
+                                    "Edited while review was open",
+                                    false,
+                                    false,
+                                )
+                                .unwrap();
+                        }
+                        core.resolve_approval(
+                            approval_id,
+                            task_id,
+                            action_id,
+                            &digest,
+                            ApprovalResolution::Approved {
+                                native_authentication_satisfied: false,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    if !core.get_task(task_id).await.unwrap().status.is_active() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("conversation metadata run did not settle");
+            let task = completed(&core, task_id).await;
+            assert_eq!(approvals, 2);
+            let state = core.store.conversation_state(target.id).unwrap();
+            if stale_review {
+                assert_eq!(task.status, TaskStatus::Partial, "{:?}", task.final_outcome);
+                assert_eq!(state.title, "Edited while review was open");
+                assert!(!state.pinned);
+                assert_eq!(task.completed_count(), 1);
+            } else {
+                assert_eq!(
+                    task.status,
+                    TaskStatus::Succeeded,
+                    "{:?}",
+                    task.final_outcome
+                );
+                assert_eq!(state.title, "Current project discussion");
+                assert!(state.pinned);
+                assert_eq!(task.completed_count(), 2);
+                assert!(
+                    core.snapshot(true)
+                        .await
+                        .knowledge
+                        .unwrap()
+                        .conversations
+                        .iter()
+                        .any(|conversation| conversation.id == target.id
+                            && conversation.pinned
+                            && conversation.title == state.title)
+                );
+            }
+        }
+    }
+
+    struct ModelSelectionProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ModelProvider for ModelSelectionProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match context.results.last() {
+                None => Ok(proposal_turn(
+                    context.planning.task_id,
+                    Action::InspectModelConnections {},
+                )),
+                Some(result) => {
+                    assert_eq!(result.tool, "inspect_model_connections");
+                    let settings: crate::model_control::ModelSettings =
+                        serde_json::from_value(result.output["settings"].clone())?;
+                    Ok(proposal_turn(
+                        context.planning.task_id,
+                        Action::SelectModelConnection {
+                            selection: crate::model_configuration::Selection::Disabled,
+                            expected_revision: settings.revision,
+                            expected_digest: settings.digest()?,
+                        },
+                    ))
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn model_selection_finishes_from_verified_settings_without_calling_another_model() {
+        for deny_selection in [false, true] {
+            let data = tempdir().unwrap();
+            let provider = Arc::new(ModelSelectionProvider {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let core = SageCore::new(CoreConfig::for_test(data.path()), provider.clone()).unwrap();
+            let mut events = core.events().subscribe();
+            let task_id = core
+                .submit_task("Disable model answers for future requests")
+                .await
+                .unwrap();
+            let mut approvals = 0;
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    if let CoreEventKind::ApprovalRequested {
+                        approval_id,
+                        action_id,
+                        digest,
+                        ..
+                    } = events.recv().await.unwrap().kind
+                    {
+                        approvals += 1;
+                        core.resolve_approval(
+                            approval_id,
+                            task_id,
+                            action_id,
+                            &digest,
+                            if approvals == 2 && deny_selection {
+                                ApprovalResolution::Denied
+                            } else {
+                                ApprovalResolution::Approved {
+                                    native_authentication_satisfied: false,
+                                }
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    if !core.get_task(task_id).await.unwrap().status.is_active() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("model-selection task did not settle");
+            let task = completed(&core, task_id).await;
+            let settings = core.model.durable_view().unwrap();
+            assert_eq!(approvals, 2);
+            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            if deny_selection {
+                assert_eq!(
+                    settings.selection,
+                    crate::model_configuration::Selection::Startup
+                );
+                assert_eq!(task.status, TaskStatus::Partial, "{:?}", task.final_outcome);
+                assert_eq!(task.completed_count(), 1);
+            } else {
+                assert_eq!(
+                    settings.selection,
+                    crate::model_configuration::Selection::Disabled
+                );
+                assert_eq!(
+                    task.status,
+                    TaskStatus::Succeeded,
+                    "{:?}",
+                    task.final_outcome
+                );
+                assert_eq!(task.completed_count(), 2);
+                assert!(
+                    task.final_outcome
+                        .as_deref()
+                        .unwrap()
+                        .contains("readiness was not tested")
+                );
+            }
+        }
+    }
+
+    struct ScheduleRequestProvider {
+        request: crate::schedule_control::ScheduleRequest,
+        calls: std::sync::atomic::AtomicUsize,
+        try_delegation: bool,
+    }
+    #[async_trait]
+    impl ModelProvider for ScheduleRequestProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if context.planning.user_request == self.request.instructions {
+                if self.try_delegation {
+                    return Ok(proposal_turn(
+                        context.planning.task_id,
+                        Action::CreateSchedule {
+                            schedule: self.request.clone(),
+                        },
+                    ));
+                }
+                if let Some(result) = context.results.last() {
+                    assert_eq!(result.tool, "read_file");
+                    assert_eq!(result.verdict, crate::contracts::Verdict::Confirmed);
+                    return Ok(ModelTurn::Answer(format!(
+                        "Verified scheduled read: {}",
+                        result.output["text"].as_str().unwrap()
+                    )));
+                }
+                let crate::schedule_control::ScheduleTrigger::FileCondition { path, .. } =
+                    &self.request.trigger
+                else {
+                    unreachable!()
+                };
+                return Ok(proposal_turn(
+                    context.planning.task_id,
+                    Action::ReadFile {
+                        path: path.clone(),
+                        max_bytes: 1024,
+                    },
+                ));
+            }
+            assert!(
+                context.results.is_empty(),
+                "The creation result must finish without claiming future execution"
+            );
+            assert!(
+                context
+                    .planning
+                    .available_tools
+                    .iter()
+                    .any(|tool| tool.name == "create_schedule")
+            );
+            Ok(proposal_turn(
+                context.planning.task_id,
+                Action::CreateSchedule {
+                    schedule: self.request.clone(),
+                },
+            ))
+        }
+    }
+
+    fn scheduled_fixture_request(folder: &std::path::Path) -> crate::schedule_control::ScheduleRequest {
+        crate::schedule_control::ScheduleRequest {
+            name: "Inspect selected source".into(),
+            instructions: format!("Read \"{}\"", folder.join("source.txt").display()),
+            trigger: crate::schedule_control::ScheduleTrigger::FileCondition {
+                path: folder.join("source.txt"),
+                condition: crate::schedule_control::FileCondition::FileExists,
+            },
+            resources: vec![crate::contracts::ResourceScope {
+                root: folder.to_path_buf(),
+                effects: [crate::contracts::Effect::Read].into_iter().collect(),
+            }],
+            expires_at: Utc::now() + ChronoDuration::minutes(10),
+            maximum_runs: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_schedule_fires_through_the_real_broker_with_its_own_finite_read_scope() {
+        let data = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let folder = files.path().canonicalize().unwrap();
+        std::fs::write(folder.join("source.txt"), "chronicle-one").unwrap();
+        let provider = Arc::new(ScheduleRequestProvider {
+            request: scheduled_fixture_request(&folder),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            try_delegation: false,
+        });
+        let core = SageCore::new(CoreConfig::for_test(data.path()), provider.clone()).unwrap();
+        let mut events = core.events().subscribe();
+        let task_id = core
+            .submit_task("Create a bounded background task for the selected material")
+            .await
+            .unwrap();
+        let (approval_id, action_id, digest) = timeout(Duration::from_secs(15), async {
+            loop {
+                if let CoreEventKind::ApprovalRequested {
+                    approval_id,
+                    action_id,
+                    digest,
+                    ..
+                } = events.recv().await.unwrap().kind
+                {
+                    break (approval_id, action_id, digest);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(core.store.schedules().unwrap().is_empty());
+        core.scheduler_tick(&mut Default::default()).await.unwrap();
+        core.resolve_approval(
+            approval_id,
+            task_id,
+            action_id,
+            &digest,
+            ApprovalResolution::Approved {
+                native_authentication_satisfied: false,
+            },
+        )
+        .await
+        .unwrap();
+        let creator = completed(&core, task_id).await;
+        assert_eq!(
+            creator.status,
+            TaskStatus::Succeeded,
+            "{:?}",
+            creator.final_outcome
+        );
+        assert_eq!(creator.completed_count(), 1);
+        assert!(creator.contract.as_ref().unwrap().resources.is_empty());
+        let schedule = core.store.schedules().unwrap().remove(0);
+        assert_eq!(schedule.id, action_id);
+        assert!(schedule.last_task_id.is_none());
+        assert_eq!(creator.tool_results[0].output["future_task_pending"], true);
+        core.scheduler_tick(&mut Default::default()).await.unwrap();
+        let fired = core.store.schedule(schedule.id).unwrap().unwrap();
+        let run = fired
+            .last_task_id
+            .expect("a condition firing must submit one task");
+        let outcome = completed(&core, run).await;
+        assert_eq!(
+            outcome.status,
+            TaskStatus::Succeeded,
+            "{:?}",
+            outcome.final_outcome
+        );
+        assert!(outcome.background);
+        assert_eq!(
+            outcome.contract.as_ref().unwrap().resources,
+            provider.request.resources
+        );
+        assert_eq!(outcome.tool_results[0].output["text"], "chronicle-one");
+        assert!(!fired.enabled);
+        assert_eq!(fired.remaining_runs, 0);
+        core.scheduler_tick(&mut Default::default()).await.unwrap();
+        assert_eq!(
+            core.store
+                .schedule(schedule.id)
+                .unwrap()
+                .unwrap()
+                .last_task_id,
+            Some(run)
+        );
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event.kind, CoreEventKind::ApprovalRequested { .. }),
+                "The firing may reuse only its approved read scope"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_denial_or_a_changed_reviewed_folder_creates_no_future_authority() {
+        for replace_folder in [false, true] {
+            let data = tempdir().unwrap();
+            let files = tempdir().unwrap();
+            let folder = files.path().join("selected");
+            std::fs::create_dir(&folder).unwrap();
+            let folder = folder.canonicalize().unwrap();
+            std::fs::write(folder.join("source.txt"), "preserved").unwrap();
+            let core = SageCore::new(
+                CoreConfig::for_test(data.path()),
+                Arc::new(ScheduleRequestProvider {
+                    request: scheduled_fixture_request(&folder),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    try_delegation: false,
+                }),
+            )
+            .unwrap();
+            let mut events = core.events().subscribe();
+            let task_id = core
+                .submit_task("Create a bounded background task for selected files")
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    if let CoreEventKind::ApprovalRequested {
+                        approval_id,
+                        action_id,
+                        digest,
+                        ..
+                    } = events.recv().await.unwrap().kind
+                    {
+                        if replace_folder {
+                            std::fs::rename(&folder, files.path().join("previous")).unwrap();
+                            std::fs::create_dir(&folder).unwrap();
+                        }
+                        core.resolve_approval(
+                            approval_id,
+                            task_id,
+                            action_id,
+                            &digest,
+                            if replace_folder {
+                                ApprovalResolution::Approved {
+                                    native_authentication_satisfied: false,
+                                }
+                            } else {
+                                ApprovalResolution::Denied
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let outcome = completed(&core, task_id).await;
+            assert_eq!(
+                outcome.status,
+                TaskStatus::Failed,
+                "{:?}",
+                outcome.final_outcome
+            );
+            assert!(core.store.schedules().unwrap().is_empty());
+            assert_eq!(core.store.conversations().unwrap().len(), 1);
+            core.scheduler_tick(&mut Default::default()).await.unwrap();
+            assert_eq!(core.snapshot(true).await.tasks.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn global_stop_cancels_schedule_creation_waiting_for_the_scheduler_lane() {
+        let data = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let folder = files.path().canonicalize().unwrap();
+        std::fs::write(folder.join("source.txt"), "retained").unwrap();
+        let core = SageCore::new(
+            CoreConfig::for_test(data.path()),
+            Arc::new(ScheduleRequestProvider {
+                request: scheduled_fixture_request(&folder),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                try_delegation: false,
+            }),
+        )
+        .unwrap();
+        let mut events = core.events().subscribe();
+        let task_id = core
+            .submit_task("Create a bounded background task for selected files")
+            .await
+            .unwrap();
+        let (approval_id, action_id, digest) = timeout(Duration::from_secs(15), async {
+            loop {
+                if let CoreEventKind::ApprovalRequested {
+                    approval_id,
+                    action_id,
+                    digest,
+                    ..
+                } = events.recv().await.unwrap().kind
+                {
+                    break (approval_id, action_id, digest);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let scheduler = core.scheduler_lane.lock().await;
+        core.resolve_approval(
+            approval_id,
+            task_id,
+            action_id,
+            &digest,
+            ApprovalResolution::Approved {
+                native_authentication_satisfied: false,
+            },
+        )
+        .await
+        .unwrap();
+        let stopped = core.clone();
+        let stop = tokio::spawn(async move { stopped.stop_all_tasks().await });
+        timeout(Duration::from_secs(15), async {
+            while !core.runtime.is_stopped(task_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(core.store.schedules().unwrap().is_empty());
+        drop(scheduler);
+        stop.await.unwrap().unwrap();
+        assert_eq!(
+            completed(&core, task_id).await.status,
+            TaskStatus::Cancelled
+        );
+        assert!(core.store.schedules().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_read_authority_cannot_authorize_another_schedule_without_a_fresh_decision() {
+        let data = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let folder = files.path().canonicalize().unwrap();
+        std::fs::write(folder.join("source.txt"), "retained").unwrap();
+        let provider = Arc::new(ScheduleRequestProvider {
+            request: scheduled_fixture_request(&folder),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            try_delegation: true,
+        });
+        let core = SageCore::new(CoreConfig::for_test(data.path()), provider).unwrap();
+        let mut events = core.events().subscribe();
+        let creator = core
+            .submit_task("Create a bounded background task for selected files")
+            .await
+            .unwrap();
+        async fn next_decision(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> (Uuid,Uuid,Uuid,String) {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let CoreEventKind::ApprovalRequested {
+                    approval_id,
+                    action_id,
+                    digest,
+                    ..
+                } = event.kind
+                {
+                    return (event.task_id.unwrap(), approval_id, action_id, digest);
+                }
+            }
+        }
+        let (task_id, approval_id, action_id, digest) =
+            timeout(Duration::from_secs(15), next_decision(&mut events))
+                .await
+                .unwrap();
+        assert_eq!(task_id, creator);
+        core.resolve_approval(
+            approval_id,
+            task_id,
+            action_id,
+            &digest,
+            ApprovalResolution::Approved {
+                native_authentication_satisfied: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            completed(&core, creator).await.status,
+            TaskStatus::Succeeded
+        );
+        core.scheduler_tick(&mut Default::default()).await.unwrap();
+        let (task_id, approval_id, action_id, digest) =
+            timeout(Duration::from_secs(15), next_decision(&mut events))
+                .await
+                .unwrap();
+        assert_ne!(task_id, creator);
+        assert!(core.get_task(task_id).await.unwrap().background);
+        assert_eq!(core.store.schedules().unwrap().len(), 1);
+        core.resolve_approval(
+            approval_id,
+            task_id,
+            action_id,
+            &digest,
+            ApprovalResolution::Denied,
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed(&core, task_id).await.status, TaskStatus::Failed);
+        assert_eq!(core.store.schedules().unwrap().len(), 1);
     }
 
     struct AnswerProvider {
@@ -19366,6 +21513,61 @@ mod tests {
     struct StalledProvider {
         entered: Arc<Notify>,
         dropped: Arc<Notify>,
+    }
+
+    #[tokio::test]
+    async fn global_stop_fences_active_and_queued_runs_and_allows_fresh_requests_after_cleanup() {
+        let data = tempdir().unwrap();
+        let provider = Arc::new(StalledProvider {
+            entered: Arc::new(Notify::new()),
+            dropped: Arc::new(Notify::new()),
+        });
+        let core = SageCore::new(CoreConfig::for_test(data.path()), provider.clone()).unwrap();
+        let first = core
+            .submit_task("Wait for the first independent analysis")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), provider.entered.notified())
+            .await
+            .unwrap();
+        let second = core
+            .submit_task("Wait for the second independent analysis")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), provider.entered.notified())
+            .await
+            .unwrap();
+        let submission = core.submission_lock.lock().await;
+        let queued_core = core.clone();
+        let queued =
+            tokio::spawn(async move { queued_core.submit_task("Wait for queued analysis").await });
+        tokio::task::yield_now().await;
+        core.signal_stop_all();
+        assert!(core.runtime.is_stopped(first) && core.runtime.is_stopped(second));
+        assert!(matches!(
+            core.submit_task("A request during Stop").await,
+            Err(CoreError::Cancelled)
+        ));
+        let stopping_core = core.clone();
+        let stopping = tokio::spawn(async move { stopping_core.stop_all_tasks().await });
+        drop(submission);
+        assert!(matches!(queued.await.unwrap(), Err(CoreError::Cancelled)));
+        timeout(Duration::from_secs(5), stopping)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        for id in [first, second] {
+            assert_eq!(completed(&core, id).await.status, TaskStatus::Cancelled);
+            assert!(core.store.control_scope_stopped(id).unwrap());
+        }
+        assert!(core.snapshot(true).await.pending_approvals.is_empty());
+        let fresh = core
+            .submit_task("A fresh request after Stop")
+            .await
+            .unwrap();
+        core.stop_all_tasks().await.unwrap();
+        assert_eq!(completed(&core, fresh).await.status, TaskStatus::Cancelled);
     }
     struct OnDrop(Arc<Notify>);
     impl Drop for OnDrop {

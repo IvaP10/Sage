@@ -35,6 +35,11 @@ struct SageMenuBarPanel: View {
             if model.connectionState != .connected {
                 connectionNotice
             }
+            if model.tasks.contains(where: { !TaskPresentation.isFinished($0.status) }) || model.stoppingAllTasks {
+                Button(action: model.stopAllTasks) {
+                    Label(model.stoppingAllTasks ? "Stopping…" : "Stop all tasks", systemImage: "stop.circle.fill")
+                }.buttonStyle(SageBorderedButtonStyle(destructive: true))
+            }
 
             DisclosureGroup(isExpanded: $toolsExpanded) {
                 toolList

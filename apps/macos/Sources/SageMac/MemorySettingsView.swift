@@ -63,9 +63,23 @@ struct WorkflowSettingsView: View {
     @State private var folder = ""
     @State private var workflowName = ""
     @State private var selectedSkills: [String] = []
+    @State private var workflowInputs: [String: [String: String]] = [:]
+    @State private var workflowEmptyTextInputs: [String: Set<String>] = [:]
     @State private var reviewing: SkillRecord?
+    @State private var running: SkillRecord?
+    @State private var editingInputs: SkillRecord?
     @State private var forgetting: RoutineRecord?
     @State private var prefixSkillNames: [String: String] = [:]
+
+    private var workflowArguments: [String: Any]? {
+        var arguments: [String: Any] = [:]
+        for id in selectedSkills {
+            guard let skill = model.skills.first(where: { $0.id == id && $0.enabled }),
+                  let values = SkillInputValues.arguments(parameters: skill.parameters ?? [], values: workflowInputs[id] ?? [:], emptyTextInputs: workflowEmptyTextInputs[id] ?? []) else { return nil }
+            arguments[id] = values
+        }
+        return arguments
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -191,22 +205,47 @@ struct WorkflowSettingsView: View {
                     Toggle(skill.name, isOn: Binding(get: { selectedSkills.contains(skill.id) }, set: { enabled in
                         if enabled { selectedSkills.append(skill.id) } else { selectedSkills.removeAll { $0 == skill.id } }
                     })).disabled(!skill.enabled)
+                    if (skill.skillRevision ?? 1) > 1 {
+                        Text("Version \(skill.skillRevision ?? 1)").font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    if skill.enabled { Button("Run") { model.workflow("run_skill", id: skill.id) } }
+                    if skill.enabled { Button("Run…") { running = skill } }
                     else if skill.sourcePaused {
                         Label("Paused: review source routines", systemImage: "pause.circle")
                             .font(.caption).foregroundStyle(.secondary)
                     } else { Button("Review draft") { reviewing = skill } }
+                    Button("Inputs…") { editingInputs = skill }
+                        .disabled(skill.parameterEditingComplete == false || (skill.parameterCandidates ?? []).isEmpty)
                     Button("Delete", role: .destructive) { model.workflow("delete_skill", id: skill.id) }
                 }
             }
             if !model.skills.isEmpty {
+                ForEach(Array(selectedSkills.enumerated()), id: \.element) { index, id in
+                    if let skill = model.skills.first(where: { $0.id == id }) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("\(index + 1). \(skill.name)").font(.subheadline.weight(.medium))
+                                Spacer()
+                                Button("Move up") { selectedSkills.swapAt(index, index - 1) }.disabled(index == 0)
+                                Button("Move down") { selectedSkills.swapAt(index, index + 1) }.disabled(index + 1 == selectedSkills.count)
+                            }
+                            SkillParameterFields(parameters: skill.parameters ?? [], values: Binding(
+                                get: { workflowInputs[id] ?? [:] },
+                                set: { workflowInputs[id] = $0 }
+                            ), emptyTextInputs: Binding(
+                                get: { workflowEmptyTextInputs[id] ?? [] },
+                                set: { workflowEmptyTextInputs[id] = $0 }
+                            ))
+                        }.padding(10).background(SageTheme.canvas, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
                 HStack {
                     TextField("Workflow name", text: $workflowName).textFieldStyle(.roundedBorder)
                     Button("Create workflow") {
-                        let value: [String: Any] = ["id": UUID().uuidString.lowercased(), "name": workflowName, "skill_ids": selectedSkills, "enabled": true]
-                        if let data = try? JSONSerialization.data(withJSONObject: value) { model.workflow("save_workflow", json: String(decoding: data, as: UTF8.self)); workflowName = ""; selectedSkills = [] }
-                    }.disabled(selectedSkills.isEmpty || workflowName.isEmpty)
+                        guard let workflowArguments else { return }
+                        let value: [String: Any] = ["id": UUID().uuidString.lowercased(), "name": workflowName, "skill_ids": selectedSkills, "skill_arguments": workflowArguments, "enabled": true]
+                        if let data = try? JSONSerialization.data(withJSONObject: value) { model.workflow("save_workflow", json: String(decoding: data, as: UTF8.self)); workflowName = ""; selectedSkills = []; workflowInputs = [:]; workflowEmptyTextInputs = [:] }
+                    }.disabled(selectedSkills.isEmpty || workflowName.isEmpty || workflowArguments == nil)
                 }
             }
             ForEach(model.workflows) { workflow in
@@ -231,7 +270,11 @@ struct WorkflowSettingsView: View {
             TextField("What should happen?", text: $request).textFieldStyle(.roundedBorder)
             DatePicker("Start", selection: $date)
             Picker("Repeat", selection: $recurrence) {
-                Text("Once").tag(0); Text("Every hour").tag(3600); Text("Every day").tag(86400)
+                Text("Once").tag(0); Text("Every hour").tag(3600); Text("Every day").tag(86400); Text("Every week at this local time").tag(-1)
+            }
+            if recurrence == -1 {
+                Text("Repeats on the selected weekday and time using your Mac’s timezone.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             TextField("Watch a folder (optional)", text: $folder).textFieldStyle(.roundedBorder)
             Text("Expires after 30 days or 100 runs. Sage watches this folder and its subfolders using file metadata, including changes missed while Sage was closed. The scheduled task may read approved files in the background. Additional access pauses for your approval.").font(.caption).foregroundStyle(.secondary)
@@ -241,6 +284,11 @@ struct WorkflowSettingsView: View {
         .padding(20)
         .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 14))
         .onAppear { model.workflow("list") }
+        .onChange(of: model.skills.map(\.id)) { _, ids in
+            selectedSkills.removeAll { !ids.contains($0) }
+            workflowInputs = workflowInputs.filter { ids.contains($0.key) }
+            workflowEmptyTextInputs = workflowEmptyTextInputs.filter { ids.contains($0.key) }
+        }
         .sheet(item: $reviewing) { skill in
             VStack(alignment: .leading, spacing: 16) {
                 Text(skill.name).font(.headline)
@@ -256,6 +304,12 @@ struct WorkflowSettingsView: View {
                     }
                 }
             }.padding(24)
+        }
+        .sheet(item: $running) { skill in
+            SkillRunView(model: model, skill: skill) { running = nil }
+        }
+        .sheet(item: $editingInputs) { skill in
+            SkillInputEditor(model: model, skill: skill) { editingInputs = nil }
         }
         .alert("Forget this routine?", isPresented: Binding(
             get: { forgetting != nil },

@@ -65,6 +65,7 @@ These local commands use no reasoning model:
 
 ```text
 open application "TextEdit"
+quit application "TextEdit"
 open a new tab in chrome and open youtube.com
 open https://example.com in chrome
 open chrome and search youtube
@@ -75,11 +76,23 @@ click button "Preferences" in "My Editor" to show group "Settings"
 press button "Cancel" in "My Editor" to hide group "Settings"
 ```
 
-Use the actual application name or bundle identifier and exact accessible control labels. The text field must already be focused in the current external application. Control activation requires an explicit visible/hidden result. Commands still need ordinary target preparation, required OS permission and independent verification. Native text/control changes and model-proposed browser actions still need their exact action approval. Settings → Permissions offers **Enable Accessibility…**; approve any macOS permission yourself and return to Sage to refresh the status.
+Use the actual application name or bundle identifier and exact accessible control labels. Quitting requires approval for the exact signed process, uses a normal quit request, and verifies that the app exited. Sage leaves save prompts open and never force-quits. The text field must already be focused in the current external application. Control activation requires an explicit visible/hidden result. Commands still need ordinary target preparation, required OS permission and independent verification. Native text/control changes and model-proposed browser actions still need their exact action approval. Settings → Permissions offers **Enable Accessibility…**; approve any macOS permission yourself and return to Sage to refresh the status.
 
 Website opening uses the installed signed browser and verifies a newly selected tab at the requested public HTTPS address. The exact direct request authorizes that one tab without a second Sage prompt; macOS Accessibility is still required. It does not require the browser extension or a reasoning model. Page controls still use the separately paired companion. Opening a tab does not establish that the website finished rendering. The [real Chrome task and latency checkpoint](evals/evidence/chrome-opening/verification.md) records the current permission/lock blocker and distinguishes measured signature work from complete task time.
 
 The literal grammar accepts at most 4 KiB and eight steps. `and` joins independent steps; `then` adds a dependency barrier. Quoted values remain literal, with no escape expansion. An unsupported clause or qualifier rejects the entire local parse instead of executing a recognized prefix. Requests outside this grammar require an explicitly configured model. Native mutations never execute from an unfinished speech prefix. General application compatibility remains under qualification.
+
+## Reusable skills and task controls
+
+Sage can draft reusable skills from fully verified tasks in the current conversation. The native Inputs editor and a connected planner can propose typed text, number, integer and Boolean parameters bound to existing action fields. Review the recorded steps, parameter uses and defaults in Settings before enabling a draft. Saved versions contain no execution grants; changing or deleting a referenced skill stops further skill dispatch. Improved drafts keep earlier reviewed versions available.
+
+Reviewed skills appear in the planner's current catalog. The planner can select skills with arguments and dependencies; Core expands them into the same bounded action graph used for ordinary tasks. Settings also supports ordered saved compositions with per-skill inputs. **Preview steps** substitutes the supplied values without performing actions. This is a proposed-step preview, not an isolated simulation of application behavior.
+
+The default assistant shortcut is a quick tap and release of **⌘ + ⌥**. Additional keys, modifiers, mouse actions and long holds cancel activation. Existing saved shortcut preferences are retained, and regular hotkeys provide a fallback when global event monitoring is unavailable. An optional animated desktop companion is available in Settings. Weekly schedules use the Mac's local calendar time. **Stop all** in the main window or menu bar signals every active run, fences pending submissions and saves the stopped control scopes; completed effects remain in their task records.
+
+A configured planner can search conversation titles and propose exact rename, pin, archive or restore changes using the returned record IDs and digests. These tools read metadata; messages remain separate. It can also inspect saved model connection metadata and request explicit selection of an existing connection or disabled mode. Each operation follows normal broker approval and fresh storage verification. Model selection finishes that management request and applies to future requests; saving a selection does not test model readiness or prove offline inference.
+
+The [84-capability ledger](docs/SAGE_FEATURE_ROADMAP_84.md) tracks the full requested scope and the work that remains.
 
 ## Mac dictation
 

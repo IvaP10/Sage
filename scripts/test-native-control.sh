@@ -4,6 +4,16 @@ repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/sage-native-control.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
 swiftc -swift-version 6 -parse-as-library \
+  "$repository_root/apps/macos/Sources/SageMac/ModifierTapRecognizer.swift" \
+  "$repository_root/scripts/modifier-tap-smoke.swift" -o "$scratch/modifier-tap"
+"$scratch/modifier-tap"
+swiftc -swift-version 6 -parse-as-library \
+  "$repository_root/apps/macos/Sources/SageMac/KnowledgeModels.swift" \
+  "$repository_root/apps/macos/Sources/SageMac/SkillInputValues.swift" \
+  "$repository_root/apps/macos/Sources/SageMac/VoiceReflex.swift" \
+  "$repository_root/scripts/skill-input-smoke.swift" -o "$scratch/skill-input"
+"$scratch/skill-input"
+swiftc -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/SageClientError.swift" \
   "$repository_root/apps/macos/Sources/SageMac/SageBuildIdentity.swift" \
   "$repository_root/apps/macos/Sources/SageMac/SageErrorPresentation.swift" \
@@ -14,6 +24,10 @@ swiftc -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/AccessibilityPermissionRequest.swift" \
   "$repository_root/scripts/permission-request-smoke.swift" -o "$scratch/permission-request"
 "$scratch/permission-request"
+swiftc -swift-version 6 -parse-as-library \
+  "$repository_root/apps/macos/Sources/SageMac/InstalledApplicationResolver.swift" \
+  "$repository_root/scripts/application-resolution-smoke.swift" -o "$scratch/application-resolution"
+"$scratch/application-resolution"
 swiftc -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/SetupCheckState.swift" \
   "$repository_root/apps/macos/Sources/SageMac/SetupSubmissionOutbox.swift" \
@@ -41,6 +55,15 @@ swiftc -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/NativeTextEntryPreparation.swift" \
   "$repository_root/scripts/native-activation-smoke.swift" -o "$scratch/native-activation"
 "$scratch/native-activation"
+swiftc -swift-version 6 -parse-as-library \
+  "$repository_root/apps/macos/Sources/SageMac/NativeTextEntryPreparation.swift" \
+  "$repository_root/apps/macos/Sources/SageMac/NativeEditingPreparation.swift" \
+  "$repository_root/scripts/native-editing-smoke.swift" -o "$scratch/native-editing"
+"$scratch/native-editing" "$repository_root/evals/fixtures/native-editing.json"
+swiftc -swift-version 6 -parse-as-library \
+  "$repository_root/apps/macos/Sources/SageMac/NativeWindowPreparation.swift" \
+  "$repository_root/scripts/native-window-smoke.swift" -o "$scratch/native-window"
+"$scratch/native-window" "$repository_root/evals/fixtures/native_window_states.json"
 swiftc -O -swift-version 6 -parse-as-library \
   "$repository_root/apps/macos/Sources/SageMac/AccessibilityPermissionRequest.swift" \
   "$repository_root/apps/macos/Sources/SageMac/AccessibilityDictationTarget.swift" \

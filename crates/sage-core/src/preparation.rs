@@ -423,7 +423,7 @@ pub(crate) mod tests {
         let mut music = target();
         music.identifier = "com.apple.Music".into();
         music.bundle_path = "/System/Applications/Music.app".into();
-        lookup_application(&core, &mut requests, &session, "Music", music.clone())
+        lookup_application(&core, &mut requests, &session, "apple music", music.clone())
             .await
             .unwrap();
         // The provider is unconfigured and no browser is registered. This

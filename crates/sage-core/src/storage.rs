@@ -1879,11 +1879,20 @@ impl LocalStore {
     }
 
     pub(crate) fn stop_control_scope(&self, scope: Uuid) -> CoreResult<()> {
+        self.stop_control_scopes(&std::collections::BTreeSet::from([scope]))
+    }
+
+    pub(crate) fn stop_control_scopes(
+        &self,
+        scopes: &std::collections::BTreeSet<Uuid>,
+    ) -> CoreResult<()> {
         self.with_connection(|db| {
             let tx = db.transaction()?;
+            for scope in scopes {
             let changed = tx.execute("INSERT INTO control_scopes(id,stopped_at) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET stopped_at=excluded.stopped_at WHERE control_scopes.stopped_at IS NULL", params![scope.to_string(),Utc::now().to_rfc3339()])?;
             if changed == 1 {
-                write_audit(&tx, Some(scope), None, "control_scope_stopped", &serde_json::json!({"control_scope_id":scope}))?;
+                write_audit(&tx, Some(*scope), None, "control_scope_stopped", &serde_json::json!({"control_scope_id":scope}))?;
+            }
             }
             tx.commit()?;
             Ok(())

@@ -170,7 +170,7 @@ impl CandidateModelProvider {
     ) -> CoreResult<crate::domain::ActionGraph> {
         match self.generate(context).await? {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => Err(CoreError::Model(
                 "The local candidate returned an answer where an action graph was required".into(),
             )),
         }
@@ -195,6 +195,7 @@ impl ModelProvider for CandidateModelProvider {
         self.generate_actions(TurnContext {
             planning: context,
             results: Vec::new(),
+            previous_calls: Vec::new(),
             destination: None,
         })
         .await
@@ -234,6 +235,7 @@ impl ModelProvider for CandidateModelProvider {
         self.generate_actions(TurnContext {
             planning,
             results,
+            previous_calls: crate::model::previous_tool_calls(&context.task)?,
             destination: None,
         })
         .await
@@ -348,6 +350,7 @@ mod tests {
                 untrusted_context: vec![],
             },
             results: vec![],
+            previous_calls: Vec::new(),
             destination: None,
         }
     }

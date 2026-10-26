@@ -189,6 +189,12 @@ pub struct FileIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreparedTarget {
+    SageState {
+        key: String,
+    },
+    SystemAudio {
+        anchor: crate::system_audio::AudioAnchor,
+    },
     File {
         path: PathBuf,
         before: Option<FileIdentity>,
@@ -242,7 +248,7 @@ impl PreparedAction {
         input_refs: BTreeSet<Uuid>,
     ) -> CoreResult<Self> {
         crate::plan_bindings::validate_materialized(proposal)?;
-        crate::features::validate(&proposal.action)?;
+        crate::features::validate_enabled(&proposal.action)?;
         let file = |path: &PathBuf| -> CoreResult<PreparedTarget> {
             let before = proposal.metadata.get("file_precondition").ok_or_else(|| {
                 CoreError::CapabilityRejected("File preparation identity is missing".into())
@@ -253,6 +259,57 @@ impl PreparedAction {
             })
         };
         let (target, effects) = match &proposal.action {
+            Action::CreateSchedule { .. } => {
+                crate::schedule_control::from_proposal(proposal)?;
+                (PreparedTarget::SageState {key:"schedules".into()},BTreeSet::from([Effect::Read,Effect::Create]))
+            }
+            Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => {
+                if matches!(proposal.action, Action::SelectModelConnection { .. }) {
+                    crate::model_control::expected(proposal)?;
+                }
+                (
+                    PreparedTarget::SageState {
+                        key: "models".into(),
+                    },
+                    if matches!(proposal.action, Action::SelectModelConnection { .. }) {
+                        BTreeSet::from([Effect::Read, Effect::Modify])
+                    } else {
+                        BTreeSet::from([Effect::Read])
+                    },
+                )
+            }
+            Action::SearchConversations { .. } | Action::UpdateConversation { .. } => {
+                if matches!(proposal.action, Action::UpdateConversation { .. }) {
+                    crate::conversation_control::before(proposal)?;
+                }
+                (
+                    PreparedTarget::SageState {
+                        key: crate::conversation_control::resource_key(&proposal.action)?,
+                    },
+                    if matches!(proposal.action, Action::UpdateConversation { .. }) {
+                        BTreeSet::from([Effect::Read, Effect::Modify])
+                    } else {
+                        BTreeSet::from([Effect::Read])
+                    },
+                )
+            }
+            Action::ControlApplicationWindow { .. } => {
+                crate::application_window::WindowAnchor::from_proposal(proposal)?;
+                (
+                    PreparedTarget::Application {
+                        identity: crate::application_target::ApplicationTarget::from_proposal(
+                            proposal,
+                        )?,
+                    },
+                    BTreeSet::from([Effect::Read, Effect::ControlApplication]),
+                )
+            }
+            Action::ChangeSetting { .. } => (
+                PreparedTarget::SystemAudio {
+                    anchor: crate::system_audio::AudioAnchor::from_proposal(proposal)?,
+                },
+                BTreeSet::from([Effect::Read, Effect::Modify]),
+            ),
             Action::ReadFile { path, .. } | Action::ListDirectory { path, .. } => {
                 (file(path)?, BTreeSet::from([Effect::Read]))
             }
@@ -561,7 +618,9 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::Read]),
             ),
-            Action::OpenApplication { .. } | Action::OpenUserFolder { .. } => (
+            Action::OpenApplication { .. }
+            | Action::CloseApplication { .. }
+            | Action::OpenUserFolder { .. } => (
                 PreparedTarget::Application {
                     identity: crate::application_target::ApplicationTarget::from_proposal(
                         proposal,
@@ -591,6 +650,21 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::ControlApplication]),
             ),
+            Action::EditApplication { .. } => {
+                crate::application_edit::EditingAnchor::from_proposal(proposal)?;
+                (
+                    PreparedTarget::Application {
+                        identity: crate::application_target::ApplicationTarget::from_proposal(
+                            proposal,
+                        )?,
+                    },
+                    BTreeSet::from([
+                        Effect::Read,
+                        Effect::ControlApplication,
+                        Effect::ExternalCommitment,
+                    ]),
+                )
+            }
             Action::SetApplicationToggle { .. } => {
                 crate::application_target::ApplicationToggleAnchor::from_proposal(proposal)?;
                 let identity =
@@ -646,7 +720,7 @@ impl PreparedAction {
                     BTreeSet::from([Effect::Read]),
                 )
             }
-            Action::BrowserTabControl { .. } => {
+            Action::BrowserTabControl { .. } | Action::FindBrowserText { .. } => {
                 let document: crate::browser_target::BrowserTarget = serde_json::from_str(
                     proposal.metadata.get("browser_target").ok_or_else(|| {
                         CoreError::CapabilityRejected(
@@ -662,7 +736,11 @@ impl PreparedAction {
                 }
                 (
                     PreparedTarget::Browser { document },
-                    BTreeSet::from([Effect::ControlApplication]),
+                    if matches!(proposal.action, Action::FindBrowserText { .. }) {
+                        BTreeSet::from([Effect::Read, Effect::ControlApplication])
+                    } else {
+                        BTreeSet::from([Effect::ControlApplication])
+                    },
                 )
             }
             Action::NavigateUrl { .. }

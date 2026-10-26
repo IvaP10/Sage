@@ -1,4 +1,4 @@
-//! Read-only diagnostics for recent Chrome failures in a development profile.
+//! Read-only diagnostics for a selected request in a development profile.
 //! Does not open LocalStore (which performs restart recovery) or print secrets.
 use anyhow::{Context, Result, ensure};
 use prost::Message;
@@ -9,11 +9,15 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
-    let root = PathBuf::from(
-        std::env::args()
-            .nth(1)
-            .context("Supply the exact development profile")?,
-    );
+    let mut args = std::env::args().skip(1);
+    let root = PathBuf::from(args.next().context("Supply the exact development profile")?);
+    let request = args.next().context("Supply the exact task request")?;
+    let json_mode = match args.next().as_deref() {
+        None => false,
+        Some("--json") => true,
+        Some(_) => anyhow::bail!("Expected --json or no extra option"),
+    };
+    ensure!(args.next().is_none(), "Unexpected diagnostic argument");
     ensure!(
         root.is_absolute() && root.canonicalize()? == root,
         "Invalid profile path"
@@ -40,9 +44,10 @@ fn main() -> Result<()> {
     )?;
     db.pragma_update(None, "key", &*key_text)
         .map_err(|_| anyhow::anyhow!("Could not apply the database key"))?;
-    let mut tasks =
-        db.prepare("SELECT id,status,task_json FROM tasks ORDER BY updated_at DESC LIMIT 12")?;
-    let tasks = tasks.query_map([], |row| {
+    let mut tasks = db.prepare(
+        "SELECT id,status,task_json FROM tasks WHERE request=?1 ORDER BY updated_at DESC LIMIT 1",
+    )?;
+    let tasks = tasks.query_map([&request], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -51,15 +56,11 @@ fn main() -> Result<()> {
     })?;
     for task in tasks {
         let (id, status, raw) = task?;
-        let task: Value = serde_json::from_str(&raw)?;
-        if !task["request"]
-            .as_str()
-            .unwrap_or("")
-            .to_lowercase()
-            .contains("chrome")
-        {
+        if json_mode {
+            println!("{raw}");
             continue;
         }
+        let task: Value = serde_json::from_str(&raw)?;
         println!(
             "task={id} status={status} outcome={}",
             task["final_outcome"]

@@ -625,6 +625,13 @@ struct MainView: View {
     private var workspaceToolbar: some View {
         HStack(spacing: 10) {
             Spacer(minLength: 12)
+            if model.tasks.contains(where: { !isFinished($0.status) }) || model.stoppingAllTasks {
+                Button(action: model.stopAllTasks) {
+                    Label(model.stoppingAllTasks ? "Stopping…" : "Stop all", systemImage: "stop.circle")
+                }
+                .buttonStyle(SageBorderedButtonStyle(destructive: true))
+                .help("Stop all Sage tasks")
+            }
             if let task = selectedTask { taskToolbarActions(task) }
             Button(action: model.newTask) {
                 Image(systemName: "square.and.pencil")

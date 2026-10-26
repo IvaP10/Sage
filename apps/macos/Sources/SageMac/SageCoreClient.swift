@@ -243,6 +243,12 @@ final class SageCoreClient: @unchecked Sendable {
         try await send(command)
     }
 
+    func stopAllTasks() async throws {
+        var request = Sage_Ipc_V2_WorldModelCommand()
+        request.operation = "stop_all_tasks"
+        try await worldModel(request)
+    }
+
     func undo(taskID: String, actionID: String) async throws {
         var undo = Sage_Ipc_V2_UndoLastAction()
         undo.taskID = taskID
@@ -271,7 +277,7 @@ final class SageCoreClient: @unchecked Sendable {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let expectedBuild = try SageBuildIdentity.feature(expectedID: Bundle.main.infoDictionary?["SageCoreBuildIdentifier"] as? String)
         let clientFeatures = challenge.supportedFeatures
-            .filter { $0 == expectedBuild || ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_activation_v1", "application_toggle_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1", "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "native_readiness_v1", "application_inspection_v1"].contains($0) }
+            .filter { $0 == expectedBuild || ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_editing_v1", "application_window_control_v1", "application_close_v1", "application_context_v1", "application_activation_v1", "application_toggle_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1", "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "native_readiness_v1", "application_inspection_v1"].contains($0) }
             .sorted()
         var authentication = Sage_Ipc_V2_ClientAuthenticate()
         authentication.clientKind = .macos

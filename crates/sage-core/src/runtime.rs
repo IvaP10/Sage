@@ -182,6 +182,16 @@ impl RunRegistry {
     }
 
     /// This path takes no task-cache, database or credential-store lock.
+    pub(crate) fn stop_all(&self) -> Vec<Uuid> {
+        let entries = self.entries.lock().expect("run registry poisoned");
+        for entry in entries.values() {
+            entry.signal.stopped.send_replace(true);
+            entry.signal.scope_stopped.send_replace(true);
+        }
+        entries.keys().copied().collect()
+    }
+
+    /// This path takes no task-cache, database or credential-store lock.
     pub(crate) fn stop(&self, task_id: Uuid) -> bool {
         let entries = self.entries.lock().expect("run registry poisoned");
         let entry = entries.get(&task_id).or_else(|| {

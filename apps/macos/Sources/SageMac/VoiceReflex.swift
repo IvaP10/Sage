@@ -5,6 +5,12 @@ import Foundation
 enum VoiceReflex {
     case stop, hold, correction(String)
 
+    static func requestsGlobalStop(_ text: String) -> Bool {
+        guard text.utf8.count <= 4096 else { return false }
+        let normalized = text.lowercased().split(whereSeparator: { $0.isWhitespace || ",.!?".contains($0) }).joined(separator: " ")
+        return ["stop everything", "stop all tasks", "stop all sage tasks", "stop everything you're doing", "stop everything you are doing"].contains(normalized)
+    }
+
     static func parse(_ text: String) -> VoiceReflex? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= 4096 else { return nil }

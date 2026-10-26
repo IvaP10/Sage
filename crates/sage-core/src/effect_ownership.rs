@@ -49,6 +49,46 @@ impl Footprint {
                 .or_insert(access);
         };
         match (&prepared.intent.proposal.action, &prepared.target) {
+            (Action::CreateSchedule { .. },PreparedTarget::SageState { key }) if key=="schedules" => {
+                add("sage:schedules".into(),Access::Exclusive);
+            }
+            (action, PreparedTarget::SageState { key })
+                if crate::model_control::is_control(action) && key == "models" =>
+            {
+                add(
+                    "sage:models".into(),
+                    if matches!(action, Action::InspectModelConnections {}) {
+                        Access::Shared
+                    } else {
+                        Access::Exclusive
+                    },
+                );
+            }
+            (action, PreparedTarget::SageState { key })
+                if crate::conversation_control::is_control(action) =>
+            {
+                if *key != crate::conversation_control::resource_key(action)? {
+                    return Err(CoreError::CapabilityRejected(
+                        "Conversation target changed".into(),
+                    ));
+                }
+                add(
+                    "sage:conversations".into(),
+                    if matches!(action, Action::SearchConversations { .. }) {
+                        Access::Shared
+                    } else {
+                        Access::Exclusive
+                    },
+                );
+            }
+            (Action::ChangeSetting { .. }, PreparedTarget::SystemAudio { anchor }) => {
+                crate::system_audio::AudioAnchor::from_proposal(&prepared.intent.proposal)?;
+                add("audio:default-output".into(), Access::Exclusive);
+                add(
+                    format!("audio:device:{}", anchor.before.uid_sha256),
+                    Access::Exclusive,
+                );
+            }
             (
                 Action::ReadFile { path, .. },
                 PreparedTarget::File {
@@ -200,7 +240,16 @@ impl Footprint {
                 add("desktop:foreground".into(), Access::Exclusive);
             }
             (
-                Action::OpenApplication { application }
+                Action::EditApplication {
+                    application: Some(application),
+                    ..
+                }
+                | Action::ControlApplicationWindow {
+                    application: Some(application),
+                    ..
+                }
+                | Action::OpenApplication { application }
+                | Action::CloseApplication { application }
                 | Action::OpenUserFolder { application, .. }
                 | Action::InspectApplication { application }
                 | Action::SetApplicationControl { application, .. }
@@ -216,11 +265,17 @@ impl Footprint {
                 // These operations depend on or change the shared foreground.
                 // Different application identities do not make them compatible.
                 add("desktop:foreground".into(), Access::Exclusive);
+                if let Action::EditApplication { operation, .. } = &prepared.intent.proposal.action
+                    && operation.uses_clipboard()
+                {
+                    add("desktop:clipboard".into(), Access::Exclusive);
+                }
             }
             (
                 Action::NavigateUrl { .. }
                 | Action::InspectBrowserPage {}
                 | Action::SearchBrowserPage { .. }
+                | Action::FindBrowserText { .. }
                 | Action::FollowBrowserLink { .. }
                 | Action::ActivateBrowserControl { .. }
                 | Action::SetBrowserControl { .. }
@@ -233,6 +288,17 @@ impl Footprint {
                 add(
                     format!("browser:{}:{}", document.window_id, document.tab_id),
                     Access::Exclusive,
+                );
+                add(
+                    "desktop:foreground".into(),
+                    if matches!(
+                        prepared.intent.proposal.action,
+                        Action::InspectBrowserPage {}
+                    ) {
+                        Access::Shared
+                    } else {
+                        Access::Exclusive
+                    },
                 );
             }
             (Action::AskUser { .. }, PreparedTarget::User) => {}
@@ -372,6 +438,7 @@ async fn acquire_lock(lock: Arc<RwLock<()>>, access: Access) -> LockGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -403,6 +470,165 @@ mod tests {
             preview: "fixture".into(),
             prepared_at: chrono::Utc::now(),
         }
+    }
+
+    fn browser_proposal(action: Action, tab_id: i32) -> crate::domain::ActionProposal {
+        let target = crate::browser_target::BrowserTarget {
+            tab_id,
+            window_id: 4,
+            frame_id: 0,
+            document_id: format!("document-{tab_id}"),
+            navigation_generation: 7,
+            origin: "https://example.com".into(),
+            url: "https://example.com/page".into(),
+        };
+        crate::domain::ActionProposal {
+            id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            action,
+            expected_outcome: ExpectedOutcome::UserAnswered,
+            target_resource: target.origin.clone(),
+            provenance: Provenance::user(),
+            metadata: BTreeMap::from([(
+                "browser_target".into(),
+                serde_json::to_string(&target).unwrap(),
+            )]),
+        }
+    }
+
+    fn compile_browser_contract(mut proposal: crate::domain::ActionProposal) -> PreparedAction {
+        let compiled = crate::compiler::ActionCompiler
+            .compile(
+                proposal.clone(),
+                &crate::compiler::ExecutorAvailability::default(),
+            )
+            .expect("registered browser implementation");
+        assert_eq!(compiled.candidates.len(), 1);
+        crate::verification::bind_required_outcome(&mut proposal).expect("required verifier");
+        let prepared =
+            PreparedAction::new(&proposal, Default::default()).expect("prepared contract");
+        prepared.validate().unwrap();
+        let footprint = Footprint::from_prepared(&prepared).expect("execution ownership");
+        assert_eq!(
+            footprint.resources.get("desktop:foreground"),
+            Some(&Access::Exclusive)
+        );
+        assert_eq!(
+            footprint.resources.get("browser:4:7"),
+            Some(&Access::Exclusive)
+        );
+        prepared
+    }
+
+    #[test]
+    fn browser_operations_have_complete_broker_contracts() {
+        use crate::domain::{BrowserTabOperation as Op, BrowserTabState as State};
+        for operation in Op::ALL {
+            let before = match operation {
+                Op::ZoomIn | Op::ResetZoom => State::Zoom {
+                    factor: 1.25,
+                    default_factor: 1.0,
+                },
+                Op::Mute | Op::Unmute => State::Muted { muted: false },
+                Op::EnterFullscreen => State::Fullscreen { fullscreen: false },
+                Op::ExitFullscreen => State::Fullscreen { fullscreen: true },
+                Op::ScrollToTop => State::ScrollPosition {
+                    scroll_x: 0.0,
+                    scroll_y: 800.0,
+                },
+                Op::Reload | Op::GoBack | Op::GoForward => State::Navigation {
+                    navigation_generation: 7,
+                },
+                Op::CloseTab => State::TabPresence {
+                    tab_id: 7,
+                    window_id: 4,
+                    exists: true,
+                },
+                Op::PreviousTab | Op::NextTab => State::TabSelection {
+                    source_tab_id: 7,
+                    destination_tab_id: 8,
+                    window_id: 4,
+                },
+                Op::BookmarkPage => State::Bookmark {
+                    url: "https://example.com/page".into(),
+                    exists: false,
+                },
+                Op::ReopenLastClosedTab => State::RestorableTabSession {
+                    session_id: "closed-session".into(),
+                },
+            };
+            let mut proposal = browser_proposal(Action::BrowserTabControl { operation }, 7);
+            proposal.metadata.insert(
+                "browser_tab_control_before".into(),
+                serde_json::to_string(&before).unwrap(),
+            );
+            proposal.metadata.insert(
+                "browser_tab_control_after".into(),
+                serde_json::to_string(&operation.expected_state(&before).unwrap()).unwrap(),
+            );
+            let prepared = compile_browser_contract(proposal.clone());
+            assert_eq!(
+                prepared.effects,
+                BTreeSet::from([Effect::ControlApplication])
+            );
+            assert!(
+                crate::compiler::ActionCompiler
+                    .compile(
+                        proposal,
+                        &crate::compiler::ExecutorAvailability {
+                            browser_dom: false,
+                            ..Default::default()
+                        }
+                    )
+                    .is_err()
+            );
+        }
+
+        let mut proposal = browser_proposal(
+            Action::FindBrowserText {
+                query: "billing details".into(),
+            },
+            7,
+        );
+        let prepared = compile_browser_contract(proposal.clone());
+        assert_eq!(
+            prepared.effects,
+            BTreeSet::from([Effect::Read, Effect::ControlApplication])
+        );
+        proposal.target_resource = "https://other.example".into();
+        assert!(PreparedAction::new(&proposal, Default::default()).is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_controls_in_different_tabs_serialize_foreground_effects() {
+        let mut first = browser_proposal(
+            Action::FindBrowserText {
+                query: "first".into(),
+            },
+            7,
+        );
+        let mut second = browser_proposal(
+            Action::FindBrowserText {
+                query: "second".into(),
+            },
+            8,
+        );
+        crate::verification::bind_required_outcome(&mut first).unwrap();
+        crate::verification::bind_required_outcome(&mut second).unwrap();
+        let first = PreparedAction::new(&first, Default::default()).unwrap();
+        let second = PreparedAction::new(&second, Default::default()).unwrap();
+        let arbiter = EffectArbiter::default();
+        let lease = arbiter.acquire_action(&first).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), arbiter.acquire_action(&second))
+                .await
+                .is_err()
+        );
+        drop(lease);
+        tokio::time::timeout(Duration::from_millis(100), arbiter.acquire_action(&second))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     fn write(path: &Path, exists: bool) -> PreparedAction {

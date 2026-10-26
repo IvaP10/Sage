@@ -45,6 +45,9 @@ pub struct NativeExecutor {
     files: Arc<super::files::FileBroker>,
     store: crate::storage::LocalStore,
     documents: Arc<crate::document_cache::DocumentCache>,
+    audio: Arc<crate::system_audio::AudioService>,
+    models: Option<Arc<crate::model_configuration::ModelConfiguration>>,
+    schedule_resolver: Option<crate::resources::ResourceResolver>,
 }
 
 enum ReadContent {
@@ -77,6 +80,9 @@ impl NativeExecutor {
             files,
             store,
             documents: Arc::new(crate::document_cache::DocumentCache::default()),
+            audio: Arc::new(crate::system_audio::AudioService::default()),
+            models:None,
+            schedule_resolver: None,
         }
     }
 
@@ -88,6 +94,21 @@ impl NativeExecutor {
         self
     }
 
+    pub(crate) fn with_audio(mut self, audio: Arc<crate::system_audio::AudioService>) -> Self {
+        self.audio = audio;
+        self
+    }
+
+    pub(crate) fn with_models(mut self, models: Arc<crate::model_configuration::ModelConfiguration>) -> Self {
+        self.models = Some(models);
+        self
+    }
+
+    pub(crate) fn with_schedule_resolver(mut self,resolver:crate::resources::ResourceResolver) -> Self {
+        self.schedule_resolver=Some(resolver);
+        self
+    }
+
     async fn execute_file(
         &self,
         compiled: &CompiledAction,
@@ -95,6 +116,15 @@ impl NativeExecutor {
     ) -> CoreResult<ExecutionReceipt> {
         let proposal = &compiled.proposal;
         match &proposal.action {
+            Action::CreateSchedule { .. } => crate::schedule_control::execute(&self.store,
+                self.schedule_resolver.as_ref().ok_or_else(||CoreError::ExecutorUnavailable("Schedule resource resolver is unavailable".into()))?,proposal,capability).await,
+            Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => {
+                crate::model_control::execute(self.models.as_ref().ok_or_else(|| CoreError::ExecutorUnavailable("Model settings are unavailable".into()))?, proposal, capability)
+            }
+            Action::SearchConversations { .. } | Action::UpdateConversation { .. } => {
+                crate::conversation_control::execute(&self.store, proposal, capability)
+            }
+            Action::ChangeSetting { .. } => self.audio.execute(proposal, capability).await,
             Action::FetchPublic { url, max_bytes } => {
                 if !matches!(&capability.resource,CapabilityResource::NetworkRoute{url:approved} if approved==url)
                 {

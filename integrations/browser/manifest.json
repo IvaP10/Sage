@@ -3,7 +3,7 @@
   "name": "Sage Browser Companion",
   "version": "1.0.3",
   "description": "Open approved destinations in new tabs and pair a page only when you choose.",
-  "permissions": ["activeTab", "scripting", "nativeMessaging", "tabs", "alarms"],
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "tabs", "alarms", "bookmarks", "sessions"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "Pair this tab with Sage" }
 }

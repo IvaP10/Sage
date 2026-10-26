@@ -239,6 +239,12 @@ struct SettingsView: View {
             systemImage: "keyboard"
         ) {
             VStack(alignment: .leading, spacing: 12) {
+                Toggle("Show animated desktop companion", isOn: Binding(
+                    get: { model.desktopCompanionEnabled },
+                    set: { model.setDesktopCompanionEnabled($0) }
+                ))
+                Text("The companion reflects Sage’s activity. Click to ask, drag to move, or right-click to stop tasks or hide it.")
+                    .font(.caption).foregroundStyle(.secondary)
                 StatusRow(
                     title: "Global shortcut",
                     value: model.companionShortcutStatus,
@@ -254,7 +260,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.menu)
                 .accessibilityLabel("Preferred global shortcut")
-                Text("Sage tries the remaining shortcuts if another app already owns your preferred combination.")
+                Text("Tap and release ⌘ ⌥ to open Sage. Adding another key or holding the chord cancels activation. Other shortcuts remain available if your preferred combination is busy.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -17,10 +17,21 @@ fn answer_clock(request: &str) -> Option<String> {
         .trim()
         .trim_end_matches(['?', '.', '!'])
         .to_ascii_lowercase();
-    let interrogative = ["what ", "what's ", "tell me ", "give me "]
+    let interrogative = ["what ", "what's ", "tell me ", "give me ", "show "]
         .iter()
         .any(|prefix| lower.starts_with(prefix));
     if !interrogative {
+        return None;
+    }
+    // Consume the entire request: a local clock cannot answer another city's
+    // time, calendar questions or a compound request with additional effects.
+    if lower.split_whitespace().any(|word| {
+        ![
+            "what", "what's", "is", "it", "the", "date", "time", "today", "today's", "current",
+            "now", "right", "tell", "give", "show", "me", "and", "local",
+        ]
+        .contains(&word)
+    }) {
         return None;
     }
     let asks_date = lower.contains("date")
@@ -315,6 +326,23 @@ mod tests {
         assert!(date.contains(&chrono::Local::now().format("%Y-%m-%d").to_string()));
         let time = answer("What time is it right now?").unwrap();
         assert!(time.contains("local time (UTC offset "));
+        assert!(
+            answer("Show the current date")
+                .unwrap()
+                .starts_with("Today is ")
+        );
+    }
+
+    #[test]
+    fn local_clock_does_not_discard_location_or_followup_qualifiers() {
+        for request in [
+            "What time is it now in Tokyo?",
+            "Show the current date and open Notes",
+            "What's today's date in the lunar calendar?",
+            "Tell me the current time of my next meeting",
+        ] {
+            assert!(answer(request).is_none(), "{request}");
+        }
     }
 
     #[test]

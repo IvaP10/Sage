@@ -36,19 +36,80 @@ pub enum BrowserTabOperation {
     Reload,
     GoBack,
     GoForward,
+    CloseTab,
+    PreviousTab,
+    NextTab,
+    BookmarkPage,
+    ReopenLastClosedTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BrowserTabState {
-    Zoom { factor: f64, default_factor: f64 },
-    Muted { muted: bool },
-    Fullscreen { fullscreen: bool },
-    ScrollPosition { scroll_x: f64, scroll_y: f64 },
-    Navigation { navigation_generation: u64 },
+    Zoom {
+        factor: f64,
+        default_factor: f64,
+    },
+    Muted {
+        muted: bool,
+    },
+    Fullscreen {
+        fullscreen: bool,
+    },
+    ScrollPosition {
+        scroll_x: f64,
+        scroll_y: f64,
+    },
+    Navigation {
+        navigation_generation: u64,
+    },
+    TabPresence {
+        tab_id: i32,
+        window_id: i32,
+        exists: bool,
+    },
+    TabSelection {
+        source_tab_id: i32,
+        destination_tab_id: i32,
+        window_id: i32,
+    },
+    ActiveTab {
+        tab_id: i32,
+        window_id: i32,
+    },
+    Bookmark {
+        url: String,
+        exists: bool,
+    },
+    RestorableTabSession {
+        session_id: String,
+    },
+    RestoredTabSession {
+        session_id: String,
+        tab_id: i32,
+        window_id: i32,
+    },
 }
 
 impl BrowserTabOperation {
+    pub const ALL: [Self; 15] = [
+        Self::ZoomIn,
+        Self::ResetZoom,
+        Self::Mute,
+        Self::Unmute,
+        Self::EnterFullscreen,
+        Self::ExitFullscreen,
+        Self::ScrollToTop,
+        Self::Reload,
+        Self::GoBack,
+        Self::GoForward,
+        Self::CloseTab,
+        Self::PreviousTab,
+        Self::NextTab,
+        Self::BookmarkPage,
+        Self::ReopenLastClosedTab,
+    ];
+
     pub fn expected_state(self, before: &BrowserTabState) -> Option<BrowserTabState> {
         match (self, before) {
             (
@@ -137,12 +198,70 @@ impl BrowserTabOperation {
                     navigation_generation: navigation_generation + 1,
                 })
             }
+            (
+                Self::CloseTab,
+                BrowserTabState::TabPresence {
+                    tab_id,
+                    window_id,
+                    exists: true,
+                },
+            ) if *tab_id >= 0 && *window_id >= 0 => Some(BrowserTabState::TabPresence {
+                tab_id: *tab_id,
+                window_id: *window_id,
+                exists: false,
+            }),
+            (
+                Self::PreviousTab | Self::NextTab,
+                BrowserTabState::TabSelection {
+                    source_tab_id,
+                    destination_tab_id,
+                    window_id,
+                },
+            ) if *source_tab_id >= 0
+                && *destination_tab_id >= 0
+                && *window_id >= 0
+                && source_tab_id != destination_tab_id =>
+            {
+                Some(BrowserTabState::ActiveTab {
+                    tab_id: *destination_tab_id,
+                    window_id: *window_id,
+                })
+            }
+            (Self::BookmarkPage, BrowserTabState::Bookmark { url, exists: _ })
+                if !url.is_empty() && url.len() <= 8192 && !url.chars().any(char::is_control) =>
+            {
+                Some(BrowserTabState::Bookmark {
+                    url: url.clone(),
+                    exists: true,
+                })
+            }
+            (Self::ReopenLastClosedTab, BrowserTabState::RestorableTabSession { session_id })
+                if !session_id.is_empty() && session_id.len() <= 128 =>
+            {
+                Some(BrowserTabState::RestoredTabSession {
+                    session_id: session_id.clone(),
+                    tab_id: -1,
+                    window_id: -1,
+                })
+            }
             _ => None,
         }
     }
 
     pub fn is_navigation(self) -> bool {
         matches!(self, Self::Reload | Self::GoBack | Self::GoForward)
+    }
+
+    pub fn is_tab_metadata_change(self) -> bool {
+        self.is_navigation()
+            || matches!(
+                self,
+                Self::CloseTab | Self::PreviousTab | Self::NextTab | Self::ReopenLastClosedTab
+            )
+    }
+
+    pub fn is_tab_switch(self) -> bool {
+        matches!(self, Self::PreviousTab | Self::NextTab)
     }
 
     pub fn label(self) -> &'static str {
@@ -157,6 +276,11 @@ impl BrowserTabOperation {
             Self::Reload => "reload the active paired browser tab",
             Self::GoBack => "navigate the active paired browser tab back one page",
             Self::GoForward => "navigate the active paired browser tab forward one page",
+            Self::CloseTab => "close the active paired browser tab",
+            Self::PreviousTab => "activate the previous tab in the current Chrome window",
+            Self::NextTab => "activate the next tab in the current Chrome window",
+            Self::BookmarkPage => "bookmark the active paired browser page",
+            Self::ReopenLastClosedTab => "reopen the most recently closed Chrome tab",
         }
     }
 }
@@ -164,6 +288,7 @@ impl BrowserTabOperation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UserFolder {
+    Applications,
     Desktop,
     Documents,
     Downloads,
@@ -228,6 +353,24 @@ pub enum Condition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExpectedOutcome {
+    ScheduleCreated { definition: Box<crate::schedule_control::PreparedSchedule> },
+    ModelSettingsRead,
+    ModelSettingsSelected {
+        state: crate::model_control::ModelSettings,
+    },
+    ConversationSearch {
+        request_digest: String,
+    },
+    ConversationUpdated {
+        state: crate::conversation_control::ConversationState,
+    },
+    ApplicationWindowChanged {
+        target: crate::application_target::ApplicationTarget,
+        anchor: crate::application_window::WindowAnchor,
+    },
+    AudioOutputChanged {
+        anchor: crate::system_audio::AudioAnchor,
+    },
     BrowserInspected {
         target: crate::browser_target::BrowserTarget,
     },
@@ -238,6 +381,14 @@ pub enum ExpectedOutcome {
     },
     SignedApplication {
         target: crate::application_target::ApplicationTarget,
+    },
+    OpenedUserFolder {
+        target: crate::application_target::ApplicationTarget,
+        folder: UserFolder,
+    },
+    ClosedApplication {
+        target: crate::application_target::ApplicationTarget,
+        anchor: crate::application_target::ApplicationCloseAnchor,
     },
     OpenedBrowserTab {
         target: crate::application_target::ApplicationTarget,
@@ -277,6 +428,10 @@ pub enum ExpectedOutcome {
         selector: ElementSelector,
         visible: bool,
     },
+    ApplicationEdited {
+        target: crate::application_target::ApplicationTarget,
+        anchor: Box<crate::application_edit::EditingAnchor>,
+    },
     PublicResource {
         url: String,
     },
@@ -291,6 +446,10 @@ pub enum ExpectedOutcome {
         operation: BrowserTabOperation,
         before: BrowserTabState,
         after: BrowserTabState,
+    },
+    BrowserTextFound {
+        target: crate::browser_target::BrowserTarget,
+        query_sha256: String,
     },
     Condition {
         condition: Condition,
@@ -367,6 +526,26 @@ impl ApplicationControlValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    CreateSchedule { schedule: crate::schedule_control::ScheduleRequest },
+    InspectModelConnections {},
+    SelectModelConnection {
+        selection: crate::model_configuration::Selection,
+        expected_revision: u64,
+        expected_digest: String,
+    },
+    SearchConversations {
+        query: String,
+        archived: Option<bool>,
+        max_results: u32,
+        cursor: Option<String>,
+    },
+    UpdateConversation {
+        id: Uuid,
+        expected_digest: String,
+        title: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
     FetchPublic {
         url: String,
         max_bytes: u64,
@@ -380,6 +559,11 @@ pub enum Action {
     },
     InspectApplication {
         application: String,
+    },
+    ControlApplicationWindow {
+        application: Option<String>,
+        operation: crate::application_window::WindowOperation,
+        window_title: Option<String>,
     },
     OpenBrowserTab {
         application: String,
@@ -417,6 +601,9 @@ pub enum Action {
     InspectBrowserPage {},
     SearchBrowserPage {
         selector: ElementSelector,
+        query: String,
+    },
+    FindBrowserText {
         query: String,
     },
     SelectBrowserOption {
@@ -492,6 +679,10 @@ pub enum Action {
         application: String,
         keys: Vec<String>,
     },
+    EditApplication {
+        application: Option<String>,
+        operation: crate::application_edit::EditingOperation,
+    },
     NavigateUrl {
         url: String,
         new_tab: bool,
@@ -540,10 +731,16 @@ pub enum Action {
 impl Action {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::CreateSchedule { .. } => "create_schedule",
+            Self::InspectModelConnections {} => "inspect_model_connections",
+            Self::SelectModelConnection { .. } => "select_model_connection",
+            Self::SearchConversations { .. } => "search_conversations",
+            Self::UpdateConversation { .. } => "update_conversation",
             Self::FetchPublic { .. } => "fetch_public",
             Self::OpenApplication { .. } => "open_application",
             Self::OpenUserFolder { .. } => "open_user_folder",
             Self::InspectApplication { .. } => "inspect_application",
+            Self::ControlApplicationWindow { .. } => "control_application_window",
             Self::OpenBrowserTab { .. } => "open_browser_tab",
             Self::SetApplicationControl { .. } => "set_application_control",
             Self::ActivateApplicationControl { .. } => "activate_application_control",
@@ -552,6 +749,7 @@ impl Action {
             Self::FillBrowserField { .. } => "fill_browser_field",
             Self::InspectBrowserPage {} => "inspect_browser_page",
             Self::SearchBrowserPage { .. } => "search_browser_page",
+            Self::FindBrowserText { .. } => "find_browser_text",
             Self::SelectBrowserOption { .. } => "select_browser_option",
             Self::FollowBrowserLink { .. } => "follow_browser_link",
             Self::ActivateBrowserControl { .. } => "activate_browser_control",
@@ -569,6 +767,7 @@ impl Action {
             Self::CreateFolder { .. } => "create_folder",
             Self::ClickElement { .. } => "click_element",
             Self::TypeText { .. } => "type_text",
+            Self::EditApplication { .. } => "edit_application",
             Self::PressShortcut { .. } => "press_shortcut",
             Self::NavigateUrl { .. } => "navigate_url",
             Self::DownloadFile { .. } => "download_file",
@@ -594,6 +793,7 @@ impl Action {
             | Self::OpenBrowserTab { .. }
             | Self::InspectBrowserPage {}
             | Self::SearchBrowserPage { .. }
+            | Self::FindBrowserText { .. }
             | Self::SetBrowserControl { .. }
             | Self::FillBrowserField { .. }
             | Self::SelectBrowserOption { .. }
@@ -626,6 +826,27 @@ impl Action {
 
     pub fn redacted_summary(&self) -> String {
         match self {
+            Self::ControlApplicationWindow {
+                application,
+                operation,
+                window_title,
+            } => format!(
+                "{}{} in {}",
+                operation.label(),
+                window_title
+                    .as_ref()
+                    .map(|title| format!(" {title}"))
+                    .unwrap_or_default(),
+                application.as_deref().unwrap_or("the current application")
+            ),
+            Self::EditApplication {
+                application,
+                operation,
+            } => format!(
+                "{} in {}",
+                operation.label(),
+                application.as_deref().unwrap_or("the current application")
+            ),
             Self::OpenUserFolder { folder, .. } => {
                 format!("Open the {folder:?} folder in Finder")
             }
@@ -713,6 +934,10 @@ impl Action {
                 "fill browser field {} on the paired browser with {} characters (page handlers may run)",
                 selector.label.as_deref().unwrap_or("unlabeled field"),
                 text.chars().count()
+            ),
+            Self::FindBrowserText { query } => format!(
+                "find {} characters of text on the paired browser page",
+                query.chars().count()
             ),
             Self::SelectBrowserOption {
                 selector,

@@ -77,12 +77,57 @@ pub struct ToolDescriptor {
 pub enum ModelTurn {
     Answer(String),
     Actions(ActionGraph),
+    Skills(crate::skills::SkillPlan),
+    SkillDraft(crate::skills::DraftSkillRequest),
+}
+
+/// Exact, bounded arguments from a task action, for replay beside its result.
+/// This is history only: it contains no preparation metadata or authority.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviousToolCall {
+    pub action_id: Uuid,
+    pub tool: String,
+    pub arguments: serde_json::Value,
+}
+
+pub(crate) fn previous_tool_calls(task: &crate::domain::Task) -> CoreResult<Vec<PreviousToolCall>> {
+    let mut remaining = 32 * 1024;
+    let mut calls = Vec::new();
+    // Match the engine's bounded result window. Omit an oversized call in its
+    // entirety; never truncate arguments or manufacture a missing call.
+    for result in task.tool_results.iter().rev().take(8) {
+        let Some(state) = task.actions.get(&result.action_id) else {
+            continue;
+        };
+        if state.proposal.action.kind() != result.tool {
+            continue;
+        }
+        let mut arguments = serde_json::to_value(&state.proposal.action)?;
+        arguments
+            .as_object_mut()
+            .expect("typed action object")
+            .remove("type");
+        let call = PreviousToolCall {
+            action_id: result.action_id,
+            tool: result.tool.clone(),
+            arguments,
+        };
+        let length = serde_json::to_vec(&call)?.len();
+        if length <= remaining {
+            remaining -= length;
+            calls.push(call);
+        }
+    }
+    calls.reverse();
+    Ok(calls)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnContext {
     pub planning: PlanningContext,
     pub results: Vec<crate::contracts::ToolResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_calls: Vec<PreviousToolCall>,
     pub destination: Option<String>,
 }
 
@@ -203,29 +248,194 @@ fn deserialize_dependencies<'de, D: serde::Deserializer<'de>>(
 
 /// Closed structured-output schema for Sage's untrusted local planner.
 pub fn draft_schema() -> serde_json::Value {
-    draft_schema_for_tools(None)
+    static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    SCHEMA
+        .get_or_init(|| draft_schema_for_tools(None, true))
+        .clone()
 }
 
 /// Describe only the tools admitted for this turn. Availability is still
 /// checked independently again by the broker before any action executes.
 pub fn turn_schema(tools: &[ToolDescriptor]) -> serde_json::Value {
-    draft_schema_for_tools(Some(tools))
+    draft_schema_for_tools(Some(tools), false)
 }
 
-fn draft_schema_for_tools(tools: Option<&[ToolDescriptor]>) -> serde_json::Value {
-    let variants=crate::features::manifests().into_iter().filter(|feature|feature.enabled).map(|feature|serde_json::json!({
+fn draft_schema_for_tools(tools: Option<&[ToolDescriptor]>, compact: bool) -> serde_json::Value {
+    let dependencies = serde_json::json!({"type":"array","maxItems":MAX_PLAN_ACTIONS-1,"items":{"type":"integer","minimum":0,"maximum":MAX_PLAN_ACTIONS-1}});
+    let dependency_node = if compact {
+        serde_json::json!({"$ref":"#/$defs/d"})
+    } else {
+        dependencies.clone()
+    };
+    let mut variants=crate::features::manifests().into_iter().filter(|feature|feature.enabled).map(|feature|serde_json::json!({
         "type":"object","additionalProperties":false,"required":["kind","payload","depends_on"],
         "properties":{"kind":{"type":"string","enum":[feature.id]},"payload":feature.input_schema,
-            "depends_on":{"type":"array","maxItems":MAX_PLAN_ACTIONS-1,"items":{"type":"integer","minimum":0,"maximum":MAX_PLAN_ACTIONS-1}}}
+            "depends_on":dependency_node}
     })).filter(|variant| tools.is_none_or(|tools| tools.iter().any(|tool| Some(tool.name.as_str()) == variant["properties"]["kind"]["enum"][0].as_str()))).collect::<Vec<_>>();
+    if let Some(tools) = tools {
+        variants.extend(tools.iter().filter(|tool| crate::skills::is_skill_tool(&tool.name)).map(|tool| serde_json::json!({
+            "type":"object","additionalProperties":false,"required":["kind","payload","depends_on"],
+            "properties":{"kind":{"type":"string","enum":[tool.name]},"payload":tool.input_schema,"depends_on":dependency_node}
+        })));
+    }
     let actions = if variants.is_empty() {
         serde_json::json!({"type":"array","maxItems":0,"items":{"type":"string"}})
     } else {
         serde_json::json!({"type":"array","maxItems":MAX_PLAN_ACTIONS,"items":{"anyOf":variants}})
     };
-    serde_json::json!({"type":"object","additionalProperties":false,"required":["goal","answer","actions"],
+    let mut schema = serde_json::json!({"type":"object","additionalProperties":false,"required":["goal","answer","actions"],
         "properties":{"goal":{"type":"string","minLength":1,"maxLength":4096},"answer":{"type":"string","maxLength":MAX_ANSWER_BYTES},
-            "actions":actions}})
+            "actions":actions}});
+    if compact {
+        schema["$defs"] = serde_json::json!({"d":dependencies});
+        fn remove_redundant_enum_types(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if object.get("type").and_then(serde_json::Value::as_str) == Some("string")
+                        && object
+                            .get("enum")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|values| {
+                                !values.is_empty()
+                                    && values.iter().all(serde_json::Value::is_string)
+                            })
+                    {
+                        object.remove("type");
+                    }
+                    for value in object.values_mut() {
+                        remove_redundant_enum_types(value);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        remove_redundant_enum_types(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        remove_redundant_enum_types(&mut schema);
+        compact_action_envelopes(&mut schema);
+        intern_repeated_schema_nodes(&mut schema);
+    }
+    schema
+}
+
+/// Factor only the identical closed action envelope. Standard JSON Schema
+/// intersection keeps its required fields and rejects additional properties;
+/// the worker expands this exact shape before compiling its bounded grammar.
+fn compact_action_envelopes(schema: &mut serde_json::Value) {
+    use serde_json::{Value, json};
+    let Some(variants) = schema["properties"]["actions"]["items"]["anyOf"].as_array_mut() else {
+        return;
+    };
+    let Some(first) = variants.first() else {
+        return;
+    };
+    let mut envelope = first.clone();
+    envelope["properties"]["kind"] = json!({});
+    envelope["properties"]["payload"] = json!({});
+    if variants.iter().any(|variant| {
+        let mut candidate = variant.clone();
+        candidate["properties"]["kind"] = json!({});
+        candidate["properties"]["payload"] = json!({});
+        candidate != envelope
+    }) {
+        return;
+    }
+    for variant in variants {
+        let properties = variant["properties"]
+            .as_object()
+            .expect("action properties");
+        let binding =
+            json!({"properties":{"kind":properties["kind"],"payload":properties["payload"]}});
+        *variant = json!({"$ref":"#/$defs/a","properties":binding["properties"]});
+    }
+    schema["$defs"]["a"] = Value::Object(
+        envelope
+            .as_object()
+            .expect("closed action envelope")
+            .clone(),
+    );
+}
+
+/// Share exact repeated schemas without dropping a constraint. This is only
+/// used by the local worker, whose bounded decoder resolves local references.
+/// Provider schemas stay inline for their strict structured-output APIs.
+fn intern_repeated_schema_nodes(schema: &mut serde_json::Value) {
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    fn count(value: &Value, counts: &mut BTreeMap<String, (usize, Value)>) {
+        match value {
+            Value::Object(object) => {
+                if object.contains_key("type")
+                    || object.contains_key("enum")
+                    || object.contains_key("anyOf")
+                {
+                    let encoded = value.to_string();
+                    if encoded.len() >= 48 {
+                        let entry = counts.entry(encoded).or_insert_with(|| (0, value.clone()));
+                        entry.0 += 1;
+                    }
+                }
+                for child in object.values() {
+                    count(child, counts);
+                }
+            }
+            Value::Array(array) => {
+                for child in array {
+                    count(child, counts);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn replace(value: &mut Value, original: &Value, reference: &Value) {
+        if value == original {
+            *value = reference.clone();
+            return;
+        }
+        match value {
+            Value::Object(object) => {
+                for child in object.values_mut() {
+                    replace(child, original, reference);
+                }
+            }
+            Value::Array(array) => {
+                for child in array {
+                    replace(child, original, reference);
+                }
+            }
+            _ => {}
+        }
+    }
+    for index in 0..64 {
+        let mut counts = BTreeMap::new();
+        count(schema, &mut counts);
+        let name = format!("s{index:x}");
+        let reference = json!({"$ref":format!("#/$defs/{name}")});
+        let reference_size = reference.to_string().len();
+        let candidate = counts
+            .into_iter()
+            .filter(|(_, (count, _))| *count >= 2)
+            .filter_map(|(encoded, (count, value))| {
+                let saving = count.saturating_mul(encoded.len().saturating_sub(reference_size));
+                let cost = encoded.len() + name.len() + 4;
+                (saving > cost).then(|| (saving - cost, encoded, value))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let Some((_, _, candidate)) = candidate else {
+            break;
+        };
+        let before = schema.to_string().len();
+        let mut compact = schema.clone();
+        replace(&mut compact, &candidate, &reference);
+        compact["$defs"][name] = candidate;
+        if compact.to_string().len() >= before {
+            break;
+        }
+        *schema = compact;
+    }
 }
 
 /// Decode one bounded planner turn and assign Sage-owned identities and provenance.
@@ -326,6 +536,7 @@ pub fn is_safe_action_deferral(answer: &str) -> bool {
 /// Reject browser operations that do not match the surface and operation the
 /// user requested before a plan reaches preparation or execution.
 pub fn guard_browser_plan(request: &str, turn: ModelTurn) -> ModelTurn {
+    let turn = guard_named_application_plan(request, turn);
     let ModelTurn::Actions(graph) = turn else {
         return turn;
     };
@@ -340,12 +551,80 @@ pub fn guard_browser_plan(request: &str, turn: ModelTurn) -> ModelTurn {
     ModelTurn::Actions(graph)
 }
 
+/// A complete literal app or standard-folder request must not be replaced by
+/// another operation or target just because its schema is
+/// valid. This also protects model-only probes and non-HTTP providers.
+pub fn guard_named_application_plan(request: &str, turn: ModelTurn) -> ModelTurn {
+    use crate::domain::Action;
+    let ModelTurn::Actions(graph) = &turn else {
+        return turn;
+    };
+    let Some(expected) = crate::intent::compile(request, &[]) else {
+        return turn;
+    };
+    if expected.steps.is_empty()
+        || !expected.steps.iter().all(|step| {
+            matches!(
+                step.action,
+                Action::OpenApplication { .. }
+                    | Action::CloseApplication { .. }
+                    | Action::OpenUserFolder { .. }
+            )
+        })
+    {
+        return turn;
+    }
+    // Bundle IDs and aliases are only equivalent when observed from the OS.
+    // Without that evidence, preserve the literal target rather than guessing.
+    let canonical = |application: &str| application.to_lowercase();
+    let matches = graph.nodes.len() == expected.steps.len()
+        && graph
+            .nodes
+            .iter()
+            .zip(&expected.steps)
+            .all(
+                |(node, expected)| match (&node.proposal.action, &expected.action) {
+                    (
+                        Action::OpenApplication { application },
+                        Action::OpenApplication {
+                            application: requested,
+                        },
+                    ) => canonical(application) == canonical(requested),
+                    (
+                        Action::CloseApplication { application },
+                        Action::CloseApplication {
+                            application: requested,
+                        },
+                    ) => canonical(application) == canonical(requested),
+                    (
+                        Action::OpenUserFolder {
+                            application,
+                            folder,
+                        },
+                        Action::OpenUserFolder {
+                            application: requested,
+                            folder: requested_folder,
+                        },
+                    ) => {
+                        canonical(application) == canonical(requested) && folder == requested_folder
+                    }
+                    _ => false,
+                },
+            );
+    if matches {
+        turn
+    } else {
+        ModelTurn::Answer("Unable to complete: the proposed action does not match the requested application or folder. No action was taken.".into())
+    }
+}
+
 fn is_browser_action(action: &crate::domain::Action) -> bool {
     use crate::domain::Action;
     matches!(
         action,
         Action::InspectBrowserPage {}
             | Action::SearchBrowserPage { .. }
+            | Action::FindBrowserText { .. }
             | Action::OpenBrowserTab { .. }
             | Action::SetBrowserControl { .. }
             | Action::FillBrowserField { .. }
@@ -470,6 +749,11 @@ fn browser_action_matches_request(request: &str, action: &crate::domain::Action)
         Action::SearchBrowserPage { .. } => {
             current_page && matches!(verb, "search" | "find" | "look")
         }
+        Action::FindBrowserText { query } => {
+            current_page
+                && matches!(verb, "find" | "search")
+                && lower.contains(&query.to_ascii_lowercase())
+        }
         Action::SetBrowserControl { .. } => {
             current_page
                 && matches!(
@@ -539,6 +823,29 @@ fn browser_action_matches_request(request: &str, action: &crate::domain::Action)
                         .iter()
                         .any(|word| lower.contains(word))
             }
+            crate::domain::BrowserTabOperation::CloseTab => {
+                lower.contains("close")
+                    && ["page", "tab", "browser", "website", "site"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+            }
+            crate::domain::BrowserTabOperation::PreviousTab => {
+                lower.contains("previous") && lower.contains("tab")
+            }
+            crate::domain::BrowserTabOperation::NextTab => {
+                (lower.contains("next") || lower.contains("following")) && lower.contains("tab")
+            }
+            crate::domain::BrowserTabOperation::BookmarkPage => {
+                lower.contains("bookmark")
+                    && ["page", "site", "website"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+            }
+            crate::domain::BrowserTabOperation::ReopenLastClosedTab => {
+                (lower.contains("reopen") || lower.contains("restore"))
+                    && lower.contains("closed")
+                    && lower.contains("tab")
+            }
         },
         Action::NavigateUrl { .. } => {
             current_page && matches!(verb, "navigate" | "go" | "open" | "visit")
@@ -555,6 +862,9 @@ pub fn validate_turn_json(content: &str) -> CoreResult<()> {
     validate_draft_shape(&draft)?;
     if draft.actions.is_empty() {
         return Ok(());
+    }
+    if draft.actions.iter().any(|action| crate::skills::is_skill_tool(&action.kind)) {
+        return draft_to_turn(draft, Uuid::from_u128(1)).map(|_| ());
     }
     let proposal_ids = (0..draft.actions.len())
         .map(|index| Uuid::from_u128(index as u128 + 2))
@@ -577,7 +887,47 @@ fn draft_to_turn(draft: DraftPlan, task_id: Uuid) -> CoreResult<ModelTurn> {
     if draft.actions.is_empty() {
         return Ok(ModelTurn::Answer(draft.answer));
     }
+    if draft.actions.iter().any(|action| crate::skills::is_skill_tool(&action.kind)) {
+        return draft_to_skill_turn(draft);
+    }
     draft_to_graph(draft, task_id).map(ModelTurn::Actions)
+}
+
+fn draft_to_skill_turn(draft: DraftPlan) -> CoreResult<ModelTurn> {
+    let kind = &draft.actions[0].kind;
+    if draft.actions.iter().any(|action| action.kind != *kind) {
+        return Err(CoreError::Model("A skill turn must use only one kind of skill tool. Perform other actions in another turn.".into()));
+    }
+    if kind == "draft_skill" && draft.actions.len() == 1 {
+        let action = draft.actions.into_iter().next().expect("one draft");
+        let request: crate::skills::DraftSkillRequest = serde_json::from_value(action.payload)
+            .map_err(|_| CoreError::Model("Invalid reusable skill draft".into()))?;
+        return Ok(ModelTurn::SkillDraft(request));
+    }
+    if !matches!(kind.as_str(), "run_skill" | "preview_skills")
+        || draft.actions.len() > crate::skills::MAX_SKILL_CALLS
+    {
+        return Err(CoreError::Model("Invalid or oversized skill plan".into()));
+    }
+    let preview = kind == "preview_skills";
+    let calls = draft
+        .actions
+        .into_iter()
+        .map(|action| {
+            let mut call: crate::skills::SkillCall = serde_json::from_value(action.payload)
+                .map_err(|_| CoreError::Model("Invalid reusable skill arguments".into()))?;
+            call.arguments.retain(|_, value| !value.is_null());
+            Ok(crate::skills::PlannedSkillCall {
+                call,
+                depends_on: action.depends_on.unwrap_or_default().into_iter().collect(),
+            })
+        })
+        .collect::<CoreResult<Vec<_>>>()?;
+    Ok(ModelTurn::Skills(crate::skills::SkillPlan {
+        goal: draft.goal,
+        calls,
+        preview,
+    }))
 }
 
 fn validate_draft_shape(draft: &DraftPlan) -> CoreResult<()> {
@@ -679,7 +1029,7 @@ fn draft_to_graph_with_ids(
             &depends_on,
         )?;
         let action = action_from_draft(draft_action.kind, draft_action.payload)?;
-        crate::features::validate(&action).map_err(|error| {
+        crate::features::validate_enabled(&action).map_err(|error| {
             CoreError::Model(format!(
                 "Model action `{action_kind}` failed Sage feature validation: {error}"
             ))
@@ -736,7 +1086,8 @@ fn action_from_draft(
         let canonical = crate::browser_launch::url(url)
             .map_err(|_| {
                 CoreError::Model(
-                    "Model browser destination is not an allowed public or fixed Chrome URL".into(),
+                    "Model browser destination must be a public HTTPS URL or fixed Chrome page"
+                        .into(),
                 )
             })?
             .to_string();
@@ -755,6 +1106,170 @@ mod tests {
     fn plan(actions: Vec<serde_json::Value>) -> String {
         serde_json::json!({"goal":"Run the requested sequence","answer":"","actions":actions})
             .to_string()
+    }
+
+    #[test]
+    fn previous_calls_are_exact_bounded_task_actions_without_preparation_authority() {
+        use crate::contracts::{DataLabel, ToolResult, Verdict};
+        let mut task = Task::new("A synthetic task history");
+        let ModelTurn::Actions(graph) = parse_turn(&plan((0..10).map(|index|
+            serde_json::json!({"kind":"open_application","payload":{"application":format!("Editor {index}")},"depends_on":[]})
+        ).collect()), task.id).unwrap() else { panic!("fixture plan") };
+        task.tool_results = graph
+            .nodes
+            .iter()
+            .map(|node| ToolResult {
+                action_id: node.proposal.id,
+                tool: "open_application".into(),
+                verdict: Verdict::Confirmed,
+                summary: "Synthetic result".into(),
+                output: serde_json::json!({}),
+                label: DataLabel::private(task.id, "fixture".into()),
+                observed_at: chrono::Utc::now(),
+            })
+            .collect();
+        task.install_plan(graph).unwrap();
+        for state in task.actions.values_mut() {
+            state
+                .proposal
+                .metadata
+                .insert("one_use_authority".into(), "must not reach model".into());
+        }
+        let calls = previous_tool_calls(&task).unwrap();
+        assert_eq!(calls.len(), 8);
+        assert_eq!(calls[0].action_id, task.tool_results[2].action_id);
+        assert_eq!(
+            calls[7].arguments,
+            serde_json::json!({"application":"Editor 9"})
+        );
+        assert!(
+            !serde_json::to_string(&calls)
+                .unwrap()
+                .contains("must not reach model")
+        );
+        let last = task.tool_results[9].action_id;
+        task.actions.get_mut(&last).unwrap().proposal.action =
+            crate::domain::Action::OpenApplication {
+                application: "x".repeat(40 * 1024),
+            };
+        task.actions.remove(&task.tool_results[8].action_id);
+        task.tool_results[7].tool = "execution_interrupted".into();
+        let calls = previous_tool_calls(&task).unwrap();
+        assert_eq!(calls.len(), 5);
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.arguments["application"].as_str().unwrap().len() < 32 * 1024)
+        );
+        assert!(!calls.iter().any(|call| call.action_id == last));
+    }
+
+    #[test]
+    fn named_app_plans_cannot_substitute_another_app_or_operation() {
+        let id = Uuid::new_v4();
+        for action in [
+            serde_json::json!({"kind":"open_application","payload":{"application":"com.apple.Music"},"depends_on":[]}),
+            serde_json::json!({"kind":"open_user_folder","payload":{"application":"com.apple.finder","folder":"documents"},"depends_on":[]}),
+        ] {
+            let turn = parse_turn(&plan(vec![action]), id).unwrap();
+            assert!(
+                matches!(guard_named_application_plan("Open Vivaldi", turn), ModelTurn::Answer(answer) if is_safe_action_deferral(&answer))
+            );
+        }
+        for (request, application) in [
+            ("Open Arbitrary Editor", "Arbitrary Editor"),
+            ("Open org.example.Editor", "org.example.Editor"),
+            ("Open Tool Box", "tool box"),
+            ("Open application \"Example Editor\"", "Example Editor"),
+        ] {
+            let turn = parse_turn(&plan(vec![serde_json::json!({"kind":"open_application","payload":{"application":application},"depends_on":[]})]), id).unwrap();
+            assert!(
+                matches!(
+                    guard_named_application_plan(request, turn),
+                    ModelTurn::Actions(_)
+                ),
+                "{request}"
+            );
+        }
+        let turn = parse_turn(&plan(vec![
+            serde_json::json!({"kind":"open_application","payload":{"application":"Safari"},"depends_on":[]}),
+            serde_json::json!({"kind":"open_application","payload":{"application":"Music"},"depends_on":[]}),
+        ]), id).unwrap();
+        assert!(matches!(
+            guard_named_application_plan("Open Safari", turn),
+            ModelTurn::Answer(_)
+        ));
+    }
+
+    #[test]
+    fn literal_folder_and_quit_requests_reject_other_folders_and_operations() {
+        let id = Uuid::new_v4();
+        for (request, kind, payload, accepted) in [
+            (
+                "Open Downloads in Finder",
+                "open_user_folder",
+                serde_json::json!({"application":"com.apple.finder","folder":"downloads"}),
+                true,
+            ),
+            (
+                "Open Downloads in Finder",
+                "open_user_folder",
+                serde_json::json!({"application":"com.apple.finder","folder":"documents"}),
+                false,
+            ),
+            (
+                "Open the Applications folder",
+                "open_user_folder",
+                serde_json::json!({"application":"com.apple.finder","folder":"applications"}),
+                true,
+            ),
+            (
+                "Open the Applications folder",
+                "open_user_folder",
+                serde_json::json!({"application":"com.apple.finder","folder":"documents"}),
+                false,
+            ),
+            (
+                "Quit Quill Studio",
+                "close_application",
+                serde_json::json!({"application":"Quill Studio"}),
+                true,
+            ),
+            (
+                "Quit Quill Studio",
+                "open_application",
+                serde_json::json!({"application":"Quill Studio"}),
+                false,
+            ),
+            (
+                "Quit Quill Studio",
+                "close_application",
+                serde_json::json!({"application":"Another Editor"}),
+                false,
+            ),
+            (
+                "Open Quill Studio",
+                "close_application",
+                serde_json::json!({"application":"Quill Studio"}),
+                false,
+            ),
+        ] {
+            let turn = parse_turn(
+                &plan(vec![
+                    serde_json::json!({"kind":kind,"payload":payload,"depends_on":[]}),
+                ]),
+                id,
+            )
+            .unwrap();
+            assert_eq!(
+                matches!(
+                    guard_named_application_plan(request, turn),
+                    ModelTurn::Actions(_)
+                ),
+                accepted,
+                "{request}"
+            );
+        }
     }
 
     #[test]
@@ -1033,20 +1548,177 @@ mod tests {
             schema["properties"]["actions"]["maxItems"],
             MAX_PLAN_ACTIONS
         );
+        let envelope = &schema["$defs"]["a"];
+        assert_eq!(envelope["type"], "object");
+        assert_eq!(envelope["additionalProperties"], false);
+        assert!(
+            envelope["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("depends_on"))
+        );
+        assert_eq!(
+            envelope["properties"]["depends_on"],
+            serde_json::json!({"$ref":"#/$defs/d"})
+        );
         for variant in schema["properties"]["actions"]["items"]["anyOf"]
             .as_array()
             .unwrap()
         {
+            assert_eq!(variant["$ref"], "#/$defs/a");
+            assert_eq!(variant["properties"].as_object().unwrap().len(), 2);
+        }
+        assert_eq!(
+            schema["$defs"]["d"]["items"],
+            serde_json::json!({"type":"integer","minimum":0,"maximum":MAX_PLAN_ACTIONS-1})
+        );
+        assert_eq!(schema["$defs"]["d"]["maxItems"], MAX_PLAN_ACTIONS - 1);
+        let api = turn_schema(&crate::features::descriptors());
+        assert!(api.get("$defs").is_none());
+        for variant in api["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+        {
+            assert_eq!(variant["properties"]["depends_on"], schema["$defs"]["d"]);
+        }
+    }
+
+    #[test]
+    fn worker_schema_interning_preserves_all_inline_constraints() {
+        fn expand(
+            value: &serde_json::Value,
+            root: &serde_json::Value,
+            depth: usize,
+        ) -> serde_json::Value {
+            assert!(depth < 64);
+            if let Some(reference) = value.get("$ref").and_then(serde_json::Value::as_str) {
+                let mut expanded = expand(
+                    root.pointer(reference.strip_prefix('#').unwrap()).unwrap(),
+                    root,
+                    depth + 1,
+                );
+                if let Some(properties) = value
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (key, value) in properties {
+                        assert_eq!(expanded["properties"][key], serde_json::json!({}));
+                        expanded["properties"][key] = expand(value, root, depth + 1);
+                    }
+                }
+                return expanded;
+            }
+            if let Some(parts) = value.get("allOf").and_then(serde_json::Value::as_array) {
+                assert_eq!(parts.len(), 2);
+                let mut envelope = expand(&parts[0], root, depth + 1);
+                let binding = expand(&parts[1], root, depth + 1);
+                for (key, value) in binding["properties"].as_object().unwrap() {
+                    assert_eq!(envelope["properties"][key], serde_json::json!({}));
+                    envelope["properties"][key] = value.clone();
+                }
+                return envelope;
+            }
+            match value {
+                serde_json::Value::Object(map) => {
+                    let mut map = map
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != "$defs")
+                        .map(|(key, value)| (key.clone(), expand(value, root, depth + 1)))
+                        .collect::<serde_json::Map<_, _>>();
+                    if map.get("type").and_then(serde_json::Value::as_str) == Some("string")
+                        && map
+                            .get("enum")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|values| {
+                                !values.is_empty() && values.iter().all(serde_json::Value::is_string)
+                            })
+                    {
+                        map.remove("type");
+                    }
+                    serde_json::Value::Object(map)
+                }
+                serde_json::Value::Array(values) => serde_json::Value::Array(
+                    values
+                        .iter()
+                        .map(|value| expand(value, root, depth + 1))
+                        .collect(),
+                ),
+                _ => value.clone(),
+            }
+        }
+        let worker = draft_schema();
+        let inline = turn_schema(&crate::features::descriptors());
+        assert_eq!(expand(&worker, &worker, 0), expand(&inline, &inline, 0));
+        assert!(worker.to_string().len() < inline.to_string().len());
+        assert_eq!(worker, draft_schema());
+    }
+
+    #[cfg(any(feature = "qwen35-evaluation", feature = "qwen35-worker-generate"))]
+    #[test]
+    fn native_window_plans_pass_the_full_worker_decoder_and_core_validation() {
+        for operation in ["minimize", "restore"] {
+            let content = plan(vec![
+                serde_json::json!({"kind":"control_application_window","payload":{"application":"Example Editor","operation":operation,"window_title":"Quarterly notes"},"depends_on":[]}),
+            ]);
+            let mut prefix = sage_constrained_generation::schema::PlannerSchemaPrefix::new(
+                &draft_schema(),
+                INDEPENDENT_READ_TOOLS,
+            )
+            .unwrap();
+            for byte in content.as_bytes() {
+                prefix.push(&[*byte]).unwrap();
+            }
+            assert!(prefix.is_complete());
+            validate_turn_json(&content).unwrap();
+            assert!(matches!(
+                parse_turn(&content, Uuid::new_v4()).unwrap(),
+                ModelTurn::Actions(_)
+            ));
+        }
+    }
+
+    #[cfg(any(feature = "qwen35-evaluation", feature = "qwen35-worker-generate"))]
+    #[test]
+    fn system_audio_plans_round_trip_through_the_full_worker_schema_and_core_validation() {
+        use crate::domain::Action;
+        use crate::system_audio::AudioRequest as R;
+        for request in [
+            R::Volume(37.5),
+            R::Delta(-12.5),
+            R::Muted(true),
+            R::Muted(false),
+        ] {
+            let action = request.action();
+            let Action::ChangeSetting {
+                namespace,
+                key,
+                value,
+            } = &action
+            else {
+                unreachable!()
+            };
+            let content = plan(vec![
+                serde_json::json!({"kind":"change_setting","payload":{"namespace":namespace,"key":key,"value":value},"depends_on":[]}),
+            ]);
+            let mut prefix = sage_constrained_generation::schema::PlannerSchemaPrefix::new(
+                &draft_schema(),
+                INDEPENDENT_READ_TOOLS,
+            )
+            .unwrap();
+            for byte in content.as_bytes() {
+                prefix.push(&[*byte]).unwrap();
+            }
+            assert!(prefix.is_complete());
+            validate_turn_json(&content).unwrap();
+            let ModelTurn::Actions(graph) = parse_turn(&content, Uuid::new_v4()).unwrap() else {
+                panic!("audio plan expected")
+            };
+            assert_eq!(graph.nodes[0].proposal.action, action);
             assert!(
-                variant["required"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&serde_json::json!("depends_on"))
-            );
-            assert_eq!(variant["additionalProperties"], false);
-            assert_eq!(
-                variant["properties"]["depends_on"]["items"]["type"],
-                "integer"
+                !graph.nodes[0]
+                    .proposal
+                    .metadata
+                    .contains_key("audio_output_anchor")
             );
         }
     }

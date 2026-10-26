@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "binding_id": "7ce1c9ce-7916-4ede-908b-1e55e89b416a",
+      "process_id": 42,
+      "window_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "window_title": "Example document",
+      "operation": "minimize",
+      "expires_at_unix_ms": 0,
+      "requires_foreground": true,
+      "before": {"minimized": false},
+      "expected": {"minimized": true}
+    },
+    {
+      "binding_id": "75aafdd1-9803-4d95-aed1-29eb4c8f62a2",
+      "process_id": 42,
+      "window_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "window_title": "Example document",
+      "operation": "restore",
+      "expires_at_unix_ms": 0,
+      "requires_foreground": false,
+      "before": {"minimized": true},
+      "expected": {"minimized": false}
+    }
+  ]
+}

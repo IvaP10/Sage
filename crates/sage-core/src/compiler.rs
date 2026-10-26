@@ -29,6 +29,8 @@ pub struct ExecutorAvailability {
     pub accessibility: bool,
     pub learned_application_control: bool,
     pub native_text_entry: bool,
+    pub native_editing: bool,
+    pub native_window_control: bool,
     pub native_activation: bool,
     pub native_toggle: bool,
     pub browser_tab_opening: bool,
@@ -42,6 +44,8 @@ impl Default for ExecutorAvailability {
             accessibility: true,
             learned_application_control: false,
             native_text_entry: false,
+            native_editing: false,
+            native_window_control: false,
             native_activation: false,
             native_toggle: false,
             browser_tab_opening: false,
@@ -73,13 +77,18 @@ impl ActionCompiler {
         availability: &ExecutorAvailability,
     ) -> CoreResult<CompiledAction> {
         crate::plan_bindings::validate_materialized(&proposal)?;
-        crate::features::validate(&proposal.action)?;
-        if !crate::features::manifests()
-            .iter()
-            .any(|manifest| manifest.enabled && manifest.id == proposal.action.kind())
+        crate::features::validate_enabled(&proposal.action)?;
+        if matches!(proposal.action, Action::ControlApplicationWindow { .. })
+            && !availability.native_window_control
         {
             return Err(CoreError::ExecutorUnavailable(
-                "This operation has no enabled feature contract".into(),
+                "The native client has not negotiated window control".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::EditApplication { .. }) && !availability.native_editing
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The connected native client has not negotiated standard editing support".into(),
             ));
         }
         if matches!(
@@ -127,9 +136,49 @@ impl ActionCompiler {
             ));
         }
         match &proposal.action {
+            Action::CreateSchedule { .. } => {
+                candidates.push(candidate(InteractionTier::StructuredIntegration,ExecutionDomain::Native,"reviewed background-task authorization"));
+            }
+            Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => {
+                candidates.push(candidate(InteractionTier::StructuredIntegration, ExecutionDomain::Native, "version-bound saved model settings"));
+            }
+            Action::SearchConversations { .. } | Action::UpdateConversation { .. } => {
+                candidates.push(candidate(
+                    InteractionTier::StructuredIntegration,
+                    ExecutionDomain::Native,
+                    "version-bound Sage conversation metadata",
+                ));
+            }
+            Action::ControlApplicationWindow { .. }
+                if availability.accessibility && availability.native_window_control =>
+            {
+                candidates.push(candidate(
+                    InteractionTier::Accessibility,
+                    ExecutionDomain::Native,
+                    "prepared native window minimized state",
+                ));
+            }
+            Action::ChangeSetting { .. } if cfg!(target_os = "macos") => {
+                crate::system_audio::AudioRequest::from_action(&proposal.action)?;
+                candidates.push(candidate(
+                    InteractionTier::StructuredIntegration,
+                    ExecutionDomain::Native,
+                    "prepared Core Audio output control",
+                ));
+            }
+            Action::EditApplication { .. }
+                if availability.accessibility && availability.native_editing =>
+            {
+                candidates.push(candidate(
+                    InteractionTier::Accessibility,
+                    ExecutionDomain::Native,
+                    "prepared standard native editing operation",
+                ))
+            }
             Action::NavigateUrl { .. }
             | Action::InspectBrowserPage {}
             | Action::SearchBrowserPage { .. }
+            | Action::FindBrowserText { .. }
             | Action::SetBrowserControl { .. }
             | Action::FillBrowserField { .. }
             | Action::SelectBrowserOption { .. }
@@ -167,7 +216,7 @@ impl ActionCompiler {
                     "scoped filesystem operation",
                 ));
             }
-            Action::OpenApplication { .. } | Action::InspectApplication { .. }
+            Action::OpenApplication { .. } | Action::CloseApplication { .. } | Action::InspectApplication { .. }
                 if availability.accessibility =>
             {
                 candidates.push(candidate(

@@ -422,10 +422,14 @@ impl AdapterBridge {
             endpoint,
             supports_control,
             supports_text_entry,
+            supports_editing,
+            supports_window,
+            supports_close,
             supports_activation,
             supports_toggle,
             supports_browser_tab,
             supports_inspection,
+            supports_application_context,
         ) = {
             let sessions = self.sessions.lock().await;
             let session = sessions.get(domain).ok_or_else(|| {
@@ -441,12 +445,23 @@ impl AdapterBridge {
                 session.endpoint.clone(),
                 session.features.contains("application_control_v1"),
                 session.features.contains("application_text_entry_v1"),
+                session.features.contains("application_editing_v1"),
+                session.features.contains("application_window_control_v1"),
+                session.features.contains("application_close_v1"),
                 session.features.contains("application_activation_v1"),
                 session.features.contains("application_toggle_v1"),
                 session.features.contains("browser_tab_opening_v2"),
                 session.features.contains("application_inspection_v1"),
+                session.features.contains(crate::application_context::FEATURE),
             )
         };
+        if operation == crate::application_context::OPERATION
+            && (domain != "native" || !supports_application_context)
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter did not negotiate application_context_v1".into(),
+            ));
+        }
         if domain == "native"
             && operation == "execute"
             && payload["action"]["type"] == "inspect_application"
@@ -472,6 +487,42 @@ impl AdapterBridge {
         {
             return Err(CoreError::ExecutorUnavailable(
                 "The connected native client did not negotiate application_control_v1".into(),
+            ));
+        }
+        if domain == "native"
+            && (matches!(
+                operation,
+                "prepare_application_edit"
+                    | "refresh_application_edit"
+                    | "observe_application_edit"
+            ) || (operation == "execute" && payload["action"]["type"] == "edit_application"))
+            && !supports_editing
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native adapter did not negotiate application_editing_v1".into(),
+            ));
+        }
+        if domain == "native"
+            && operation == "foreground_application_identity"
+            && !supports_editing
+            && !supports_window
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native client did not negotiate current-application targeting".into(),
+            ));
+        }
+        if domain == "native"
+            && (matches!(
+                operation,
+                "prepare_application_window"
+                    | "refresh_application_window"
+                    | "observe_application_window"
+            ) || (operation == "execute"
+                && payload["action"]["type"] == "control_application_window"))
+            && !supports_window
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "The native client did not negotiate application_window_control_v1".into(),
             ));
         }
         if domain == "native"
@@ -511,6 +562,13 @@ impl AdapterBridge {
                 "The native adapter did not negotiate control activation".into(),
             ));
         }
+        if domain == "native"
+            && (matches!(operation, "prepare_application_close" | "observe_application_close")
+                || (operation == "execute" && payload["action"]["type"] == "close_application"))
+            && !supports_close
+        {
+            return Err(CoreError::ExecutorUnavailable("The native adapter did not negotiate application_close_v1".into()));
+        }
         let id = if operation == "probe_control" {
             payload
                 .get("probe_lease")
@@ -528,6 +586,18 @@ impl AdapterBridge {
         };
         let (tx, rx) = oneshot::channel();
         let duration = match operation {
+            crate::application_context::OPERATION => Duration::from_millis(350),
+            "foreground_application_identity"
+            | "prepare_application_edit"
+            | "refresh_application_edit"
+            | "observe_application_edit" => Duration::from_secs(2),
+            "prepare_application_window"
+            | "refresh_application_window"
+            | "observe_application_window" => Duration::from_secs(2),
+            "execute" if payload["action"]["type"] == "control_application_window" => {
+                Duration::from_secs(2)
+            }
+            "execute" if payload["action"]["type"] == "edit_application" => Duration::from_secs(2),
             "discover_interface" => Duration::from_secs(3),
             "reference" => Duration::from_secs(2),
             _ => Duration::from_secs(30),
@@ -581,8 +651,13 @@ impl AdapterBridge {
             && matches!(
                 operation,
                 "execute"
+                    | "prepare_application_close"
+                    | "observe_application_close"
                     | "observe_application"
                     | "observe_application_control"
+                    | "prepare_application_edit"
+                    | "refresh_application_edit"
+                    | "observe_application_edit"
                     | "prepare_application_text_entry"
                     | "refresh_application_text_entry"
                     | "observe_application_text_entry"
@@ -684,6 +759,15 @@ impl AdapterBridge {
                 && matches!(
                     operation,
                     "application_identity"
+                        | "prepare_application_close"
+                        | "observe_application_close"
+                        | "foreground_application_identity"
+                        | "prepare_application_edit"
+                        | "refresh_application_edit"
+                        | "observe_application_edit"
+                        | "prepare_application_window"
+                        | "refresh_application_window"
+                        | "observe_application_window"
                         | "observe_application"
                         | "observe_application_control"
                         | "prepare_application_text_entry"
@@ -947,6 +1031,37 @@ impl PlatformController for AdapterBridge {
             "capability":capability,
             "application_target":target,
         });
+        if matches!(proposal.action, Action::CloseApplication { .. }) {
+            payload["application_close_anchor"] = serde_json::to_value(
+                crate::application_target::ApplicationCloseAnchor::from_proposal(proposal)?)?;
+            if proposal.metadata.get("application_close_session") != capability.worker_session.as_ref() {
+                return Err(CoreError::CapabilityRejected("Native close session changed".into()));
+            }
+        }
+        if matches!(proposal.action, Action::ControlApplicationWindow { .. }) {
+            payload["application_window_anchor"] = serde_json::to_value(
+                crate::application_window::WindowAnchor::from_proposal(proposal)?,
+            )?;
+            if proposal.metadata.get("application_window_session")
+                != capability.worker_session.as_ref()
+            {
+                return Err(CoreError::CapabilityRejected(
+                    "Native window session changed".into(),
+                ));
+            }
+        }
+        if matches!(proposal.action, Action::EditApplication { .. }) {
+            payload["application_edit_anchor"] = serde_json::to_value(
+                crate::application_edit::EditingAnchor::from_proposal(proposal)?,
+            )?;
+            if proposal.metadata.get("application_edit_session")
+                != capability.worker_session.as_ref()
+            {
+                return Err(CoreError::CapabilityRejected(
+                    "Native editing session changed".into(),
+                ));
+            }
+        }
         if matches!(
             &proposal.action,
             crate::domain::Action::SetApplicationControl { .. }
@@ -1039,9 +1154,9 @@ impl PlatformController for AdapterBridge {
         let data = self.request("native", "execute", payload).await?;
         if let Action::OpenUserFolder { folder, .. } = &proposal.action {
             let expected_folder = format!("{folder:?}").to_ascii_lowercase();
-            if data["folder_opened"] != true || data["folder"] != expected_folder {
+            if data["folder_open_dispatched"] != true || data["folder"] != expected_folder {
                 return Err(CoreError::VerificationFailed(
-                    "Finder did not confirm opening the requested standard folder".into(),
+                    "The adapter did not dispatch the requested standard folder".into(),
                 ));
             }
         }
@@ -1170,6 +1285,113 @@ impl Observer for PlatformObserver {
         proposal: &ActionProposal,
         receipt: &ExecutionReceipt,
     ) -> CoreResult<Observation> {
+        if let ExpectedOutcome::ApplicationWindowChanged { target, anchor } =
+            &proposal.expected_outcome
+        {
+            let session = proposal
+                .metadata
+                .get("application_window_session")
+                .ok_or_else(|| CoreError::VerificationFailed("Window session is missing".into()))?;
+            let value = self
+                .0
+                .request_in_session(
+                    "native",
+                    session,
+                    "observe_application_window",
+                    json!({"application_target":target,"anchor":anchor}),
+                )
+                .await?;
+            let observed: crate::application_target::ApplicationTarget =
+                serde_json::from_value(value["application_target"].clone())?;
+            let process_id = value["observed_process_id"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .ok_or_else(|| CoreError::VerificationFailed("Window process is missing".into()))?;
+            let binding_id: Uuid = serde_json::from_value(value["binding_id"].clone())?;
+            let window_id = value["window_id"]
+                .as_str()
+                .ok_or_else(|| CoreError::VerificationFailed("Window identity is missing".into()))?
+                .to_owned();
+            let state: crate::application_window::WindowState =
+                serde_json::from_value(value["state"].clone())?;
+            if observed != *target
+                || process_id != anchor.process_id
+                || binding_id != anchor.binding_id
+                || window_id != anchor.window_id
+                || !anchor.confirms(&state)
+            {
+                return Err(CoreError::VerificationFailed(
+                    "The window change did not match its fresh readback".into(),
+                ));
+            }
+            return Ok(Observation {
+                observed_at: Utc::now(),
+                provenance: Provenance::external(
+                    ProvenanceSource::OperatingSystem,
+                    "native_window_state",
+                ),
+                summary: format!("Verified {}", anchor.operation.label()),
+                evidence: vec![Evidence::ApplicationWindowState {
+                    target: observed,
+                    process_id,
+                    binding_id,
+                    window_id,
+                    state,
+                }],
+            });
+        }
+        if let ExpectedOutcome::ApplicationEdited { target, anchor } = &proposal.expected_outcome {
+            let session = proposal
+                .metadata
+                .get("application_edit_session")
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("Native editing session is missing".into())
+                })?;
+            let value = self
+                .0
+                .request_in_session(
+                    "native",
+                    session,
+                    "observe_application_edit",
+                    json!({"application_target":target,"anchor":anchor}),
+                )
+                .await?;
+            let observed: crate::application_target::ApplicationTarget =
+                serde_json::from_value(value["application_target"].clone())?;
+            let process_id = value["observed_process_id"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .ok_or_else(|| {
+                    CoreError::VerificationFailed("Native editing process is missing".into())
+                })?;
+            let binding_id: uuid::Uuid = serde_json::from_value(value["binding_id"].clone())?;
+            let state: crate::application_edit::EditingState =
+                serde_json::from_value(value["state"].clone())?;
+            if observed != *target
+                || process_id != anchor.process_id
+                || binding_id != anchor.binding_id
+                || !anchor.confirms(&state)
+            {
+                return Err(CoreError::VerificationFailed(
+                    "The native edit did not match its independent readback".into(),
+                ));
+            }
+            return Ok(Observation {
+                observed_at: Utc::now(),
+                provenance: Provenance::external(
+                    ProvenanceSource::OperatingSystem,
+                    "native_standard_editing",
+                ),
+                summary: format!("Verified {}", anchor.operation.label()),
+                evidence: vec![Evidence::ApplicationEdited {
+                    target: observed,
+                    process_id,
+                    binding_id,
+                    operation: anchor.operation,
+                    state,
+                }],
+            });
+        }
         if matches!(proposal.action, Action::InspectBrowserPage {}) {
             use sha2::{Digest, Sha256};
             let expected: crate::browser_target::BrowserTarget =
@@ -1318,6 +1540,28 @@ impl Observer for PlatformObserver {
                 }],
             });
         }
+        if matches!(proposal.action, Action::CloseApplication { .. }) {
+            let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+            let anchor = crate::application_target::ApplicationCloseAnchor::from_proposal(proposal)?;
+            let session = proposal.metadata.get("application_close_session").ok_or_else(||
+                CoreError::VerificationFailed("Close session is unavailable".into()))?;
+            let observed = self.0.request_in_session("native", session, "observe_application_close",
+                json!({"application_target":target,"anchor":anchor})).await?;
+            let observed_target: crate::application_target::ApplicationTarget =
+                serde_json::from_value(observed["application_target"].clone())?;
+            if observed_target != target || observed["closed"] != true
+                || observed["observed_process_id"].as_u64() != Some(u64::from(anchor.process_id))
+                || observed["binding_id"].as_str() != Some(anchor.binding_id.to_string().as_str())
+            {
+                return Err(CoreError::VerificationFailed("The approved application did not exit".into()));
+            }
+            return Ok(Observation {
+                observed_at:Utc::now(),
+                provenance:Provenance::external(ProvenanceSource::OperatingSystem,"application_close"),
+                summary:"Independently observed the approved process exited and no replacement app is running".into(),
+                evidence:vec![Evidence::ClosedApplication {target,process_id:anchor.process_id,binding_id:anchor.binding_id}],
+            });
+        }
         if matches!(
             proposal.action,
             Action::OpenApplication { .. }
@@ -1325,12 +1569,16 @@ impl Observer for PlatformObserver {
                 | Action::InspectApplication { .. }
         ) {
             let target = crate::application_target::ApplicationTarget::from_proposal(proposal)?;
+            let mut payload = json!({"application_target":target});
+            if let Action::OpenUserFolder { folder, .. } = &proposal.action {
+                payload["user_folder"] = serde_json::to_value(folder)?;
+            }
             let value = self
                 .0
                 .request(
                     "native",
                     "observe_application",
-                    json!({"application_target":target}),
+                    payload,
                 )
                 .await?;
             let observed: crate::application_target::ApplicationTarget =
@@ -1346,6 +1594,24 @@ impl Observer for PlatformObserver {
                 return Err(CoreError::VerificationFailed(
                     "Application changed after approval".into(),
                 ));
+            }
+            if let Action::OpenUserFolder { folder, .. } = &proposal.action {
+                let digest = value["folder_url_sha256"].as_str().filter(|digest|
+                    crate::features::valid_lower_hex_digest(digest));
+                if value["folder"] != serde_json::to_value(folder)? || digest.is_none()
+                    || receipt.transient_data["observed_process_id"].as_u64() != Some(u64::from(process_id))
+                {
+                    return Err(CoreError::VerificationFailed(
+                        "A fresh observation did not confirm the requested folder in the same Finder process".into(),
+                    ));
+                }
+                return Ok(Observation {
+                    observed_at: Utc::now(),
+                    provenance: Provenance::external(ProvenanceSource::OperatingSystem, "finder_folder_window"),
+                    summary: format!("Observed the {folder:?} folder in a visible signed Finder window"),
+                    evidence: vec![Evidence::OpenedUserFolder { target:observed,process_id,folder:*folder,
+                        folder_url_sha256:digest.expect("validated above").to_owned() }],
+                });
             }
             if matches!(proposal.action, Action::InspectApplication { .. })
                 && receipt.transient_data["observed_process_id"].as_u64()
@@ -1760,6 +2026,61 @@ impl Observer for PlatformObserver {
                 }],
             });
         }
+        if let ExpectedOutcome::BrowserTextFound {
+            target,
+            query_sha256,
+        } = &proposal.expected_outcome
+        {
+            let Action::FindBrowserText { query } = &proposal.action else {
+                return Err(CoreError::VerificationFailed(
+                    "Browser text-search verifier received another action".into(),
+                ));
+            };
+            let value = self
+                .0
+                .request(
+                    "browser",
+                    "find_text_readback",
+                    json!({"browser_target":target,"query":query}),
+                )
+                .await?;
+            let observed_target: crate::browser_target::BrowserTarget =
+                serde_json::from_value(value["browser_target"].clone())?;
+            observed_target.validate()?;
+            let searched = value["searched"].as_bool().unwrap_or(false);
+            let found = value["found"].as_bool().ok_or_else(|| {
+                CoreError::VerificationFailed("Browser omitted the text-search result".into())
+            })?;
+            let dispatched_result = receipt.transient_data["found"].as_bool().ok_or_else(|| {
+                CoreError::VerificationFailed(
+                    "Browser omitted the dispatched text-search result".into(),
+                )
+            })?;
+            if observed_target != *target || !searched || found != dispatched_result {
+                return Err(CoreError::VerificationFailed(
+                    "Paired page or text-search selection changed before readback".into(),
+                ));
+            }
+            return Ok(Observation {
+                observed_at: Utc::now(),
+                provenance: Provenance::external(
+                    ProvenanceSource::Browser,
+                    "paired_browser_visible_text_search",
+                ),
+                summary: if found {
+                    "Selected and verified a visible text match on the paired page".into()
+                } else {
+                    "Searched the paired page and verified that no visible match was selected"
+                        .into()
+                },
+                evidence: vec![Evidence::BrowserTextFound {
+                    target: observed_target,
+                    query_sha256: query_sha256.clone(),
+                    searched,
+                    found,
+                }],
+            });
+        }
         if let ExpectedOutcome::BrowserTabControlled {
             target,
             operation,
@@ -1767,28 +2088,69 @@ impl Observer for PlatformObserver {
             ..
         } = &proposal.expected_outcome
         {
-            if operation.is_navigation() {
-                let minimum_navigation_generation = match after {
-                    crate::domain::BrowserTabState::Navigation {
-                        navigation_generation,
-                    } => *navigation_generation,
-                    _ => {
-                        return Err(CoreError::VerificationFailed(
-                            "Browser navigation has no expected generation".into(),
-                        ));
-                    }
-                };
+            if operation.is_tab_metadata_change() {
+                let mut payload = json!({
+                    "browser_target": target,
+                    "operation": operation,
+                    "expected_state": after,
+                });
+                if operation.is_navigation() {
+                    let minimum_navigation_generation = match after {
+                        crate::domain::BrowserTabState::Navigation {
+                            navigation_generation,
+                        } => *navigation_generation,
+                        _ => {
+                            return Err(CoreError::VerificationFailed(
+                                "Browser navigation has no expected generation".into(),
+                            ));
+                        }
+                    };
+                    payload["minimum_navigation_generation"] = json!(minimum_navigation_generation);
+                }
+                if *operation == crate::domain::BrowserTabOperation::ReopenLastClosedTab {
+                    let expected_session_id = match after {
+                        crate::domain::BrowserTabState::RestoredTabSession {
+                            session_id, ..
+                        } => session_id,
+                        _ => {
+                            return Err(CoreError::VerificationFailed(
+                                "Reopened tab has no prepared session identity".into(),
+                            ));
+                        }
+                    };
+                    let restored_session_id = receipt.transient_data["session_id"]
+                        .as_str()
+                        .filter(|value| *value == expected_session_id)
+                        .ok_or_else(|| {
+                            CoreError::VerificationFailed(
+                                "Browser restored a different closed-tab session".into(),
+                            )
+                        })?;
+                    let restored_tab_id = receipt.transient_data["tab_id"]
+                        .as_i64()
+                        .and_then(|value| i32::try_from(value).ok())
+                        .filter(|value| *value >= 0)
+                        .ok_or_else(|| {
+                            CoreError::VerificationFailed(
+                                "Browser omitted the restored tab identity".into(),
+                            )
+                        })?;
+                    let restored_window_id = receipt.transient_data["window_id"]
+                        .as_i64()
+                        .and_then(|value| i32::try_from(value).ok())
+                        .filter(|value| *value >= 0)
+                        .ok_or_else(|| {
+                            CoreError::VerificationFailed(
+                                "Browser omitted the restored window identity".into(),
+                            )
+                        })?;
+                    payload["restored_session_id"] = json!(restored_session_id);
+                    payload["restored_tab_id"] = json!(restored_tab_id);
+                    payload["restored_window_id"] = json!(restored_window_id);
+                }
                 let value = self
                     .0
-                    .request(
-                        "browser",
-                        "tab_navigation_readback",
-                        json!({
-                            "browser_target": target,
-                            "operation": operation,
-                            "minimum_navigation_generation": minimum_navigation_generation,
-                        }),
-                    )
+                    .request("browser", "tab_control_metadata_readback", payload.clone())
                     .await?;
                 let tab_id = value["tab_id"]
                     .as_i64()
@@ -1812,7 +2174,33 @@ impl Observer for PlatformObserver {
                             "Browser omitted its navigation generation".into(),
                         )
                     })?;
-                if tab_id != target.tab_id || window_id != target.window_id {
+                let (expected_tab_id, expected_window_id) = match (operation, after) {
+                    (
+                        crate::domain::BrowserTabOperation::Reload
+                        | crate::domain::BrowserTabOperation::GoBack
+                        | crate::domain::BrowserTabOperation::GoForward
+                        | crate::domain::BrowserTabOperation::CloseTab,
+                        _,
+                    ) => (target.tab_id, target.window_id),
+                    (
+                        crate::domain::BrowserTabOperation::PreviousTab
+                        | crate::domain::BrowserTabOperation::NextTab,
+                        crate::domain::BrowserTabState::ActiveTab { tab_id, window_id },
+                    ) => (*tab_id, *window_id),
+                    (
+                        crate::domain::BrowserTabOperation::ReopenLastClosedTab,
+                        crate::domain::BrowserTabState::RestoredTabSession { .. },
+                    ) => (
+                        payload["restored_tab_id"].as_i64().unwrap_or(-1) as i32,
+                        payload["restored_window_id"].as_i64().unwrap_or(-1) as i32,
+                    ),
+                    _ => {
+                        return Err(CoreError::VerificationFailed(
+                            "Browser tab metadata does not match the prepared operation".into(),
+                        ));
+                    }
+                };
+                if tab_id != expected_tab_id || window_id != expected_window_id {
                     return Err(CoreError::VerificationFailed(
                         "Browser navigation readback belongs to another tab".into(),
                     ));
@@ -1824,7 +2212,7 @@ impl Observer for PlatformObserver {
                         "paired_browser_tab_navigation_metadata",
                     ),
                     summary: "Verified a navigation generation for the requested Chrome tab using tab metadata only".into(),
-                    evidence: vec![Evidence::BrowserTabNavigation {
+                    evidence: vec![Evidence::BrowserTabMetadata {
                         tab_id,
                         window_id,
                         operation: *operation,

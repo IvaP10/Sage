@@ -10,6 +10,7 @@ members = [
   "crates/sage-kernels",
   "crates/sage-model-package",
   "crates/sage-host-memory",
+  "crates/sage-system-audio",
   "crates/sage-metal",
   "crates/sage-browser-worker",
   "crates/sage-inference-worker",

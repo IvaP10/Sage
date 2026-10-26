@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 pub mod agency;
+pub mod application_context;
+pub mod application_edit;
 pub mod application_target;
+pub mod application_window;
 pub mod audit;
 pub mod authorization;
 pub mod browser_launch;
@@ -11,6 +14,7 @@ mod commands;
 pub mod compiler;
 pub mod config;
 pub mod context;
+pub mod conversation_control;
 pub mod contracts;
 pub mod decisions;
 #[cfg(debug_assertions)]
@@ -40,6 +44,7 @@ pub mod journal;
 pub mod knowledge;
 mod learning;
 pub mod model;
+pub mod model_control;
 pub mod model_configuration;
 pub mod network;
 pub mod observation;
@@ -60,9 +65,12 @@ pub mod redaction;
 pub mod resources;
 mod runtime;
 mod scheduling;
+pub mod schedule_control;
 pub mod secrets;
 pub mod setup;
+pub mod skills;
 pub mod storage;
+pub mod system_audio;
 pub mod task_handoff;
 mod transitions;
 mod undo;

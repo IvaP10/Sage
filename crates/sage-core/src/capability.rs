@@ -277,6 +277,27 @@ fn requirements(
     use CapabilityOperation as Op;
 
     let (resource, operations) = match action {
+        Action::CreateSchedule { .. } => (
+            CapabilityResource::Setting { namespace:"sage".into(),key:"schedules".into() },
+            BTreeSet::from([Op::Observe,Op::Create]),
+        ),
+        Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => (
+            CapabilityResource::Setting { namespace:"sage".into(), key:"models".into() },
+            if matches!(action, Action::SelectModelConnection { .. }) {
+                BTreeSet::from([Op::Observe, Op::Write])
+            } else { BTreeSet::from([Op::Read, Op::Observe]) },
+        ),
+        Action::SearchConversations { .. } | Action::UpdateConversation { .. } => (
+            CapabilityResource::Setting {
+                namespace: "sage".into(),
+                key: crate::conversation_control::resource_key(action)?,
+            },
+            if matches!(action, Action::UpdateConversation { .. }) {
+                BTreeSet::from([Op::Observe, Op::Write])
+            } else {
+                BTreeSet::from([Op::Read, Op::Observe])
+            },
+        ),
         Action::FetchPublic { url, .. } => (
             CapabilityResource::NetworkRoute { url: url.clone() },
             BTreeSet::from([Op::Read, Op::Network]),
@@ -357,7 +378,7 @@ fn requirements(
                 BTreeSet::from([Op::Observe]),
             )
         }
-        Action::BrowserTabControl { .. } => {
+        Action::BrowserTabControl { .. } | Action::FindBrowserText { .. } => {
             let target: crate::browser_target::BrowserTarget =
                 serde_json::from_str(metadata.get("browser_target").ok_or_else(|| {
                     CoreError::CapabilityRejected("Paired browser target is missing".into())
@@ -399,14 +420,18 @@ fn requirements(
                 BTreeSet::from([Op::Observe, Op::Control, Op::Network]),
             )
         }
-        // Keep CloseApplication in the persisted action schema for replay and
-        // migration compatibility, but do not issue it authority until Sage
-        // can bind closure to its own launch receipt and verified restoration.
-        Action::CloseApplication { .. } => {
-            return Err(CoreError::ExecutorUnavailable(
-                "Application closure requires verified Sage launch ownership and restoration"
-                    .into(),
-            ));
+        Action::CloseApplication { application } => {
+            let target: crate::application_target::ApplicationTarget = serde_json::from_str(
+                metadata.get("application_target").ok_or_else(|| CoreError::CapabilityRejected("Application quit identity is missing".into()))?)?;
+            target.validate()?;
+            if &target.identifier != application {
+                return Err(CoreError::CapabilityRejected("Application quit identity differs".into()));
+            }
+            let anchor: crate::application_target::ApplicationCloseAnchor = serde_json::from_str(
+                metadata.get("application_close_anchor").ok_or_else(|| CoreError::CapabilityRejected("Application quit process binding is missing".into()))?)?;
+            anchor.validate()?;
+            (CapabilityResource::Application { identifier:application.clone() },
+             BTreeSet::from([Op::Observe, Op::Control]))
         }
         Action::InspectApplication { application } => (
             CapabilityResource::Application {
@@ -427,7 +452,15 @@ fn requirements(
                 operations,
             )
         }
-        Action::OpenApplication { application }
+        Action::EditApplication {
+            application: Some(application),
+            ..
+        }
+        | Action::ControlApplicationWindow {
+            application: Some(application),
+            ..
+        }
+        | Action::OpenApplication { application }
         | Action::OpenUserFolder { application, .. }
         | Action::SetApplicationControl { application, .. }
         | Action::ActivateApplicationControl { application, .. }
@@ -441,6 +474,16 @@ fn requirements(
             },
             BTreeSet::from([Op::Observe, Op::Control]),
         ),
+        Action::EditApplication {
+            application: None, ..
+        }
+        | Action::ControlApplicationWindow {
+            application: None, ..
+        } => {
+            return Err(CoreError::CapabilityRejected(
+                "The foreground editing target is not prepared".into(),
+            ));
+        }
         Action::NavigateUrl { url, .. } | Action::DownloadFile { url, .. } => (
             CapabilityResource::BrowserOrigin {
                 origin: origin_from_url(url)?,
@@ -491,7 +534,7 @@ fn requirements(
                 namespace: namespace.clone(),
                 key: key.clone(),
             },
-            BTreeSet::from([Op::Write]),
+            BTreeSet::from([Op::Observe, Op::Write]),
         ),
         Action::WaitForCondition { .. } => (
             CapabilityResource::UserInteraction,
@@ -614,14 +657,34 @@ mod v2_tests {
     }
 
     #[test]
-    fn application_close_is_not_authorized_without_a_verified_launch_receipt() {
+    fn application_close_is_not_authorized_without_a_prepared_process() {
         let action = Action::CloseApplication {
             application: "com.example.browser".into(),
         };
         assert!(matches!(
             requirements(&action, &std::collections::BTreeMap::new()),
-            Err(CoreError::ExecutorUnavailable(_))
+            Err(CoreError::CapabilityRejected(_))
         ));
+        let target = crate::preparation::tests::target();
+        let action = Action::CloseApplication { application:target.identifier.clone() };
+        let anchor = crate::application_target::ApplicationCloseAnchor {
+            binding_id:Uuid::new_v4(),process_id:256,
+            expires_at_unix_ms:chrono::Utc::now().timestamp_millis()+60_000,
+        };
+        let mut metadata = std::collections::BTreeMap::from([
+            ("application_target".into(),serde_json::to_string(&target).unwrap()),
+            ("application_close_anchor".into(),serde_json::to_string(&anchor).unwrap()),
+        ]);
+        assert!(requirements(&action,&metadata).is_ok());
+        for bad in [
+            crate::application_target::ApplicationCloseAnchor { process_id:0,..anchor.clone() },
+            crate::application_target::ApplicationCloseAnchor { binding_id:Uuid::nil(),..anchor.clone() },
+            crate::application_target::ApplicationCloseAnchor { expires_at_unix_ms:0,..anchor.clone() },
+            crate::application_target::ApplicationCloseAnchor { expires_at_unix_ms:i64::MAX,..anchor.clone() },
+        ] {
+            metadata.insert("application_close_anchor".into(),serde_json::to_string(&bad).unwrap());
+            assert!(requirements(&action,&metadata).is_err());
+        }
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,6 +20,8 @@ use crate::storage::LocalStore;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<crate::skills::SkillTemplate>,
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
@@ -64,6 +66,11 @@ impl Skill {
                 &self.synthesis_digest,
             ))?
         };
+        let bytes = if let Some(template) = &self.template {
+            serde_json::to_vec(&(bytes, template))?
+        } else {
+            bytes
+        };
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
     pub fn is_reviewed(&self) -> bool {
@@ -72,7 +79,7 @@ impl Skill {
             && self.digest().ok().as_ref() == self.reviewed_digest.as_ref()
             && self.reviewed_digest.is_some()
     }
-    pub fn preview(&self) -> CoreResult<String> {
+    pub(crate) fn ordered_nodes(&self) -> CoreResult<Vec<&ActionNode>> {
         self.graph
             .validate(self.source_task_id)
             .map_err(CoreError::InvalidAction)?;
@@ -86,12 +93,17 @@ impl Skill {
                 }
             }
         }
+        Ok(ordered)
+    }
+
+    pub fn preview(&self) -> CoreResult<String> {
+        let ordered = self.ordered_nodes()?;
         let step_numbers = ordered
             .iter()
             .enumerate()
             .map(|(index, node)| (node.proposal.id, index + 1))
             .collect();
-        ordered
+        let steps = ordered
             .into_iter()
             .enumerate()
             .map(|(i, node)| {
@@ -101,7 +113,50 @@ impl Skill {
                 Ok(format!("{}. {}", i + 1, preview))
             })
             .collect::<CoreResult<Vec<_>>>()
-            .map(|steps| steps.join("\n\n"))
+            .map(|steps| steps.join("\n\n"))?;
+        let Some(template) = &self.template else {
+            return Ok(steps);
+        };
+        crate::skills::validate_template(self)?;
+        if template.parameters.is_empty() {
+            return Ok(steps);
+        }
+        let parameters = template
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let default = parameter
+                    .default
+                    .as_ref()
+                    .map(|value| format!("; default: {value}"))
+                    .unwrap_or_else(|| "; required for each run".into());
+                format!(
+                    "{} ({:?}{default}): {}",
+                    parameter.name, parameter.kind, parameter.description
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bindings = template
+            .bindings
+            .iter()
+            .map(|binding| {
+                let field = binding
+                    .pointer
+                    .trim_start_matches('/')
+                    .replace("~1", "/")
+                    .replace("~0", "~")
+                    .replace('/', " → ");
+                format!(
+                    "Step {} · {} uses {}",
+                    step_numbers[&binding.action_id], field, binding.parameter
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(format!(
+            "Parameters\n{parameters}\n\nParameter uses\n{bindings}\n\nRecorded example steps (inputs are substituted for each run)\n\n{steps}"
+        ))
     }
 }
 
@@ -110,16 +165,83 @@ pub struct Workflow {
     pub id: Uuid,
     pub name: String,
     pub skill_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skill_arguments: BTreeMap<Uuid, BTreeMap<String, serde_json::Value>>,
     pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Trigger {
-    Once { at: DateTime<Utc> },
-    Interval { seconds: u64 },
-    FolderChanged { path: std::path::PathBuf },
-    Condition { condition: Condition },
+    Once {
+        at: DateTime<Utc>,
+    },
+    Interval {
+        seconds: u64,
+    },
+    /// Weekdays are Monday=0 through Sunday=6, in the Mac's local timezone.
+    Weekly {
+        weekdays: BTreeSet<u32>,
+        hour: u32,
+        minute: u32,
+    },
+    FolderChanged {
+        path: std::path::PathBuf,
+    },
+    Condition {
+        condition: Condition,
+    },
+}
+
+pub fn next_weekly_occurrence(
+    weekdays: &BTreeSet<u32>,
+    hour: u32,
+    minute: u32,
+    after: DateTime<Utc>,
+) -> CoreResult<DateTime<Utc>> {
+    next_weekly_in(&chrono::Local, weekdays, hour, minute, after)
+}
+
+fn next_weekly_in<T: TimeZone>(
+    timezone: &T,
+    weekdays: &BTreeSet<u32>,
+    hour: u32,
+    minute: u32,
+    after: DateTime<Utc>,
+) -> CoreResult<DateTime<Utc>> {
+    if weekdays.is_empty() || weekdays.iter().any(|day| *day > 6) || hour > 23 || minute > 59 {
+        return Err(CoreError::InvalidAction(
+            "Choose valid weekdays and a local time for the weekly task".into(),
+        ));
+    }
+    let date = after.with_timezone(timezone).date_naive();
+    // A nonexistent local time is skipped. During a repeated clock hour use
+    // the first occurrence only, preventing a second firing that day. Never add a fixed 604800
+    // seconds: calendar recurrence must follow daylight-saving transitions.
+    for offset in 0..=14 {
+        let Some(day) = date.checked_add_days(chrono::Days::new(offset)) else {
+            break;
+        };
+        if !weekdays.contains(&day.weekday().num_days_from_monday()) {
+            continue;
+        }
+        let Some(candidate) = day.and_hms_opt(hour, minute, 0) else {
+            continue;
+        };
+        let candidates = match timezone.from_local_datetime(&candidate) {
+            chrono::LocalResult::Single(value) => vec![value.with_timezone(&Utc)],
+            chrono::LocalResult::Ambiguous(first, second) => {
+                vec![first.with_timezone(&Utc), second.with_timezone(&Utc)]
+            }
+            chrono::LocalResult::None => Vec::new(),
+        };
+        if let Some(next) = candidates.into_iter().min().filter(|time| *time > after) {
+            return Ok(next);
+        }
+    }
+    Err(CoreError::InvalidAction(
+        "No valid weekly occurrence was found within two weeks".into(),
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,9 +522,16 @@ impl LocalStore {
     }
 
     pub fn capture_skill(&self, task: &Task, name: &str) -> CoreResult<Skill> {
+        let skill = Self::skill_draft(task, name)?;
+        self.save_skill(&skill)?;
+        Ok(skill)
+    }
+
+    pub(crate) fn skill_draft(task: &Task, name: &str) -> CoreResult<Skill> {
         if task.is_setup_check()
             || task.status != TaskStatus::Succeeded
             || task.undo.is_some()
+            || !task.undone_actions.is_empty()
             || task.actions.is_empty()
             || task
                 .current_actions()
@@ -434,6 +563,7 @@ impl LocalStore {
             ));
         }
         let skill = Skill {
+            template: None,
             schema_version: 2,
             reviewed_digest: None,
             synthesized_from: Vec::new(),
@@ -447,11 +577,11 @@ impl LocalStore {
             enabled: false,
             created_at: Utc::now(),
         };
-        self.save_skill(&skill)?;
         Ok(skill)
     }
 
     pub fn save_skill(&self, skill: &Skill) -> CoreResult<()> {
+        crate::skills::validate_template(skill)?;
         skill
             .graph
             .validate(skill.source_task_id)
@@ -481,14 +611,25 @@ impl LocalStore {
     }
 
     pub fn save_workflow(&self, workflow: &Workflow) -> CoreResult<()> {
+        let encoded = serde_json::to_string(workflow)?;
+        if encoded.len() > 1024 * 1024 || crate::knowledge::contains_sensitive(&encoded) {
+            return Err(CoreError::InvalidAction(
+                "Workflow inputs contain sensitive data or exceed one MiB".into(),
+            ));
+        }
         if workflow.name.trim().is_empty()
             || workflow.skill_ids.is_empty()
             || workflow.skill_ids.len() > 16
+            || workflow
+                .skill_arguments
+                .keys()
+                .any(|id| !workflow.skill_ids.contains(id))
         {
             return Err(CoreError::InvalidAction(
                 "A workflow needs a name and 1–16 skills.".into(),
             ));
         }
+        let mut action_count = 0usize;
         for id in &workflow.skill_ids {
             let Some(skill) = self.skill(*id)? else {
                 return Err(CoreError::InvalidAction(
@@ -500,6 +641,17 @@ impl LocalStore {
                     "A workflow references an unavailable skill.".into(),
                 ));
             }
+            action_count += skill.graph.nodes.len();
+            if action_count > crate::model::MAX_PLAN_ACTIONS {
+                return Err(CoreError::InvalidAction(
+                    "Workflow exceeds the 32-action run budget".into(),
+                ));
+            }
+            crate::skills::instantiate(
+                &skill,
+                workflow.skill_arguments.get(id).unwrap_or(&BTreeMap::new()),
+                Uuid::new_v4(),
+            )?;
         }
         self.with_connection(|db| {db.execute("INSERT INTO workflows VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json",params![workflow.id.to_string(),serde_json::to_string(workflow)?])?;Ok(())})
     }
@@ -524,7 +676,14 @@ impl LocalStore {
                     "A source routine changed or is no longer enabled. Review the skill and workflow before running.".into(),
                 ));
             }
-            let mut expanded = instantiate(&skill.graph, task_id)?;
+            let mut expanded = crate::skills::instantiate(
+                &skill,
+                workflow
+                    .skill_arguments
+                    .get(&id)
+                    .unwrap_or(&BTreeMap::new()),
+                task_id,
+            )?;
             for node in &mut expanded.nodes {
                 if node.depends_on.is_empty() {
                     node.depends_on.extend(&previous);
@@ -581,6 +740,23 @@ impl LocalStore {
         schedule: &Schedule,
         baseline: Option<&str>,
     ) -> CoreResult<()> {
+        self.persist_schedule(schedule, baseline, false)
+    }
+
+    pub(crate) fn create_schedule_once(
+        &self,
+        schedule: &Schedule,
+        baseline: Option<&str>,
+    ) -> CoreResult<()> {
+        self.persist_schedule(schedule, baseline, true)
+    }
+
+    fn persist_schedule(
+        &self,
+        schedule: &Schedule,
+        baseline: Option<&str>,
+        create_only: bool,
+    ) -> CoreResult<()> {
         if schedule.enabled
             && (schedule.expires_at.is_none_or(|expiry| {
                 expiry <= Utc::now() || expiry > Utc::now() + Duration::days(90)
@@ -606,6 +782,14 @@ impl LocalStore {
                 "Intervals must be between one minute and one year.".into(),
             ));
         }
+        if let Trigger::Weekly {
+            weekdays,
+            hour,
+            minute,
+        } = &schedule.trigger
+        {
+            next_weekly_occurrence(weekdays, *hour, *minute, Utc::now())?;
+        }
         let folder_path = match &schedule.trigger {
             Trigger::FolderChanged { path } => Some(folder_path_text(path)?),
             _ => None,
@@ -628,8 +812,14 @@ impl LocalStore {
         }
         self.with_connection(|db| {
             let tx = db.transaction()?;
+            if create_only {
+                let now = Utc::now().to_rfc3339();
+                tx.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES(?1,?2,?3,?3)",
+                    params![schedule.conversation_id.to_string(),crate::knowledge::clipped(&schedule.name,100),now])?;
+            }
             tx.execute(
-                "INSERT INTO schedules VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json,enabled=excluded.enabled,next_run_at=excluded.next_run_at",
+                if create_only { "INSERT INTO schedules VALUES(?1,?2,?3,?4)" }
+                else { "INSERT INTO schedules VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json,enabled=excluded.enabled,next_run_at=excluded.next_run_at" },
                 params![schedule.id.to_string(),serde_json::to_string(schedule)?,schedule.enabled,schedule.next_run_at.to_rfc3339()],
             )?;
             if let Some(path) = folder_path {
@@ -660,11 +850,15 @@ impl LocalStore {
         let previous = serde_json::to_string(schedule)?;
         let mut candidate = schedule.clone();
         candidate.trigger_pending = false;
-        candidate.next_run_at = now
-            + Duration::seconds(match candidate.trigger {
-                Trigger::Interval { seconds } => seconds as i64,
-                _ => 60,
-            });
+        candidate.next_run_at = match &candidate.trigger {
+            Trigger::Weekly {
+                weekdays,
+                hour,
+                minute,
+            } => next_weekly_occurrence(weekdays, *hour, *minute, now)?,
+            Trigger::Interval { seconds } => now + Duration::seconds(*seconds as i64),
+            _ => now + Duration::seconds(60),
+        };
         if matches!(candidate.trigger, Trigger::Once { .. }) {
             candidate.enabled = false;
         }
@@ -943,6 +1137,74 @@ impl FolderMonitor {
 #[cfg(test)]
 mod v2_tests {
     use super::*;
+
+    #[test]
+    fn weekly_recurrence_uses_weekdays_and_local_clock_time_without_duplicate_firings() {
+        let timezone = chrono::FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+        let after = DateTime::parse_from_rfc3339("2026-10-26T12:00:00+05:30")
+            .unwrap()
+            .with_timezone(&Utc);
+        let weekdays = BTreeSet::from([6]);
+        let next = next_weekly_in(&timezone, &weekdays, 20, 0, after).unwrap();
+        assert_eq!(next.to_rfc3339(), "2026-11-01T14:30:00+00:00");
+        assert_eq!(
+            next_weekly_in(&timezone, &weekdays, 20, 0, next).unwrap(),
+            next + Duration::days(7)
+        );
+        assert_eq!(
+            next_weekly_in(&timezone, &weekdays, 20, 0, next - Duration::seconds(1)).unwrap(),
+            next
+        );
+        assert_eq!(
+            next_weekly_in(&timezone, &BTreeSet::from([1, 3]), 8, 45, after)
+                .unwrap()
+                .with_timezone(&timezone)
+                .weekday(),
+            chrono::Weekday::Tue
+        );
+        for (days, hour, minute) in [
+            (BTreeSet::new(), 8, 0),
+            (BTreeSet::from([7]), 8, 0),
+            (weekdays.clone(), 24, 0),
+            (weekdays, 8, 60),
+        ] {
+            assert!(next_weekly_in(&timezone, &days, hour, minute, after).is_err());
+        }
+    }
+
+    #[test]
+    fn weekly_claim_persists_one_future_calendar_occurrence_and_consumes_one_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = LocalStore::open_encrypted(
+            &directory.path().join("state.db"),
+            &crate::secrets::SecretBytes::new(vec![61; 32]),
+        )
+        .unwrap();
+        store.migrate_workflows().unwrap();
+        let mut value = schedule();
+        value.trigger = Trigger::Weekly {
+            weekdays: BTreeSet::from([0, 1, 2, 3, 4, 5, 6]),
+            hour: 20,
+            minute: 0,
+        };
+        store.save_schedule(&value).unwrap();
+        let original = value.clone();
+        let claim = store.claim_schedule(&mut value).unwrap().unwrap();
+        assert_eq!(value.remaining_runs, original.remaining_runs - 1);
+        assert!(value.next_run_at > Utc::now());
+        assert!(store.claim_schedule(&mut value).unwrap().is_none());
+        assert!(
+            store
+                .claim_schedule(&mut original.clone())
+                .unwrap()
+                .is_none()
+        );
+        store.finish_schedule_claim(claim, None).unwrap();
+        assert_eq!(
+            store.schedule(value.id).unwrap().unwrap().next_run_at,
+            value.next_run_at
+        );
+    }
     fn schedule() -> Schedule {
         Schedule {
             trigger_pending: false,

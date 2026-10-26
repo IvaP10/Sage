@@ -149,6 +149,7 @@ final class AppModel {
     var memories: [MemoryRecord] = []
     var memoryEnabled = true
     var skills: [SkillRecord] = []
+    var skillPreview: SkillPreviewRecord?
     var workflows: [WorkflowRecord] = []
     var schedules: [ScheduleRecord] = []
     var routineLearningEnabled = false
@@ -227,8 +228,10 @@ final class AppModel {
     var voiceTranscript = ""
     var voiceNotice: String?
     var companionShortcutPreference = UserDefaults.standard.string(forKey: "companionShortcutPreference")
-        ?? "command_shift_space"
+        ?? "command_option_tap"
     var companionShortcutStatus = "Starting…"
+    private(set) var desktopCompanionEnabled = UserDefaults.standard.bool(forKey: "desktopCompanionEnabled")
+    @ObservationIgnored var onDesktopCompanionPreferenceChange: (@MainActor (Bool) -> Void)?
     @ObservationIgnored var onCompanionShortcutPreferenceChange: (@MainActor (String) -> Void)?
     var dictationShortcutPreference = UserDefaults.standard.string(forKey: "dictationShortcutPreference")
         ?? "control_option_d"
@@ -253,6 +256,7 @@ final class AppModel {
     private(set) var draftActive = false
     private(set) var streamedResponses: [String: String] = [:]
     private(set) var stoppingTaskIDs: Set<String> = []
+    private(set) var stoppingAllTasks = false
     var refreshNotice: String?
     private(set) var intentPreview: Sage_Ipc_V2_IntentPreview?
     private let intentStreamID = UUID().uuidString.lowercased()
@@ -673,6 +677,11 @@ final class AppModel {
         finalizeStream: Bool = false
     ) {
         let request = (requestOverride ?? composerText).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !streamedPrefix && VoiceReflex.requestsGlobalStop(request) {
+            composerText = ""
+            stopAllTasks()
+            return
+        }
         let earlyPrefix = streamedPrefix
         guard connectionState == .connected, interactionModeReady, !historyAccess.isPending, !request.isEmpty,
               earlyPrefix || finalizeStream || !isSubmitting else { return }
@@ -798,6 +807,12 @@ final class AppModel {
         companionShortcutPreference = choiceID
         UserDefaults.standard.set(choiceID, forKey: "companionShortcutPreference")
         onCompanionShortcutPreferenceChange?(choiceID)
+    }
+
+    func setDesktopCompanionEnabled(_ enabled: Bool) {
+        desktopCompanionEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "desktopCompanionEnabled")
+        onDesktopCompanionPreferenceChange?(enabled)
     }
 
     func setDictationShortcutPreference(_ choiceID: String) {
@@ -1087,6 +1102,19 @@ final class AppModel {
                 stoppingTaskIDs.remove(taskID)
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    func stopAllTasks() {
+        stopSpokenReply()
+        cancelVoiceInput()
+        if learningSessionID != nil { stopLearningSession() }
+        if peerPairingBusy { cancelSagePeerPairing() }
+        stoppingAllTasks = true
+        stoppingTaskIDs.formUnion(tasks.filter { !isFinished($0.status) }.map(\.taskID))
+        Task {
+            do { try await client.stopAllTasks() }
+            catch { stoppingAllTasks = false; errorMessage = error.localizedDescription }
         }
     }
 
@@ -2111,6 +2139,12 @@ final class AppModel {
         let formatter = ISO8601DateFormatter()
         let trigger: [String: Any]
         if !folder.isEmpty { trigger = ["kind": "folder_changed", "path": folder] }
+        else if interval == -1 {
+            let calendar = Calendar.current
+            let weekday = (calendar.component(.weekday, from: date) + 5) % 7
+            trigger = ["kind": "weekly", "weekdays": [weekday],
+                       "hour": calendar.component(.hour, from: date), "minute": calendar.component(.minute, from: date)]
+        }
         else if interval > 0 { trigger = ["kind": "interval", "seconds": interval] }
         else { trigger = ["kind": "once", "at": formatter.string(from: date)] }
         let record: [String: Any] = ["id": UUID().uuidString.lowercased(), "name": name, "request": request,
@@ -2400,6 +2434,7 @@ final class AppModel {
             showNextDecision()
             let previousStatuses = Dictionary(tasks.map { ($0.taskID, $0.status) }, uniquingKeysWith: { first, _ in first })
             tasks = snapshot.tasks
+            if tasks.allSatisfy({ isFinished($0.status) }) { stoppingAllTasks = false }
             for task in tasks {
                 settleTaskPresentation(task, previousStatus: previousStatuses[task.taskID])
             }
@@ -2478,6 +2513,7 @@ final class AppModel {
             decisionInbox[decision.id] = decision
             showNextDecision()
         case .error(let error):
+            if error.taskID.isEmpty { stoppingAllTasks = false }
             if setup.recognizesCancellation(error.requestID) { return }
             if setup.recognizes(error.requestID) {
                 setup.fail(error.requestID, message: error.message)
@@ -2546,6 +2582,7 @@ final class AppModel {
         case .workflowState(let state):
             if let data = try? decodeKnowledge(WorkflowData.self, state.json) {
                 skills = data.skills; workflows = data.workflows; schedules = data.schedules
+                skillPreview = data.skillPreview
                 routineLearningEnabled = data.routineLearningEnabled ?? false
                 routines = data.routines ?? []
                 routineFamilies = data.routineFamilies ?? []
@@ -2865,6 +2902,7 @@ final class AppModel {
     ) {
         if isFinished(task.status) {
             stoppingTaskIDs.remove(task.taskID)
+            if previousStatus != task.status { refreshModelConfiguration() }
             if task.taskID == activeStreamedVoiceTaskID {
                 activeStreamedVoiceTaskID = nil
                 voiceStreamPrefixSubmitted = false
@@ -2980,6 +3018,7 @@ final class AppModel {
                 }
                 return
             }
+            if VoiceReflex.requestsGlobalStop(command) { stopAllTasks(); return }
             switch VoiceReflex.parse(command) {
             case .stop?, .hold?:
                 prepareIntent(command, voice: true)

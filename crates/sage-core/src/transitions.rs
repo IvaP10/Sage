@@ -66,6 +66,9 @@ impl VerifiedAction {
             ));
         }
         crate::verification::Verifier.verify(&proposal.expected_outcome, observation)?;
+        crate::conversation_control::verify_output(proposal, receipt, observation)?;
+        crate::model_control::verify_output(proposal, receipt, observation)?;
+        crate::schedule_control::verify_output(proposal, receipt, observation)?;
         if let crate::domain::Action::ListDirectory {
             path,
             page_size,

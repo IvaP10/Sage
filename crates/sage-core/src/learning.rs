@@ -1397,6 +1397,7 @@ impl LocalStore {
                 .into());
             }
             let skill = Skill {
+                template: None,
                 schema_version: 2,
                 reviewed_digest: None,
                 synthesized_from: family.source_routines.clone(),

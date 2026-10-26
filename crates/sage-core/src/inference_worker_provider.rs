@@ -131,6 +131,7 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
                 TurnContext {
                     planning: context,
                     results: Vec::new(),
+                    previous_calls: Vec::new(),
                     destination: None,
                 },
                 None,
@@ -138,7 +139,7 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
             .await?
         {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => Err(CoreError::Model(
                 "The local Qwen planner returned an answer where a plan was required".into(),
             )),
         }
@@ -162,6 +163,7 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
                 TurnContext {
                     planning,
                     results,
+                    previous_calls: crate::model::previous_tool_calls(&context.task)?,
                     destination: None,
                 },
                 None,
@@ -169,7 +171,7 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
             .await?
         {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => Err(CoreError::Model(
                 "The local Qwen planner returned an answer where a replacement plan was required"
                     .into(),
             )),

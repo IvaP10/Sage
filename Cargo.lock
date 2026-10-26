@@ -1941,6 +1941,7 @@ dependencies = [
  "sage-protocol",
  "sage-qwen-tokenizer",
  "sage-qwen35-runtime",
+ "sage-system-audio",
  "sage-upnp-av",
  "sage-worker-fd",
  "serde",
@@ -2093,6 +2094,14 @@ dependencies = [
  "sha2",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "sage-system-audio"
+version = "1.0.1"
+dependencies = [
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
