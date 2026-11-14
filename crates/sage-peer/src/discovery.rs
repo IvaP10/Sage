@@ -355,27 +355,37 @@ impl LanDiscoveryService {
             socket2::Type::DGRAM,
             Some(socket2::Protocol::UDP),
         )
-        .map_err(|_| PeerError::DiscoveryIo)?;
+        .map_err(discovery_socket_error("create socket"))?;
+        // Multicast receivers on this host must be able to share the group's
+        // UDP port. Each datagram still passes the signature/cache checks.
+        socket
+            .set_reuse_address(true)
+            .map_err(discovery_socket_error("reuse address"))?;
+        #[cfg(target_os = "macos")]
+        socket
+            .set_reuse_port(true)
+            .map_err(discovery_socket_error("reuse multicast port"))?;
         socket
             .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port).into())
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("bind multicast port"))?;
         socket
             .set_multicast_if_v4(&interface)
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("select multicast interface"))?;
         socket
             .join_multicast_v4(&multicast_group, &interface)
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("join multicast group"))?;
         socket
             .set_multicast_ttl_v4(1)
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("set multicast lifetime"))?;
         socket
             .set_multicast_loop_v4(true)
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("enable multicast loopback"))?;
         socket
             .set_nonblocking(true)
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("set nonblocking socket"))?;
         let socket = std::net::UdpSocket::from(socket);
-        let socket = UdpSocket::from_std(socket).map_err(|_| PeerError::DiscoveryIo)?;
+        let socket = UdpSocket::from_std(socket)
+            .map_err(discovery_socket_error("register multicast socket"))?;
         Ok(Self {
             socket,
             destination: SocketAddr::V4(SocketAddrV4::new(multicast_group, multicast_port)),
@@ -402,7 +412,7 @@ impl LanDiscoveryService {
             .socket
             .send_to(announcement.as_bytes(), self.destination)
             .await
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("send announcement"))?;
         if sent != PEER_DISCOVERY_DATAGRAM_BYTES {
             return Err(PeerError::DiscoveryIo);
         }
@@ -420,7 +430,7 @@ impl LanDiscoveryService {
             .socket
             .recv_from(&mut packet)
             .await
-            .map_err(|_| PeerError::DiscoveryIo)?;
+            .map_err(discovery_socket_error("receive announcement"))?;
         if !self.rate_limit.admit(Instant::now()) {
             return Ok(None);
         }
@@ -432,6 +442,13 @@ impl LanDiscoveryService {
             return Ok(None);
         };
         Ok(cache.observe(announcement, source, now_unix_seconds, Instant::now()))
+    }
+}
+
+fn discovery_socket_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> PeerError {
+    move |error| PeerError::DiscoverySocket {
+        operation,
+        kind: error.kind(),
     }
 }
 
@@ -803,6 +820,40 @@ mod tests {
                 .await,
             Err(PeerError::Expired)
         ));
+    }
+
+    #[tokio::test]
+    async fn independent_multicast_receivers_share_the_group_port_and_discover_each_other() {
+        let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let group = Ipv4Addr::new(239, 255, 42, 17);
+        let mut first =
+            PeerPairingNetwork::bind_multicast(identity(25), Ipv4Addr::LOCALHOST, group, port)
+                .await
+                .unwrap();
+        let mut second =
+            PeerPairingNetwork::bind_multicast(identity(26), Ipv4Addr::LOCALHOST, group, port)
+                .await
+                .unwrap();
+        let first_id = first.local_peer_id();
+        let second_id = second.local_peer_id();
+        let (a, b) = tokio::join!(
+            first.discover_for(Duration::from_millis(500)),
+            second.discover_for(Duration::from_millis(500))
+        );
+        assert!(
+            a.unwrap()
+                .iter()
+                .any(|candidate| candidate.peer_id() == second_id)
+        );
+        assert!(
+            b.unwrap()
+                .iter()
+                .any(|candidate| candidate.peer_id() == first_id)
+        );
     }
 
     #[tokio::test]

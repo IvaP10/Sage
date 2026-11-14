@@ -98,6 +98,18 @@ pub struct Task {
     /// grants; changing or deleting one prevents further skill dispatch.
     #[serde(default)]
     pub reviewed_skill_bindings: BTreeMap<Uuid, String>,
+    /// Untrusted planner metadata only. Selecting schemas grants no authority
+    /// and contributes no completed action or verification fact.
+    #[serde(default)]
+    pub tool_selection: Option<crate::tool_discovery::ToolSelection>,
+    #[serde(default)]
+    pub tool_selection_rounds: u8,
+    #[serde(default)]
+    pub tool_selection_result_count: usize,
+    #[serde(default)]
+    pub model_argument_retries: u8,
+    #[serde(default)]
+    pub planner_argument_feedback: Option<crate::model_arguments::ArgumentFeedback>,
     /// Marks an explicit foreground-reference lookup as consumed. Raw
     /// selection text stays in the active run only and is never serialized.
     #[serde(default)]
@@ -149,6 +161,11 @@ impl Task {
             synthesized_skill_sources: Vec::new(),
             synthesized_skill_lineages: Vec::new(),
             reviewed_skill_bindings: BTreeMap::new(),
+            tool_selection: None,
+            tool_selection_rounds: 0,
+            tool_selection_result_count: 0,
+            model_argument_retries: 0,
+            planner_argument_feedback: None,
             reference_captured: false,
             background: false,
             contract: None,

@@ -1904,6 +1904,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sage-companion"
+version = "1.0.1"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "getrandom 0.3.4",
+ "sage-peer",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "sage-constrained-generation"
 version = "1.0.1"
 dependencies = [
@@ -1930,9 +1946,11 @@ dependencies = [
  "hmac",
  "notify",
  "prost",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustix",
+ "sage-companion",
  "sage-constrained-generation",
  "sage-host-memory",
  "sage-inference-protocol",

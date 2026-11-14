@@ -226,6 +226,9 @@ fn map_peer_error(error: sage_peer::PeerError) -> CoreError {
         sage_peer::PeerError::DiscoveryIo => CoreError::ExecutorUnavailable(
             "Sage could not bind or use its local peer discovery sockets".into(),
         ),
+        sage_peer::PeerError::DiscoverySocket { operation, kind } => CoreError::ExecutorUnavailable(
+            format!("Local peer discovery could not {operation} ({kind}). Check this Mac's local network connection and permissions, then search again."),
+        ),
         sage_peer::PeerError::DiscoveryTimedOut => {
             CoreError::Timeout("Sage peer discovery timed out".into())
         }

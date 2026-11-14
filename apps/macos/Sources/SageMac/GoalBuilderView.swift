@@ -40,14 +40,9 @@ struct GoalBuilderView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Build a verified goal")
-                    .font(.system(size: 20, weight: .semibold))
-                Text("Choose an application control Sage has already tested and restored. Preview the typed procedure before starting it.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text("Build a goal")
+                .font(.system(size: 20, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
 
             if model.goalSubmissionNeedsRetry {
                 retryPanel
@@ -72,31 +67,33 @@ struct GoalBuilderView: View {
                 }
             }
 
+            Spacer(minLength: 0)
             Divider()
             HStack {
-                Button("Later") { dismiss() }
+                Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .disabled(model.worldModelBusy)
                 Spacer()
                 if model.goalSubmissionNeedsRetry {
-                    Button("Retry exact submission") { model.retryGoalSubmission() }
+                    Button("Retry") { model.retryGoalSubmission() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(model.worldModelBusy)
                 } else if model.goalPlanPreview == nil {
-                    Button("Preview procedure") { previewSelectedGoal() }
+                    Button("Preview") { previewSelectedGoal() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!canPreview)
                 } else {
-                    Button("Start and request approval") {
+                    Button("Start") {
                         model.runPreparedGoal(taskDescription: resolvedTaskDescription)
                     }
+                    .help("Review the requested changes before they run.")
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.worldModelBusy || resolvedTaskDescription.isEmpty)
                 }
             }
         }
         .padding(24)
-        .frame(minWidth: 520, idealWidth: 660, maxWidth: 760, minHeight: 420, idealHeight: 610, maxHeight: 760)
+        .frame(minWidth: 520, idealWidth: 660, maxWidth: 760, minHeight: 360, idealHeight: 480, maxHeight: 760, alignment: .topLeading)
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled(model.worldModelBusy)
         .onAppear {
@@ -120,6 +117,7 @@ struct GoalBuilderView: View {
     private var systemSelection: some View {
         HStack(spacing: 10) {
             Picker("Application", selection: $model.selectedGoalSystemID) {
+                Text("Choose app").tag("")
                 ForEach(model.goalSystems) { system in
                     Text(system.label).tag(system.id)
                 }
@@ -128,7 +126,7 @@ struct GoalBuilderView: View {
             .accessibilityLabel("Application")
             .disabled(model.worldModelBusy || model.goalSystems.isEmpty)
 
-            Button("Load current controls") { model.loadGoalCapabilities() }
+            Button("Load controls") { model.loadGoalCapabilities() }
                 .buttonStyle(SageBorderedButtonStyle())
                 .disabled(model.worldModelBusy || model.selectedGoalSystemID.isEmpty || model.goalSubmissionNeedsRetry)
 
@@ -153,8 +151,8 @@ struct GoalBuilderView: View {
                 }
             }
             .disabled(model.worldModelBusy || model.goalSubmissionNeedsRetry)
-        } else {
-            Text("Only current controls with a verified restoration and a registered Sage executor can appear here.")
+        } else if !model.goalSystems.isEmpty {
+            Text("No verified controls available")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -166,7 +164,7 @@ struct GoalBuilderView: View {
         VStack(alignment: .leading, spacing: 11) {
             if capability.input.valueType == "number" {
                 TextField("Target number", text: $numberValue)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain).modifier(SageInputSurface())
                     .accessibilityLabel("Target number for \(capability.label)")
             } else {
                 Picker("Target state", selection: $toggleValue) {
@@ -176,30 +174,18 @@ struct GoalBuilderView: View {
                 }
                 .accessibilityLabel("Target state for \(capability.label)")
             }
-            Text("Task: \(resolvedTaskDescription.isEmpty ? "Choose a typed value" : resolvedTaskDescription)")
-                .font(.system(size: 12, weight: .medium))
-                .textSelection(.enabled)
-            Text("The control and typed value define the operation. Sage will recheck the current application and request fresh approval before changing it.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if !resolvedTaskDescription.isEmpty {
+                Text(resolvedTaskDescription)
+                    .font(.system(size: 12, weight: .medium))
+                    .textSelection(.enabled)
+            }
         }
     }
 
     private func previewPanel(_ preview: GoalPlanPreview) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Proposed procedure · \(preview.steps.count) step(s) · \(preview.waves.count) wave(s)", systemImage: "list.number")
+            Label("\(preview.steps.count) steps", systemImage: "list.number")
                 .font(.system(size: 13, weight: .semibold))
-            Text("Estimated critical path: about \(String(format: "%.1f", Double(preview.estimatedElapsedMicros) / 1_000)) ms. This is a local scheduling estimate, not a completion promise.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            ForEach(preview.waves.indices, id: \.self) { waveIndex in
-                let labels = preview.waves[waveIndex].compactMap { nodeID in
-                    preview.steps.first(where: { $0.id == nodeID })?.capabilityLabel
-                }
-                Text("Wave \(waveIndex + 1): \(labels.joined(separator: ", "))")
-                    .font(.system(size: 11.5, weight: .medium))
-            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(preview.steps.enumerated()), id: \.element.id) { index, step in
@@ -226,10 +212,6 @@ struct GoalBuilderView: View {
                 }
             }
             .frame(maxHeight: 150)
-            Text("This preview grants no authority. Starting creates a task; every action still needs fresh policy approval and independent verification.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
         .background(SageTheme.inputFill, in: RoundedRectangle(cornerRadius: 11))
@@ -238,10 +220,10 @@ struct GoalBuilderView: View {
 
     private var retryPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Submission result needs confirmation", systemImage: "arrow.triangle.2.circlepath")
+            Label("Check submission", systemImage: "arrow.triangle.2.circlepath")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(SageTheme.warning)
-            Text("Retry resends the same goal with the same submission identity. Sage deduplicates accepted retries so a lost response cannot create another task.")
+            Text("Retry sends the original request.")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

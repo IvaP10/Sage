@@ -14,16 +14,13 @@ struct ControllerReviewView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("Review controller draft")
+                Text("Review controls")
                     .font(.system(size: 20, weight: .semibold))
-                Text("\(draft.systemLabel) · \(draft.stepCount) steps · revision \(draft.revision)")
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(draft.systemLabel) · \(draft.stepCount) steps")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
-
-            Text("Review compares the saved procedure with a fresh passive observation. It does not activate controls or grant future permission. Each run is a separate task and asks for fresh approval before every effect.")
-                .font(.system(size: 13))
-                .fixedSize(horizontal: false, vertical: true)
 
             Divider()
 
@@ -52,14 +49,14 @@ struct ControllerReviewView: View {
                     .padding(.vertical, 2)
                 }
             } else {
-                Text("Sage could not load the complete bounded step preview. Review is unavailable until the draft can be inspected safely.")
+                Text("Complete step preview unavailable")
                     .font(.system(size: 13))
                     .foregroundStyle(SageTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if draft.status == "reviewed" {
-                Label("Previously reviewed. Rechecking will use a new foreground observation.", systemImage: "checkmark.shield")
+                Label("Reviewed", systemImage: "checkmark.shield")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
@@ -78,7 +75,8 @@ struct ControllerReviewView: View {
                         .disabled(busy || !hasCompletePreview)
                 }
                 Spacer()
-                Button(draft.status == "reviewed" ? "Revalidate current app" : "Review and rebind", action: review)
+                Button(draft.status == "reviewed" ? "Check again" : "Review", action: review)
+                    .help("Compare the saved steps with the current app. Running them requires separate approval.")
                     .keyboardShortcut(.defaultAction)
                     .disabled(busy || !hasCompletePreview)
             }

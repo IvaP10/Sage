@@ -139,7 +139,7 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
             .await?
         {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) | ModelTurn::ToolSelection(_) => Err(CoreError::Model(
                 "The local Qwen planner returned an answer where a plan was required".into(),
             )),
         }
@@ -171,7 +171,7 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
             .await?
         {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) | ModelTurn::ToolSelection(_) => Err(CoreError::Model(
                 "The local Qwen planner returned an answer where a replacement plan was required"
                     .into(),
             )),

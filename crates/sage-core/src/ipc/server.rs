@@ -34,6 +34,7 @@ const LAN_RENDERER_OBSERVATION_FEATURE: &str = "lan_renderer_observation_v1";
 const SAGE_PEER_DISCOVERY_FEATURE: &str = "sage_peer_discovery_v1";
 const SAGE_PEER_PAIRING_FEATURE: &str = "sage_peer_pairing_v1";
 const MODEL_CONFIGURATION_FEATURE: &str = "model_configuration_v1";
+const DEVICE_DIRECTORY_FEATURE: &str = "device_directory_v1";
 const SETUP_CHECKS_FEATURE: &str = "setup_checks_v1";
 const SETUP_CANCELLATION_FEATURE: &str = "setup_checks_v2";
 const BROWSER_TAB_OPENING_FEATURE: &str = "browser_tab_opening_v2";
@@ -129,9 +130,19 @@ fn unavailable_intent_detail(
 
 fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<String> {
     let mut negotiated = Vec::new();
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os="macos")
+        && [crate::companion_sessions::FEATURE,SAGE_PEER_DISCOVERY_FEATURE,SAGE_PEER_PAIRING_FEATURE].iter().all(|required|client_features.iter().any(|feature|feature==required)) {
+        negotiated.push(crate::companion_sessions::FEATURE.to_owned());
+    }
     // The exact package identity participates in the authenticated feature
     // transcript, so a new UI cannot silently attach to an older daemon.
     let build_feature = runtime_build_feature();
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature|feature==DEVICE_DIRECTORY_FEATURE)
+    {
+        negotiated.push(DEVICE_DIRECTORY_FEATURE.to_owned());
+    }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
         && client_features.contains(&build_feature)
@@ -452,6 +463,8 @@ where
                         LAN_RENDERER_OBSERVATION_FEATURE.into(),
                         SAGE_PEER_DISCOVERY_FEATURE.into(),
                         SAGE_PEER_PAIRING_FEATURE.into(),
+                        DEVICE_DIRECTORY_FEATURE.into(),
+                        crate::companion_sessions::FEATURE.into(),
                         MODEL_CONFIGURATION_FEATURE.into(),
                         SETUP_CHECKS_FEATURE.into(),
                         SETUP_CANCELLATION_FEATURE.into(),
@@ -532,6 +545,7 @@ where
     let mut request_ids = std::collections::HashSet::new();
     let (command_responses, mut response_receiver) = tokio::sync::mpsc::channel(16);
     let dispatcher = super::dispatch::CommandDispatcher::new(core.clone(), command_responses);
+    if negotiated_features.iter().any(|feature|feature==crate::companion_sessions::FEATURE) {dispatcher.enable_companions();}
     // read_exact is not cancellation-safe. A dedicated reader retains partial
     // frames while adapter responses or UI events are being written.
     let (frames_sender, mut frames_receiver) = tokio::sync::mpsc::channel(4);
@@ -585,6 +599,12 @@ where
                 }
                 if let Some(wire::frame::Payload::UiCommand(command)) = incoming.payload {
                     let request_id = command.request_id.clone();
+                    if matches!(command.command,Some(wire::ui_command::Command::CompanionCommand(_)))
+                        && !negotiated_features.iter().any(|feature|feature==crate::companion_sessions::FEATURE) {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol("Client did not negotiate companion_sessions_v1".into()))),Lane::Control)?;
+                        continue;
+                    }
                     if matches!(command.command.as_ref(), Some(wire::ui_command::Command::WorldModelCommand(command)) if command.operation == "cancel_setup_check")
                         && !negotiated_features.iter().any(|feature| feature == SETUP_CANCELLATION_FEATURE) {
                         outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
@@ -616,6 +636,13 @@ where
                             )),
                             super::writer::Lane::Control,
                         )?;
+                        continue;
+                    }
+                    if matches!(command.command,Some(wire::ui_command::Command::DeviceDirectoryCommand(_)))
+                        && !negotiated_features.iter().any(|feature|feature==DEVICE_DIRECTORY_FEATURE)
+                    {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol("Client did not negotiate device_directory_v1".into()))),Lane::Control)?;
                         continue;
                     }
                     if requires_sage_peer_pairing_feature(&command)
@@ -1051,6 +1078,11 @@ pub(super) async fn handle_dispatch_command(
     mut command: wire::UiCommand,
     peer_session: &Arc<PeerIpcSession>,
 ) -> CoreResult<Option<wire::CoreEvent>> {
+    if let Some(wire::ui_command::Command::CompanionCommand(request))=command.command.as_ref() {
+        let request_id=Uuid::parse_str(&command.request_id).map_err(|_|CoreError::Protocol("Invalid companion request identity".into()))?;
+        let value=core.companion_sessions.command(core,peer_session.owner_id(),request_id,&request.json).await?;
+        return Ok(Some(crate::companion_sessions::response_event(command.request_id,value)));
+    }
     let Some(wire::ui_command::Command::PeerCommand(peer)) = command.command.as_mut() else {
         return handle_command(core, command).await;
     };
@@ -1190,6 +1222,9 @@ async fn create_peer_invitation(
                 );
                 state.peer_id = peer_identity_bytes(paired.outcome.trusted_peer).to_vec();
                 let _ = peer_session.emit(state).await;
+                if let Err(error)=peer_session.retain_companion(&core,paired).await {
+                    let _=peer_session.emit(peer_pairing_state(operation_id,"paired",&format!("Trust was saved; the companion connection was not retained: {error}"))).await;
+                }
             }
             Some(Err(error)) => {
                 let state = peer_pairing_state(operation_id, "failed", &error.to_string());
@@ -1300,7 +1335,6 @@ async fn join_peer_invitation(
                 },
             )
             .await
-            .map(|paired| paired.outcome.trusted_peer)
         };
         tokio::pin!(pairing);
         tokio::select! {
@@ -1313,7 +1347,8 @@ async fn join_peer_invitation(
     };
     qr_payload.zeroize();
     match result {
-        Ok(identity) => {
+        Ok(paired) => {
+            let identity=paired.outcome.trusted_peer;
             let mut state = peer_pairing_state(
                 operation_id,
                 "paired",
@@ -1322,6 +1357,9 @@ async fn join_peer_invitation(
             state.peer_id = peer_identity_bytes(identity).to_vec();
             state.request_id = request_id.clone();
             peer_session.emit(state).await?;
+            if let Err(error)=peer_session.retain_companion(core,paired).await {
+                peer_session.emit(peer_pairing_state(operation_id,"paired",&format!("Trust was saved; the companion connection was not retained: {error}"))).await?;
+            }
         }
         Err(error) => {
             let state = if cancelled {
@@ -1374,6 +1412,7 @@ pub(super) async fn handle_command(
         .command
         .ok_or_else(|| CoreError::Protocol("UI command has no payload".into()))?
     {
+        Command::CompanionCommand(_)=>Err(CoreError::Protocol("Companion commands require their authenticated native owner".into())),
         Command::UnlockStorage(_) => Ok(Some(snapshot_event(core.snapshot(true).await))),
         Command::ModelConfigurationCommand(configuration) => {
             handle_model_configuration(core, request_id, configuration)
@@ -1590,6 +1629,15 @@ pub(super) async fn handle_command(
                         json: serde_json::to_string(&snapshot)?,
                     },
                 )),
+            }))
+        }
+        Command::DeviceDirectoryCommand(command) => {
+            let directory=core.device_directory_command(command).await?;
+            Ok(Some(wire::CoreEvent {
+                event_id:Uuid::new_v4().to_string(),occurred_at_unix_ms:Utc::now().timestamp_millis(),
+                event:Some(wire::core_event::Event::DeviceDirectoryState(wire::DeviceDirectoryState {
+                    request_id,json:serde_json::to_string(&directory)?,
+                })),
             }))
         }
         Command::WorkflowCommand(command) => {
@@ -2234,6 +2282,8 @@ fn task_to_wire(task: Task) -> wire::TaskUpdate {
         .map(|action| crate::intent::summary(&action.proposal.action))
         .unwrap_or_default();
     wire::TaskUpdate {
+        read_only_task: total_actions > 0 && task.current_actions().all(|(_, state)|
+            crate::features::is_read_only_data(&state.proposal.action)),
         read_scope_roots: task
             .contract
             .as_ref()
@@ -2394,6 +2444,24 @@ fn parse_uuid(value: &str, field: &str) -> CoreResult<Uuid> {
 mod protocol_v2_tests {
     use super::*;
     use crate::{model::UnconfiguredModelProvider, secrets::SecretBytes};
+
+    #[test]
+    fn read_only_presentation_is_derived_from_the_graph_not_model_answer_text() {
+        use crate::model::{ModelTurn, parse_turn};
+        use serde_json::json;
+        for (actions, read_only) in [
+            (json!([{"kind":"inspect_model_connections","payload":{},"depends_on":[]}]),true),
+            (json!([{"kind":"read_file","payload":{"path":"/tmp/fixture.txt","max_bytes":128},"depends_on":[]}]),true),
+            (json!([{"kind":"read_file","payload":{"path":"/tmp/fixture.txt","max_bytes":128},"depends_on":[]},{"kind":"write_file","payload":{"path":"/tmp/result.txt","content":"fixture","overwrite":false},"depends_on":[0]}]),false),
+        ] {
+            let mut task = Task::new("Inspect the requested data");
+            let ModelTurn::Actions(graph) = parse_turn(&json!({"goal":"Inspect requested data","answer":"","actions":actions}).to_string(),task.id).unwrap() else { panic!("fixture action graph") };
+            task.install_plan(graph).unwrap();
+            task.final_outcome = Some("A model claims this is an observation".into());
+            assert_eq!(task_to_wire(task).read_only_task,read_only);
+        }
+        assert!(!task_to_wire(Task::new("No action graph")).read_only_task);
+    }
 
     #[test]
     fn manual_retry_receives_original_read_folders_without_other_authority() {
@@ -2740,6 +2808,12 @@ mod protocol_v2_tests {
             }
         );
         let peer_discovery_features = vec![SAGE_PEER_DISCOVERY_FEATURE.to_owned()];
+        let device_features=vec![DEVICE_DIRECTORY_FEATURE.to_owned()];
+        for kind in [wire::ClientKind::Diagnostic,wire::ClientKind::Browser] {
+            assert!(negotiate_features(kind as i32,&device_features).is_empty());
+        }
+        assert_eq!(negotiate_features(wire::ClientKind::Macos as i32,&device_features),
+            if cfg!(target_os="macos") {device_features} else {vec![]});
         assert_eq!(
             negotiate_features(
                 wire::ClientKind::Diagnostic as i32,
@@ -3563,6 +3637,59 @@ mod protocol_v2_tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn companion_negotiation_requires_native_pairing_and_never_grants_it_to_other_roles() {
+        let features=vec![crate::companion_sessions::FEATURE.to_owned(),SAGE_PEER_DISCOVERY_FEATURE.to_owned(),SAGE_PEER_PAIRING_FEATURE.to_owned()];
+        for kind in [wire::ClientKind::Browser,wire::ClientKind::Diagnostic] {
+            assert!(!negotiate_features(kind as i32,&features).iter().any(|feature|feature==crate::companion_sessions::FEATURE));
+        }
+        assert!(!negotiate_features(wire::ClientKind::Macos as i32,&features[..1]).iter().any(|feature|feature==crate::companion_sessions::FEATURE));
+        assert_eq!(negotiate_features(wire::ClientKind::Macos as i32,&features).iter().any(|feature|feature==crate::companion_sessions::FEATURE),cfg!(target_os="macos"));
+    }
+
+    #[tokio::test]
+    async fn unnegotiated_native_companion_command_is_rejected_before_dispatch() {
+        let data=tempfile::tempdir().unwrap();
+        let core=SageCore::new(crate::config::CoreConfig::for_test(data.path()),Arc::new(UnconfiguredModelProvider)).unwrap();
+        let auth=Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7;32])));
+        let (mut client,server)=tokio::io::duplex(8192);let task=tokio::spawn(handle_connection(server,core.clone(),auth));
+        handshake(&mut client,wire::ClientKind::Macos,&[7;32]).await;
+        write_frame(&mut client,&frame(2,wire::frame::Payload::UiCommand(wire::UiCommand{
+            request_id:Uuid::new_v4().to_string(),command:Some(wire::ui_command::Command::CompanionCommand(wire::CompanionCommand{json:br#"{"operation":"list"}"#.to_vec()})),
+        }))).await.unwrap();
+        let error=timeout(Duration::from_secs(2),async{loop{
+            if let Some(wire::frame::Payload::CoreEvent(event))=read_frame(&mut client).await.unwrap().payload
+                && let Some(wire::core_event::Event::Error(error))=event.event {break error;}
+        }}).await.unwrap();
+        assert!(error.message.contains(crate::companion_sessions::FEATURE));
+        assert!(!data.path().join("companion-inbox").exists());drop(client);
+        assert!(timeout(Duration::from_secs(2),task).await.unwrap().unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn negotiated_native_companion_list_uses_its_authenticated_owner_without_file_access() {
+        if !cfg!(target_os="macos"){return;}
+        let data=tempfile::tempdir().unwrap();
+        let core=SageCore::new(crate::config::CoreConfig::for_test(data.path()),Arc::new(UnconfiguredModelProvider)).unwrap();
+        let auth=Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7;32])));
+        let (mut client,server)=tokio::io::duplex(8192);let task=tokio::spawn(handle_connection(server,core.clone(),auth));
+        let features=vec![crate::companion_sessions::FEATURE.to_owned(),SAGE_PEER_DISCOVERY_FEATURE.to_owned(),SAGE_PEER_PAIRING_FEATURE.to_owned()];
+        let authenticated=handshake_with_features(&mut client,wire::ClientKind::Macos,&[7;32],&features).await;
+        assert!(authenticated.negotiated_features.iter().any(|feature|feature==crate::companion_sessions::FEATURE));
+        let request_id=Uuid::new_v4().to_string();
+        write_frame(&mut client,&frame(2,wire::frame::Payload::UiCommand(wire::UiCommand{
+            request_id:request_id.clone(),command:Some(wire::ui_command::Command::CompanionCommand(wire::CompanionCommand{json:br#"{"operation":"list"}"#.to_vec()})),
+        }))).await.unwrap();
+        let state=timeout(Duration::from_secs(2),async{loop{
+            if let Some(wire::frame::Payload::CoreEvent(event))=read_frame(&mut client).await.unwrap().payload
+                && let Some(wire::core_event::Event::CompanionState(state))=event.event {break state;}
+        }}).await.unwrap();
+        assert_eq!(state.request_id,request_id);
+        let value:serde_json::Value=serde_json::from_str(&state.json).unwrap();assert_eq!(value["phase"],"sessions");assert_eq!(value["sessions"],serde_json::json!([]));
+        assert!(!data.path().join("companion-inbox").exists());drop(client);
+        assert!(timeout(Duration::from_secs(2),task).await.unwrap().unwrap().is_err());
     }
 
     struct StalledConnectionTest;

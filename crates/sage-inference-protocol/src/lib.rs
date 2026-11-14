@@ -26,7 +26,10 @@ pub const QWEN35_ADMITTED_CONTEXT_TOKENS: u32 = 8_192;
 pub const MAX_QWEN35_MODEL_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const MAX_QWEN35_SYSTEM_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_QWEN35_USER_MESSAGE_BYTES: usize = 256 * 1024;
-pub const MAX_QWEN35_SCHEMA_BYTES: usize = 16 * 1024;
+// The closed catalog grows as typed capabilities are implemented. Keep its
+// serialized grammar finite; the independent 8,192-token admission check still
+// rejects a prompt that does not fit the selected model's actual context.
+pub const MAX_QWEN35_SCHEMA_BYTES: usize = 32 * 1024;
 pub const MAX_QWEN35_PROMPT_CHUNK_BYTES: usize = 512;
 pub const MAX_QWEN35_GENERATION_PREVIEW_CHUNK_BYTES: usize = 512;
 pub const MAX_QWEN35_GENERATION_OUTPUT_BYTES: usize = 256 * 1024;

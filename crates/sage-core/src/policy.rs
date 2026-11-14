@@ -22,7 +22,10 @@ pub enum RiskLevel {
 pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: RiskLevel) -> bool {
     matches!(
         action,
-        Action::CreateSchedule { .. }
+        Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. }
+            | Action::CreateSchedule { .. }
+            | Action::SaveDevicePreference { .. }
+            | Action::ForgetDevicePreference { .. }
             | Action::InspectModelConnections {}
             | Action::SelectModelConnection { .. }
             | Action::SearchConversations { .. }
@@ -122,6 +125,13 @@ impl PolicyEngine {
                 digest:approval_digest(proposal)?,
             });
         }
+        if crate::memory_control::is_control(&proposal.action) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Authorize only this scoped memory operation. Saved facts remain untrusted reference data and do not grant access, device trust or approval exemptions. Correcting or forgetting revokes readers and ends this management run.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
         if crate::model_control::is_control(&proposal.action) {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Sensitive,
@@ -131,10 +141,19 @@ impl PolicyEngine {
                 digest: approval_digest(proposal)?,
             });
         }
+        if crate::device_control::is_control(&proposal.action) && !crate::device_control::is_read(&proposal.action) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Apply only the saved device preference change shown. Names and defaults do not pair a device, share content or authorize remote control.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
         if crate::conversation_control::is_control(&proposal.action) {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Sensitive,
-                explanation: if matches!(proposal.action, Action::SearchConversations { .. }) {
+                explanation: if matches!(proposal.action, Action::SearchConversations { include_messages:true, .. }) {
+                    "Search titles and eligible message text for the reviewed query, excluding retired context. Return a bounded metadata page; message text is not returned or authorized for another use."
+                } else if matches!(proposal.action, Action::SearchConversations { .. }) {
                     "Read a bounded page of conversation titles and pin/archive flags. This does not read messages or grant access to conversation content."
                 } else {
                     "Apply only the conversation metadata changes shown. Messages are retained, and changed records require a fresh review."
@@ -228,6 +247,9 @@ pub(crate) fn routine_opening(action: &Action) -> bool {
 
 pub fn classify(action: &Action) -> RiskLevel {
     match action {
+        Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => RiskLevel::Sensitive,
+        Action::InspectDevicePreferences {} => RiskLevel::Safe,
+        Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => RiskLevel::Sensitive,
         Action::CreateSchedule { .. } => RiskLevel::Consequential,
         Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => RiskLevel::Sensitive,
         Action::SearchConversations { .. } | Action::UpdateConversation { .. } => RiskLevel::Sensitive,
@@ -336,6 +358,8 @@ pub fn approval_digest(proposal: &ActionProposal) -> CoreResult<String> {
 }
 
 pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
+    if crate::memory_control::is_control(&proposal.action) { return crate::memory_control::preview(proposal); }
+    if crate::device_control::is_control(&proposal.action) { return crate::device_control::preview(proposal); }
     if matches!(proposal.action,Action::CreateSchedule { .. }) {return crate::schedule_control::preview(proposal);}
     if crate::model_control::is_control(&proposal.action) { return crate::model_control::preview(proposal); }
     if crate::conversation_control::is_control(&proposal.action) {

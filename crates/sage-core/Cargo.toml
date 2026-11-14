@@ -37,6 +37,7 @@ getrandom.workspace = true
 hmac.workspace = true
 prost.workspace = true
 reqwest.workspace = true
+regex.workspace = true
 rustix = { workspace = true, features = ["process"] }
 rusqlite.workspace = true
 sage-protocol = { path = "../sage-protocol" }
@@ -45,6 +46,7 @@ sage-worker-fd = { path = "../sage-worker-fd" }
 sage-host-memory = { path = "../sage-host-memory" }
 sage-system-audio = { path = "../sage-system-audio" }
 sage-peer = { path = "../sage-peer" }
+sage-companion = { path = "../sage-companion" }
 sage-model-package = { path = "../sage-model-package", optional = true }
 sage-qwen35-runtime = { path = "../sage-qwen35-runtime", optional = true }
 sage-constrained-generation = { path = "../sage-constrained-generation", optional = true }
@@ -69,3 +71,4 @@ cap-fs-ext.workspace = true
 [dev-dependencies]
 ed25519-dalek.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

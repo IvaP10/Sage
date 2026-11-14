@@ -11,68 +11,73 @@ struct ModelConnectionsSettings: View {
     }
 
     var body: some View {
-        SettingsCard(title: "Model answers", systemImage: "bubble.left.and.text.bubble.right") {
+        SettingsCard(title: "Models", systemImage: "cpu") {
             if let state = model.modelConfiguration, !state.storageLocked {
-                HStack {
-                    Text(selectionLabel(state)).font(.system(size: 12.5, weight: .medium))
-                    Spacer()
-                    if state.selection == .modelSelectionConnection
-                        || (state.selection == .modelSelectionStartup && state.startupAvailable) {
-                        Button("Turn off") {
-                            model.selectModelConnection(.modelSelectionDisabled, expectedRevision: state.revision)
+                if !state.connections.isEmpty || state.startupAvailable {
+                    HStack {
+                        Text(selectionLabel(state))
+                            .font(.system(size: 12))
+                            .foregroundStyle(SageTheme.muted)
+                        Spacer()
+                        if state.selection == .modelSelectionConnection
+                            || (state.selection == .modelSelectionStartup && state.startupAvailable) {
+                            Button("Turn off") {
+                                model.selectModelConnection(.modelSelectionDisabled, expectedRevision: state.revision)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12))
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12))
                     }
                 }
                 if state.startupAvailable {
                     HStack(spacing: 10) {
                         Image(systemName: state.selection == .modelSelectionStartup ? "checkmark.circle.fill" : "circle")
                             .foregroundStyle(state.selection == .modelSelectionStartup ? SageTheme.accent : SageTheme.muted)
-                        Text(state.startupDisplayName).font(.system(size: 12))
+                        Text(state.startupDisplayName).font(.system(size: 13, weight: .medium))
                         Spacer()
                         Button("Use") {
                             model.selectModelConnection(.modelSelectionStartup, expectedRevision: state.revision)
                         }
                         .disabled(state.selection == .modelSelectionStartup)
                     }
+                    .padding(12)
+                    .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 10))
                 }
                 ForEach(state.connections, id: \.connectionID) { connection in
                     connectionRow(connection, state: state)
                 }
                 if state.connections.isEmpty && !state.startupAvailable {
-                    Text("Connect a service to ask questions and plan tasks with a model.")
+                    Text("No models connected")
                         .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                 }
                 if state.pendingCredentialCleanup > 0 {
-                    Label("Some unused keys still need removal from local storage.", systemImage: "exclamationmark.circle")
+                    Label("Saved keys need removal", systemImage: "exclamationmark.circle")
                         .font(.system(size: 12)).foregroundStyle(SageTheme.warning)
                     Button("Retry key removal") { model.retryModelKeyRemoval(expectedRevision: state.revision) }
                         .buttonStyle(SageBorderedButtonStyle())
                 }
             } else if model.modelSetupAvailable {
-                Text("Model connections are saved privately on this Mac.")
-                    .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                 Button("Load saved connections") { model.refreshModelConfiguration(unlock: true) }
                     .buttonStyle(SageBorderedButtonStyle())
             } else {
-                Text("Model setup is available after Sage reconnects.")
+                Text("Reconnect Sage to manage models.")
                     .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
             }
 
             HStack {
-                Button("Connect a model…") { model.openModelConnectionEditor() }
-                    .buttonStyle(.borderedProminent)
+                Button("Add model") { model.openModelConnectionEditor() }
+                    .buttonStyle(SagePrimaryButtonStyle())
                     .disabled(!model.modelSetupAvailable || model.pendingDecision != nil
                               || (model.modelConfiguration?.connections.count ?? 0) >= 8)
                 Spacer()
-                Button("Refresh") { model.refreshModelConfiguration() }
-                    .buttonStyle(.plain).font(.system(size: 12))
-                    .disabled(!model.modelSetupAvailable)
+                Button { model.refreshModelConfiguration() } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
+                }
+                .buttonStyle(SageSidebarButtonStyle())
+                .help("Refresh models")
+                .accessibilityLabel("Refresh models")
+                .disabled(!model.modelSetupAvailable)
             }
-            Text("Saving does not contact the server. On-device requests stay on this Mac. Hosted requests require approval for the exact destination and data. Sage uses only the selected connection.")
-                .font(.system(size: 11.5)).foregroundStyle(SageTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
             if !model.modelConfigurationStatus.isEmpty {
                 HStack(spacing: 8) {
                     if model.modelConfigurationBusy { ProgressView().controlSize(.mini) }
@@ -95,7 +100,7 @@ struct ModelConnectionsSettings: View {
             }
             Button("Cancel", role: .cancel) { removal = nil }
         } message: {
-            Text("This removes the connection and its saved key from this Mac. Data already sent to a service cannot be recalled.")
+            Text("Remove this connection and its saved key from this Mac?")
         }
     }
 
@@ -113,9 +118,6 @@ struct ModelConnectionsSettings: View {
                     .lineLimit(2).textSelection(.enabled)
                 if connection.removalPending {
                     Text("Key removal pending").font(.system(size: 11.5)).foregroundStyle(SageTheme.warning)
-                } else if selected {
-                    Text("Selected for model answers")
-                        .font(.system(size: 11)).foregroundStyle(SageTheme.muted)
                 }
             }
             Spacer(minLength: 10)
@@ -123,7 +125,7 @@ struct ModelConnectionsSettings: View {
                 if connection.removalPending {
                     Button("Retry removal") { model.removeModelConnection(id: connection.connectionID, expectedRevision: state.revision) }
                 } else {
-                    Button(selected ? "Reconnect" : "Use for model answers") {
+                    Button(selected ? "Reconnect" : "Use model") {
                         model.selectModelConnection(.modelSelectionConnection, id: connection.connectionID, expectedRevision: state.revision)
                     }
                     Button("Edit…") { model.openModelConnectionEditor(connection) }
@@ -138,15 +140,20 @@ struct ModelConnectionsSettings: View {
         }
         .padding(12)
         .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(selected ? SageTheme.accent.opacity(0.3) : Color.clear)
+        }
         .accessibilityElement(children: .contain)
+        .accessibilityValue(selected ? "Active model" : "Inactive model")
     }
 
     private func selectionLabel(_ state: Sage_Ipc_V2_ModelConfigurationState) -> String {
         switch state.selection {
-        case .modelSelectionDisabled: return "Model answers are off"
-        case .modelSelectionConnection: return "A saved model is selected"
-        case .modelSelectionStartup: return state.startupAvailable ? "An existing model is selected" : "No model is selected"
-        default: return "No model is selected"
+        case .modelSelectionDisabled: return "Off"
+        case .modelSelectionConnection: return "Active model"
+        case .modelSelectionStartup: return state.startupAvailable ? "Active model" : "No active model"
+        default: return "No active model"
         }
     }
 }
@@ -176,25 +183,26 @@ struct ModelConnectionEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 7) {
-                Text(editing ? "Edit model connection" : "Connect a model")
-                    .font(.system(size: 21, weight: .semibold))
-                Text("Connect one model server with structured JSON output. Enter its full Ollama, Chat Completions or Responses endpoint; Sage never switches protocols or servers after a failure.")
-                    .font(.system(size: 12.5)).foregroundStyle(SageTheme.muted)
+            Text(editing ? "Edit model" : "Add model")
+                .font(.system(size: 21, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            field("Name") { TextField("Local LLM", text: $name) }
+            field("Endpoint") {
+                TextField("http://127.0.0.1:11434/api/chat", text: $serviceURL)
+                    .help("Full /api/chat, /chat/completions, or /responses URL. The model must support structured JSON output.")
             }
-            field("Connection name") { TextField("Local LLM", text: $name) }
-            field("Service URL") { TextField("http://127.0.0.1:11434/api/chat", text: $serviceURL) }
-            field("Model ID") { TextField("The model ID advertised by your server", text: $modelID) }
-            field("API key") { SecureField(editing ? "Leave blank to keep the saved key" : "Optional for an on-device server", text: $apiKey) }
-            if editing {
-                Text("Changing a hosted service URL requires entering its key again. Keys are never copied to another server.")
+            field("Model ID") { TextField("e.g. qwen3.5:2b", text: $modelID) }
+            field("API key") {
+                SecureField(editing ? "Leave blank to keep saved key" : "Optional for local models", text: $apiKey)
+                    .help("Changing a hosted endpoint requires its key again.")
+            }
+            Toggle("Use this model", isOn: $useForAnswers)
+                .font(.system(size: 12.5))
+                .toggleStyle(SageSettingsToggleStyle())
+            if !isLoopback {
+                Label("Hosted requests require approval.", systemImage: "hand.raised")
                     .font(.system(size: 11.5)).foregroundStyle(SageTheme.muted)
             }
-            Toggle("Use for model answers", isOn: $useForAnswers)
-                .font(.system(size: 12.5))
-            Text("Use /api/chat for on-device Ollama. Sage limits context and response length and unloads the model after two idle minutes. Use /chat/completions or /responses explicitly for those protocols. Hosted requests require approval before data is sent.")
-                .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
             if !model.modelConfigurationStatus.isEmpty {
                 HStack(spacing: 8) {
                     if model.modelConfigurationBusy { ProgressView().controlSize(.mini) }
@@ -205,7 +213,7 @@ struct ModelConnectionEditor: View {
                 Button("Cancel", role: .cancel) { apiKey = ""; dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Save connection") {
+                Button("Save") {
                     model.saveModelConnection(id: connectionID, expectedRevision: revision,
                         name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                         model: modelID.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -213,7 +221,7 @@ struct ModelConnectionEditor: View {
                         apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines), select: useForAnswers)
                     apiKey = ""
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(SagePrimaryButtonStyle())
                 .disabled(!canSave)
                 .keyboardShortcut(.defaultAction)
             }
@@ -242,7 +250,7 @@ struct ModelConnectionEditor: View {
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(SageTheme.muted)
-            content().textFieldStyle(.roundedBorder).accessibilityLabel(title)
+            content().textFieldStyle(.plain).modifier(SageInputSurface()).accessibilityLabel(title)
         }
     }
 }

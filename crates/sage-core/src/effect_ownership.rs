@@ -49,6 +49,12 @@ impl Footprint {
                 .or_insert(access);
         };
         match (&prepared.intent.proposal.action, &prepared.target) {
+            (action, PreparedTarget::SageState { key }) if crate::memory_control::is_control(action) && key == crate::memory_control::RESOURCE_KEY => {
+                add("sage:memories".into(), if crate::memory_control::is_read(action) { Access::Shared } else { Access::Exclusive });
+            }
+            (action, PreparedTarget::SageState { key }) if crate::device_control::is_control(action) && key == crate::device_control::RESOURCE_KEY => {
+                add("sage:devices".into(), if crate::device_control::is_read(action) { Access::Shared } else { Access::Exclusive });
+            }
             (Action::CreateSchedule { .. },PreparedTarget::SageState { key }) if key=="schedules" => {
                 add("sage:schedules".into(),Access::Exclusive);
             }

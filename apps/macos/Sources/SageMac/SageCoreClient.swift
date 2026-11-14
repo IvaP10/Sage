@@ -5,6 +5,11 @@ import SwiftProtobuf
 
 final class SageCoreClient: @unchecked Sendable {
     var onEvent: (@Sendable (Sage_Ipc_V2_CoreEvent) -> Void)?
+    private var companionReceiver: (@Sendable (String, String, String) -> Bool)?
+    var onCompanionEvent: (@Sendable (String, String, String) -> Bool)? {
+        get { stateLock.withLock { companionReceiver } }
+        set { stateLock.withLock { companionReceiver = newValue } }
+    }
     var onDisconnect: (@Sendable (String) -> Void)?
     var onAdapterRequest: (@Sendable (Sage_Ipc_V2_AdapterRequest) async -> Sage_Ipc_V2_AdapterResult)?
 
@@ -50,6 +55,43 @@ final class SageCoreClient: @unchecked Sendable {
             negotiatedFeatures.contains("sage_peer_discovery_v1")
                 && negotiatedFeatures.contains("sage_peer_pairing_v1")
         })
+    }
+
+    var supportsDeviceDirectory: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("device_directory_v1") }
+    }
+
+    var supportsCompanionSessions: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("companion_sessions_v1") }
+    }
+
+    func companion(_ json: Data, requestID: String) async throws {
+        guard supportsCompanionSessions, !json.isEmpty, json.count <= 16 * 1024 else {
+            throw SageClientError.connectionFailed("Connect to the matching Sage Core to share with paired devices.")
+        }
+        var request = Sage_Ipc_V2_CompanionCommand(); request.json = json
+        var command = Sage_Ipc_V2_UiCommand(); command.requestID = requestID; command.command = .companionCommand(request)
+        try await send(command)
+    }
+
+    func rejectCompanionEvent(sessionID: String) {
+        let current = stateLock.withLock { () -> (NWConnection, AdapterOperations)? in
+            guard authenticatedSessionID == sessionID, let connection else { return nil }
+            return (connection, adapterOperations)
+        }
+        if let (connection, operations) = current {
+            failSession(connection, operations: operations, message: "Sage could not validate the companion update. Unconfirmed transfers will not be resent.")
+        }
+    }
+
+    func deviceDirectory(_ operation: Sage_Ipc_V2_DeviceDirectoryCommand.OneOf_Operation, requestID: String) async throws {
+        guard supportsDeviceDirectory else { throw SageClientError.connectionFailed("Update Sage to manage device defaults.") }
+        var directory = Sage_Ipc_V2_DeviceDirectoryCommand()
+        directory.operation = operation
+        var command = Sage_Ipc_V2_UiCommand()
+        command.requestID = requestID
+        command.command = .deviceDirectoryCommand(directory)
+        try await send(command)
     }
 
     func connect() async throws {
@@ -277,7 +319,7 @@ final class SageCoreClient: @unchecked Sendable {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let expectedBuild = try SageBuildIdentity.feature(expectedID: Bundle.main.infoDictionary?["SageCoreBuildIdentifier"] as? String)
         let clientFeatures = challenge.supportedFeatures
-            .filter { $0 == expectedBuild || ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_editing_v1", "application_window_control_v1", "application_close_v1", "application_context_v1", "application_activation_v1", "application_toggle_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1", "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "native_readiness_v1", "application_inspection_v1"].contains($0) }
+            .filter { $0 == expectedBuild || ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_editing_v1", "application_window_control_v1", "application_close_v1", "application_context_v1", "application_activation_v1", "application_toggle_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1", "companion_sessions_v1", "device_directory_v1", "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "native_readiness_v1", "application_inspection_v1"].contains($0) }
             .sorted()
         var authentication = Sage_Ipc_V2_ClientAuthenticate()
         authentication.clientKind = .macos
@@ -386,14 +428,14 @@ final class SageCoreClient: @unchecked Sendable {
         try await send(command)
     }
 
-    func peerDiscovery(_ request: Sage_Ipc_V2_PeerCommand) async throws {
+    func peerDiscovery(_ request: Sage_Ipc_V2_PeerCommand, requestID: String = UUID().uuidString) async throws {
         guard stateLock.withLock({ negotiatedFeatures.contains("sage_peer_discovery_v1") }) else {
             throw SageClientError.authenticationFailed(
                 "This Sage Core connection does not support Sage peer discovery"
             )
         }
         var command = Sage_Ipc_V2_UiCommand()
-        command.requestID = UUID().uuidString
+        command.requestID = requestID
         command.command = .peerCommand(request)
         try await send(command)
     }
@@ -430,12 +472,21 @@ final class SageCoreClient: @unchecked Sendable {
                     let frame = try await self?.receiveFrame(connection)
                     guard let frame else { return }
                     if case .coreEvent(let event) = frame.payload {
-                        if case .taskAccepted(let receipt) = event.event {
-                            self?.submissions.resolve(receipt.requestID)
-                        } else if case .error(let error) = event.event, error.code != "ipc_command_retryable" {
-                            self?.submissions.resolve(error.requestID)
+                        guard let self else { return }
+                        let currentSession = self.stateLock.withLock { self.connection === connection ? self.authenticatedSessionID : nil }
+                        guard let currentSession else { return }
+                        if case .companionState(let state) = event.event, let receiver = self.onCompanionEvent {
+                            guard receiver(currentSession, state.requestID, state.json) else {
+                                throw SageClientError.protocolError("Companion event queue exceeded its bound")
+                            }
+                            continue
                         }
-                        self?.onEvent?(event)
+                        if case .taskAccepted(let receipt) = event.event {
+                            self.submissions.resolve(receipt.requestID)
+                        } else if case .error(let error) = event.event, error.code != "ipc_command_retryable" {
+                            self.submissions.resolve(error.requestID)
+                        }
+                        self.onEvent?(event)
                     }
                     if case .adapterRequest(let request) = frame.payload, let handler = self?.onAdapterRequest {
                         guard let self else { return }

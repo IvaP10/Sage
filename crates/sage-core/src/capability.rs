@@ -277,6 +277,16 @@ fn requirements(
     use CapabilityOperation as Op;
 
     let (resource, operations) = match action {
+        Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => (
+            CapabilityResource::Setting { namespace: "sage".into(), key: crate::memory_control::RESOURCE_KEY.into() },
+            if crate::memory_control::is_read(action) { BTreeSet::from([Op::Read, Op::Observe]) }
+            else { BTreeSet::from([Op::Observe, Op::Write]) },
+        ),
+        Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => (
+            CapabilityResource::Setting { namespace: "sage".into(), key: crate::device_control::RESOURCE_KEY.into() },
+            if crate::device_control::is_read(action) { BTreeSet::from([Op::Read, Op::Observe]) }
+            else { BTreeSet::from([Op::Observe, Op::Write]) },
+        ),
         Action::CreateSchedule { .. } => (
             CapabilityResource::Setting { namespace:"sage".into(),key:"schedules".into() },
             BTreeSet::from([Op::Observe,Op::Create]),

@@ -47,6 +47,7 @@ pub struct NativeExecutor {
     documents: Arc<crate::document_cache::DocumentCache>,
     audio: Arc<crate::system_audio::AudioService>,
     models: Option<Arc<crate::model_configuration::ModelConfiguration>>,
+    peer_identity: Option<crate::peer_identity::PeerIdentityVault>,
     schedule_resolver: Option<crate::resources::ResourceResolver>,
 }
 
@@ -82,6 +83,7 @@ impl NativeExecutor {
             documents: Arc::new(crate::document_cache::DocumentCache::default()),
             audio: Arc::new(crate::system_audio::AudioService::default()),
             models:None,
+            peer_identity: None,
             schedule_resolver: None,
         }
     }
@@ -104,6 +106,11 @@ impl NativeExecutor {
         self
     }
 
+    pub(crate) fn with_peer_identity(mut self, peers: crate::peer_identity::PeerIdentityVault) -> Self {
+        self.peer_identity = Some(peers);
+        self
+    }
+
     pub(crate) fn with_schedule_resolver(mut self,resolver:crate::resources::ResourceResolver) -> Self {
         self.schedule_resolver=Some(resolver);
         self
@@ -116,6 +123,12 @@ impl NativeExecutor {
     ) -> CoreResult<ExecutionReceipt> {
         let proposal = &compiled.proposal;
         match &proposal.action {
+            Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => {
+                crate::memory_control::execute(self.store.clone(), proposal.clone(), capability.clone()).await
+            }
+            Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => {
+                crate::device_control::execute(self.store.clone(), self.peer_identity.clone(), proposal.clone(), capability.clone()).await
+            }
             Action::CreateSchedule { .. } => crate::schedule_control::execute(&self.store,
                 self.schedule_resolver.as_ref().ok_or_else(||CoreError::ExecutorUnavailable("Schedule resource resolver is unavailable".into()))?,proposal,capability).await,
             Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => {

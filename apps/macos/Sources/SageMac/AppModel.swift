@@ -70,6 +70,23 @@ enum SageInteractionMode: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 final class AppModel {
+    let airDropTransfer = AirDropTransferController()
+    let companionSharing = SageCompanionSharingState()
+    var companionSharingAvailable: Bool { connectionState == .connected && client.supportsCompanionSessions }
+    private(set) var terminatingForQuit = false
+    @ObservationIgnored private var companionEventTask: Task<Void, Never>?
+    @ObservationIgnored private var taskSnapshotRevision: UInt64 = 0
+    private struct CompanionEnvelope: Sendable { let sessionID: String; let requestID: String; let json: String }
+    private(set) var deviceDirectory: SageDeviceDirectory?
+    private(set) var deviceDirectoryBusy = false
+    private(set) var deviceDirectoryStatus = ""
+    private(set) var lastSavedDeviceID: String?
+    private(set) var lastSavedDeviceRevision: UInt64?
+    @ObservationIgnored private var deviceDirectoryRequestID: String?
+    @ObservationIgnored private var savingDeviceProfile = false
+    @ObservationIgnored private var pendingDeviceProfileID: String?
+    @ObservationIgnored private var deviceDirectoryDeadline: Task<Void, Never>?
+    var deviceDirectoryAvailable: Bool { connectionState == .connected && client.supportsDeviceDirectory }
     private struct TaskMetadata: Codable {
         var title: String?
         var pinned = false
@@ -169,6 +186,7 @@ final class AppModel {
     private(set) var currentPeerPairingOperationID: String?
     private(set) var peerPairingBusy = false
     @ObservationIgnored private var peerPairingRequestIDs: Set<String> = []
+    @ObservationIgnored private var peerDiscoveryRequestID: String?
     private(set) var peerDiscoveryBusy = false
     private(set) var worldModelBusy = false
     var sagePeerDiscoveryAvailable: Bool {
@@ -537,8 +555,42 @@ final class AppModel {
 
     func start() async {
         guard !started else { return }
+        terminatingForQuit = false
         started = true
         configureVoiceInput()
+        let (companionEvents, companionContinuation) = AsyncStream<CompanionEnvelope>.makeStream(bufferingPolicy: .bufferingOldest(64))
+        companionEventTask?.cancel()
+        companionEventTask = Task { [weak self] in
+            for await envelope in companionEvents {
+                guard let self, self.started else { return }
+                guard self.client.sessionID == envelope.sessionID else { continue }
+                do {
+                    let before = self.companionSharing.liveSessions.count
+                    let beforeMutation = self.companionSharing.inboxMutationRevision
+                    try self.companionSharing.apply(requestID: envelope.requestID, json: envelope.json)
+                    if beforeMutation != self.companionSharing.inboxMutationRevision { self.loadReceivedCompanionInbox() }
+                    if self.tasks.allSatisfy({ self.isFinished($0.status) }) && !self.companionSharing.hasUnsettledWork && !self.airDropTransfer.isBusy && !self.peerPairingBusy { self.stoppingAllTasks = false }
+                    if let url = self.companionSharing.takeReadyLink(), !self.stoppingAllTasks, !self.terminatingForQuit {
+                        if !NSWorkspace.shared.open(url) { self.companionSharing.failed(envelope.requestID, detail: "The verified link could not be opened.") }
+                    }
+                    if before > 0 && self.companionSharing.liveSessions.isEmpty {
+                        Task { [weak self] in
+                            try? await Task.sleep(for: .milliseconds(150))
+                            self?.loadCompanionSessions()
+                        }
+                    }
+                }
+                catch { self.client.rejectCompanionEvent(sessionID: envelope.sessionID) }
+            }
+        }
+        client.onCompanionEvent = { sessionID, requestID, json in
+            guard json.utf8.count <= 16 * 1024 else { return false }
+            switch companionContinuation.yield(CompanionEnvelope(sessionID: sessionID, requestID: requestID, json: json)) {
+            case .enqueued: return true
+            case .dropped, .terminated: return false
+            @unknown default: return false
+            }
+        }
         client.onAdapterRequest = { [weak self] request in
             guard let self else { return Sage_Ipc_V2_AdapterResult() }
             return await self.platformAdapter.handle(request)
@@ -568,6 +620,13 @@ final class AppModel {
                 self.modelConfiguration = nil
                 self.modelConnectionEditorPresented = false
                 self.modelConfigurationStatus = "Reconnect to load model settings."
+                self.deviceDirectoryRequestID = nil
+                self.deviceDirectoryBusy = false
+                self.savingDeviceProfile = false
+                self.deviceDirectory = nil
+                self.deviceDirectoryDeadline?.cancel()
+                self.deviceDirectoryStatus = "Reconnect to load your devices."
+                self.companionSharing.disconnected()
                 self.draftActive = !self.composerText.isEmpty
                 self.resetStreamedVoiceState()
                 self.connectionState = .failed(message)
@@ -575,6 +634,7 @@ final class AppModel {
                 self.interactionModeStatus = "Waiting to synchronize after reconnect"
                 self.worldModelBusy = false
                 self.peerDiscoveryBusy = false
+                self.peerDiscoveryRequestID = nil
                 self.peerPairingInvitation = nil
                 self.peerPairingConfirmation = nil
                 self.peerPairingQRInput = ""
@@ -595,7 +655,7 @@ final class AppModel {
                     self.worldModelStatus = "The native connection closed; learning approval ended and any unsettled probe needs review."
                     self.showNextDecision()
                 }
-                self.reconnect()
+                if !self.terminatingForQuit { self.reconnect() }
             }
         }
         do {
@@ -610,6 +670,7 @@ final class AppModel {
             }
             try await sendPendingInteractionMode()
             connectionState = .connected
+            loadCompanionSessions()
             unlockHistory()
             refreshModelConfiguration()
             requestSnapshot(immediate: true)
@@ -629,12 +690,17 @@ final class AppModel {
             && pendingDecision == nil
             && setup.ledger.active == nil
             && !modelConfigurationBusy
+            && !deviceDirectoryBusy
+            && (!client.supportsCompanionSessions || (companionSharing.receivedList && companionSharing.profileSettled && !companionSharing.hasUnsettledWork))
             && !worldModelBusy
             && !peerDiscoveryBusy
             && !peerPairingBusy
             && !resolvingDecision
             && tasks.allSatisfy { isFinished($0.status) }
         started = false
+        companionEventTask?.cancel()
+        companionEventTask = nil
+        client.onCompanionEvent = nil
         modelConfigurationRequestID = nil
         modelConfigurationBusy = false
         modelConfigurationSaving = false
@@ -1032,6 +1098,220 @@ final class AppModel {
         if panel.runModal() == .OK { taskFolders = panel.urls.map(\.path) }
     }
 
+    func loadDeviceDirectory() {
+        sendDeviceDirectory(.list(true), saving: false)
+    }
+
+    func loadCompanionSessions() {
+        sendCompanion(["operation": "list"], sessionID: nil, duringQuit: true)
+    }
+
+    func loadReceivedCompanionInbox(_ navigation: SageCompanionInboxQuery.Navigation = .refresh, removed: Bool? = nil) {
+        guard companionSharingAvailable, !companionSharing.inboxBusy, !terminatingForQuit,
+              let query = try? companionSharing.inbox.query(navigation, removed: removed) else { return }
+        var body: [String: Any] = ["operation": "list_received", "removed": query.removed]
+        if let after = query.after { body["after_transfer_id"] = after }
+        if let revision = query.revision { body["expected_revision"] = revision }
+        sendCompanion(body, sessionID: nil, inboxQuery: query)
+    }
+
+    func removeReceivedCompanionItem(_ item: SageCompanionReceivedItem) {
+        sendCompanion(["operation":"set_received_removed","transfer_id":item.offer.id,"review_digest":item.offer.reviewDigest,"expected_removed":false,"removed":true],
+                      sessionID: nil, transferKey: item.id, inboxMutation: .remove)
+    }
+
+    func restoreReceivedCompanionItem(_ item: SageCompanionReceivedItem) {
+        sendCompanion(["operation":"set_received_removed","transfer_id":item.offer.id,"review_digest":item.offer.reviewDigest,"expected_removed":true,"removed":false],
+                      sessionID: nil, transferKey: item.id, inboxMutation: .restore)
+    }
+
+    func purgeReceivedCompanionItem(_ item: SageCompanionReceivedItem) {
+        sendCompanion(["operation":"purge_received","transfer_id":item.offer.id,"review_digest":item.offer.reviewDigest],
+                      sessionID: nil, transferKey: item.id, inboxMutation: .purge)
+    }
+
+    func chooseCompanionFile(sessionID: String) {
+        guard companionSharingAvailable, !terminatingForQuit else { return }
+        let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false; panel.prompt = "Prepare file"
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.sendCompanion(["operation": "prepare_file", "session_id": sessionID, "path": url.path], sessionID: sessionID, preparation: true)
+            }
+        }
+    }
+
+    func prepareCompanionLink(_ link: String, sessionID: String) {
+        sendCompanion(["operation": "prepare_link", "session_id": sessionID, "link": link], sessionID: sessionID, preparation: true)
+    }
+
+    func approveCompanionSend(_ transfer: SageCompanionTransfer) {
+        guard transfer.phase == "prepared", !transfer.offer.expired else { return }
+        sendCompanion(["operation": "approve_send", "session_id": transfer.sessionID, "transfer_id": transfer.offer.id,
+                       "review_digest": transfer.offer.reviewDigest], sessionID: transfer.sessionID, transferKey: transfer.id, approving: true)
+    }
+
+    func reviewCompanionReceive(_ transfer: SageCompanionTransfer, approved: Bool) {
+        guard transfer.phase == "incoming_review", !transfer.offer.expired else { return }
+        sendCompanion(["operation": "review_receive", "session_id": transfer.sessionID, "transfer_id": transfer.offer.id,
+                       "review_digest": transfer.offer.reviewDigest, "approved": approved], sessionID: transfer.sessionID, transferKey: transfer.id, approving: approved)
+    }
+
+    func cancelCompanionTransfer(_ transfer: SageCompanionTransfer) {
+        companionSharing.cancelRequested(transfer.id)
+        sendCompanion(["operation": "cancel", "session_id": transfer.sessionID, "transfer_id": transfer.offer.id], sessionID: transfer.sessionID, duringQuit: true)
+    }
+
+    func disconnectCompanion(_ sessionID: String) {
+        sendCompanion(["operation": "disconnect", "session_id": sessionID], sessionID: sessionID, duringQuit: true)
+    }
+
+    func openReceivedCompanionLink(_ transfer: SageCompanionTransfer) {
+        guard transfer.incoming, transfer.phase == "received", transfer.offer.kind == "https_link" else { return }
+        openReceivedCompanionLink(transfer.offer, key: transfer.id)
+    }
+
+    func openReceivedCompanionLink(_ item: SageCompanionReceivedItem) {
+        guard item.offer.kind == "https_link" else { return }
+        openReceivedCompanionLink(item.offer, key: item.id)
+    }
+
+    func reviewReceivedCompanionLink(_ transfer: SageCompanionTransfer) {
+        guard transfer.incoming, transfer.phase == "received", transfer.offer.kind == "https_link" else { return }
+        previewReceivedCompanionLink(transfer.offer, key: transfer.id)
+    }
+
+    func reviewReceivedCompanionLink(_ item: SageCompanionReceivedItem) {
+        guard item.offer.kind == "https_link" else { return }
+        previewReceivedCompanionLink(item.offer, key: item.id)
+    }
+
+    private func previewReceivedCompanionLink(_ offer: SageCompanionOffer, key: String) {
+        sendCompanion(["operation": "read_link", "transfer_id": offer.id, "sha256": offer.sha256, "bytes": offer.bytes],
+                      sessionID: nil, transferKey: key, access: "preview_link")
+    }
+
+    private func openReceivedCompanionLink(_ offer: SageCompanionOffer, key: String) {
+        sendCompanion(["operation": "read_link", "transfer_id": offer.id, "sha256": offer.sha256, "bytes": offer.bytes],
+                      sessionID: nil, transferKey: key, access: "link")
+    }
+
+    func saveReceivedCompanionFile(_ transfer: SageCompanionTransfer) {
+        guard transfer.incoming, transfer.phase == "received", transfer.offer.kind == "file", !terminatingForQuit else { return }
+        saveReceivedCompanionFile(transfer.offer, key: transfer.id)
+    }
+
+    func saveReceivedCompanionFile(_ item: SageCompanionReceivedItem) {
+        guard item.offer.kind == "file", !terminatingForQuit else { return }
+        saveReceivedCompanionFile(item.offer, key: item.id)
+    }
+
+    private func saveReceivedCompanionFile(_ offer: SageCompanionOffer, key: String) {
+        let panel = NSSavePanel(); panel.nameFieldStringValue = offer.displayName
+        panel.prompt = "Save verified copy"; panel.message = "Choose a new filename for this copy."
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.sendCompanion(["operation": "export_file", "transfer_id": offer.id, "sha256": offer.sha256,
+                                     "bytes": offer.bytes, "destination": url.path], sessionID: nil, transferKey: key, access: "export", destination: url.path)
+            }
+        }
+    }
+
+    func showSavedCompanionCopy(_ transfer: SageCompanionTransfer) {
+        if let url = companionSharing.savedCopies[transfer.id] { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
+    func showSavedCompanionCopy(_ item: SageCompanionReceivedItem) {
+        if let url = companionSharing.savedCopies[item.id] { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
+    private func sendCompanion(_ body: [String: Any], sessionID: String?, preparation: Bool = false, transferKey: String? = nil, duringQuit: Bool = false, approving: Bool? = nil, access: String? = nil, destination: String? = nil, inboxQuery: SageCompanionInboxQuery? = nil, inboxMutation: SageCompanionInboxMutation? = nil) {
+        guard companionSharingAvailable, !terminatingForQuit || duringQuit else { return }
+        let requestID = UUID().uuidString.lowercased()
+        do {
+            let data = try JSONSerialization.data(withJSONObject: body)
+            guard data.count <= 16 * 1024 else { throw SageCompanionStateError.invalidEvent }
+            try companionSharing.submitted(requestID, sessionID: sessionID, preparation: preparation, transferKey: transferKey, approving: approving, access: access, destination: destination, inboxQuery: inboxQuery, inboxMutation: inboxMutation)
+            Task {
+                do { try await client.companion(data, requestID: requestID) }
+                catch { companionSharing.failed(requestID, detail: error.localizedDescription) }
+            }
+        } catch { companionSharing.failed(requestID, detail: "Sage could not prepare this sharing request.") }
+    }
+
+    /// Quit drains only this UI owner's companion connections. Ordinary task
+    /// cancellation remains under the existing explicit Stop controls.
+    func drainCompanionsForQuit() async {
+        terminatingForQuit = true
+        guard companionSharingAvailable else { return }
+        for session in companionSharing.liveSessions { disconnectCompanion(session.id) }
+        if peerPairingBusy { cancelSagePeerPairing() }
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline && connectionState == .connected {
+            loadCompanionSessions()
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            if companionSharing.receivedList && companionSharing.profileSettled && !companionSharing.hasUnsettledWork && !peerPairingBusy { break }
+        }
+        // A fresh task snapshot is required before the supervisor may stop its
+        // own idle helper; uncertainty keeps the existing preserve-work guard.
+        let before = taskSnapshotRevision
+        requestSnapshot(immediate: true)
+        while taskSnapshotRevision == before && Date() < deadline && connectionState == .connected {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+        }
+        if taskSnapshotRevision == before { receivedTaskSnapshot = false }
+    }
+
+    func saveDeviceProfile(_ profile: SageDeviceProfile, expectedRevision: UInt64) {
+        guard let directory = deviceDirectory, !deviceDirectoryBusy, deviceDirectoryAvailable else { return }
+        guard directory.revision == expectedRevision else {
+            deviceDirectoryStatus = "Device preferences changed. Reload and review them before saving."
+            return
+        }
+        do {
+            var save = Sage_Ipc_V2_SaveDeviceProfile()
+            save.expectedRevision = expectedRevision
+            save.profileJson = try JSONEncoder().encode(profile)
+            pendingDeviceProfileID = profile.id
+            sendDeviceDirectory(.save(save), saving: true)
+        } catch { deviceDirectoryStatus = "Sage could not encode this device preference." }
+    }
+
+    private func sendDeviceDirectory(_ operation: Sage_Ipc_V2_DeviceDirectoryCommand.OneOf_Operation, saving: Bool) {
+        guard deviceDirectoryAvailable, !deviceDirectoryBusy else {
+            if !deviceDirectoryAvailable { deviceDirectoryStatus = "Connect to the matching Sage Core to manage devices." }
+            return
+        }
+        let requestID = UUID().uuidString.lowercased()
+        deviceDirectoryRequestID = requestID
+        savingDeviceProfile = saving
+        deviceDirectoryBusy = true
+        deviceDirectoryStatus = saving ? "Saving your device preference…" : "Loading your devices…"
+        deviceDirectoryDeadline?.cancel()
+        deviceDirectoryDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            guard let self, deviceDirectoryRequestID == requestID else { return }
+            deviceDirectoryRequestID = nil
+            deviceDirectoryBusy = false
+            deviceDirectory = nil
+            savingDeviceProfile = false
+            deviceDirectoryStatus = "Sage could not confirm the result. Reload before saving again."
+        }
+        Task {
+            do { try await client.deviceDirectory(operation, requestID: requestID) }
+            catch {
+                guard deviceDirectoryRequestID == requestID else { return }
+                deviceDirectoryDeadline?.cancel()
+                deviceDirectoryRequestID = nil
+                deviceDirectoryBusy = false
+                savingDeviceProfile = false
+                deviceDirectoryStatus = error.localizedDescription
+            }
+        }
+    }
+
     func approve(_ approval: Sage_Ipc_V2_ApprovalRequest) {
         guard !resolvingDecision else { return }
         resolvingDecision = true
@@ -1106,6 +1386,8 @@ final class AppModel {
     }
 
     func stopAllTasks() {
+        airDropTransfer.requestStop()
+        companionSharing.stopRequested()
         stopSpokenReply()
         cancelVoiceInput()
         if learningSessionID != nil { stopLearningSession() }
@@ -1458,7 +1740,7 @@ final class AppModel {
               !worldModelBusy,
               learningSessionID == nil,
               pendingDecision == nil else { return }
-        fileStreamCopyStatus = "Choose one source file and an exact destination."
+        fileStreamCopyStatus = ""
         fileStreamCopyPresented = true
     }
 
@@ -1572,8 +1854,8 @@ final class AppModel {
             preparedGoalSynthesisPayload = nil
             goalRequest = nil
             goalStatus = systems.isEmpty
-                ? "No discovered application systems are available yet. Passively inspect an app and review a reversible control first."
-                : "Choose an application, then load its current verified controls."
+                ? "Discover an app from the menu bar to add controls."
+                : "Load controls to continue."
         case .system:
             guard let value = result["system"],
                   let system = GoalSystemOption(value),
@@ -1948,6 +2230,7 @@ final class AppModel {
 
     func discoverSagePeers() {
         guard !worldModelBusy else { return }
+        LocalNetworkAccess.requestFromUserAction()
         sagePeerCandidates = []
         worldModelBusy = true
         peerDiscoveryBusy = true
@@ -1964,9 +2247,12 @@ final class AppModel {
             var request = Sage_Ipc_V2_PeerDiscoveryRequest()
             request.scanDurationMs = 2_500
             discovery.discover = request
+            let requestID = UUID().uuidString
+            peerDiscoveryRequestID = requestID
             do {
-                try await client.peerDiscovery(discovery)
+                try await client.peerDiscovery(discovery, requestID: requestID)
             } catch {
+                peerDiscoveryRequestID = nil
                 worldModelBusy = false
                 peerDiscoveryBusy = false
                 worldModelStatus = error.localizedDescription
@@ -1976,6 +2262,7 @@ final class AppModel {
 
     func createSagePeerInvitation() {
         guard sagePeerPairingAvailable, !peerPairingBusy else { return }
+        LocalNetworkAccess.requestFromUserAction()
         peerPairingBusy = true
         peerPairingStatus = "Preparing a short-lived invitation on this private network…"
         Task {
@@ -2343,6 +2630,7 @@ final class AppModel {
                 guard started else { client.disconnect(); return }
         try await sendPendingInteractionMode()
                 connectionState = .connected
+                loadCompanionSessions()
                 unlockHistory()
                 refreshModelConfiguration()
                 requestSnapshot(immediate: true)
@@ -2418,6 +2706,7 @@ final class AppModel {
             unconfirmedRequest = nil
             requestSnapshot()
         case .stateSnapshot(let snapshot):
+            taskSnapshotRevision &+= 1
             receivedTaskSnapshot = true
             snapshotRefresh?.received()
             refreshNotice = nil
@@ -2434,7 +2723,7 @@ final class AppModel {
             showNextDecision()
             let previousStatuses = Dictionary(tasks.map { ($0.taskID, $0.status) }, uniquingKeysWith: { first, _ in first })
             tasks = snapshot.tasks
-            if tasks.allSatisfy({ isFinished($0.status) }) { stoppingAllTasks = false }
+            if tasks.allSatisfy({ isFinished($0.status) }) && !companionSharing.hasUnsettledWork && !airDropTransfer.isBusy && !peerPairingBusy { stoppingAllTasks = false }
             for task in tasks {
                 settleTaskPresentation(task, previousStatus: previousStatuses[task.taskID])
             }
@@ -2513,8 +2802,31 @@ final class AppModel {
             decisionInbox[decision.id] = decision
             showNextDecision()
         case .error(let error):
+            if companionSharing.requests[error.requestID.lowercased()] != nil {
+                companionSharing.failed(error.requestID, detail: error.message)
+                return
+            }
+            if error.requestID == peerDiscoveryRequestID {
+                peerDiscoveryRequestID = nil
+                worldModelBusy = false; peerDiscoveryBusy = false
+                worldModelStatus = error.message
+                return
+            }
+            if peerPairingRequestIDs.remove(error.requestID) != nil {
+                peerPairingBusy = false; peerPairingInvitation = nil; peerPairingConfirmation = nil
+                currentPeerPairingOperationID = nil; peerPairingStatus = error.message
+                return
+            }
             if error.taskID.isEmpty { stoppingAllTasks = false }
             if setup.recognizesCancellation(error.requestID) { return }
+            if error.requestID == deviceDirectoryRequestID {
+                deviceDirectoryDeadline?.cancel()
+                deviceDirectoryBusy = false
+                deviceDirectoryRequestID = nil
+                savingDeviceProfile = false
+                deviceDirectoryStatus = error.message
+                return
+            }
             if setup.recognizes(error.requestID) {
                 setup.fail(error.requestID, message: error.message)
                 return
@@ -2528,13 +2840,6 @@ final class AppModel {
                 return
             }
             historyAccess.failed(requestID: error.requestID)
-            if peerPairingRequestIDs.remove(error.requestID) != nil {
-                peerPairingBusy = false
-                peerPairingInvitation = nil
-                peerPairingConfirmation = nil
-                currentPeerPairingOperationID = nil
-                peerPairingStatus = error.message
-            }
             if worldModelBusy {
                 worldModelBusy = false
                 peerDiscoveryBusy = false
@@ -2608,6 +2913,28 @@ final class AppModel {
             } else if state.storageLocked && !storageLocked {
                 refreshModelConfiguration()
             }
+        case .deviceDirectoryState(let state):
+            guard state.requestID == deviceDirectoryRequestID else { return }
+            deviceDirectoryDeadline?.cancel()
+            deviceDirectoryRequestID = nil
+            deviceDirectoryBusy = false
+            do {
+                let updated = try JSONDecoder().decode(SageDeviceDirectory.self, from: Data(state.json.utf8))
+                if savingDeviceProfile {
+                    let previousIDs = Set(deviceDirectory?.devices.compactMap(\.id) ?? [])
+                    let createdIDs = updated.devices.compactMap(\.id).filter { !previousIDs.contains($0) }
+                    lastSavedDeviceID = pendingDeviceProfileID ?? (createdIDs.count == 1 ? createdIDs[0] : nil)
+                }
+                deviceDirectory = updated
+                if savingDeviceProfile { lastSavedDeviceRevision = updated.revision }
+                deviceDirectoryStatus = savingDeviceProfile ? "Device saved on this Mac." : ""
+            } catch {
+                deviceDirectory = nil
+                deviceDirectoryStatus = "Sage could not read the device directory."
+            }
+            savingDeviceProfile = false
+            pendingDeviceProfileID = nil
+            requestSnapshot(immediate: true)
         case .worldModelState(let state):
             if setup.acceptCancellation(state.json) { return }
             if let data = state.json.data(using: .utf8),
@@ -2779,6 +3106,7 @@ final class AppModel {
                 goalRequestFailed(goalRequest, message: "Core returned an unreadable goal operation response.")
             }
         case .peerDiscoveryState(let state):
+            peerDiscoveryRequestID = nil
             worldModelBusy = false
             peerDiscoveryBusy = false
             let now = Int64(Date().timeIntervalSince1970 * 1_000)
@@ -2892,7 +3220,8 @@ final class AppModel {
                 }
             }
             if delta.finished { requestSnapshot(); refreshConversationMessages() }
-        case .permissionRequest, nil:
+        // Companion frames use their own ordered, bounded presentation lane.
+        case .companionState, .permissionRequest, nil:
             break
         }
     }
@@ -2902,7 +3231,10 @@ final class AppModel {
     ) {
         if isFinished(task.status) {
             stoppingTaskIDs.remove(task.taskID)
-            if previousStatus != task.status { refreshModelConfiguration() }
+            if previousStatus != task.status {
+                refreshModelConfiguration()
+                if deviceDirectoryAvailable && !deviceDirectoryBusy { loadDeviceDirectory() }
+            }
             if task.taskID == activeStreamedVoiceTaskID {
                 activeStreamedVoiceTaskID = nil
                 voiceStreamPrefixSubmitted = false

@@ -23,7 +23,7 @@ enum TaskPresentation {
     }
 
     static func label(_ task: Sage_Ipc_V2_TaskUpdate) -> String {
-        if isFinished(task.status), task.status != .answered {
+        if task.status == .succeeded {
             return responseContent(for: task, answer: "") ?? "Action not completed"
         }
         return label(task.status)
@@ -50,7 +50,25 @@ enum TaskPresentation {
             && (!task.hasExecutionFacts || (task.executionFacts.failed == 0
                 && task.executionFacts.pending == 0 && task.executionFacts.uncertain == 0
                 && task.executionFacts.undone == 0))
-        return completed ? "Action completed" : "Action not completed"
+        guard completed else {
+            // This claim is available only when Core reports no admitted or
+            // uncertain effects. Partial runs retain their cautious outcome.
+            if task.status == .failed && task.totalActions == 0 && task.completedActions == 0
+                && (!task.hasExecutionFacts || (task.executionFacts.verified == 0
+                    && task.executionFacts.failed == 0 && task.executionFacts.pending == 0
+                    && task.executionFacts.uncertain == 0 && task.executionFacts.undone == 0)),
+                let reason = SageErrorPresentation.preparationFailureCopy(
+                    for: task.finalOutcome.isEmpty ? answer : task.finalOutcome
+                ) {
+                return "\(reason) No action ran."
+            }
+            return "Action not completed"
+        }
+        // Observation requests need their answer (for example, search results
+        // or saved settings). Mutations retain the concise execution outcome.
+        // Only Core classifies the graph; model text cannot enable this path.
+        if task.readOnlyTask && !answer.isEmpty { return answer }
+        return "Action completed"
     }
 
     static func verifiedCount(_ task: Sage_Ipc_V2_TaskUpdate) -> UInt32 {

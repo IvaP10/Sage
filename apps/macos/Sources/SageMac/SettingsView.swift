@@ -10,7 +10,16 @@ struct SettingsView: View {
     @State private var accessibilityAllowed = false
     @State private var accessibilityRequested = false
     @State private var screenRecordingAllowed = false
+    @State private var selectedSection = Section.app
     @FocusState private var focusedField: Field?
+
+    private enum Section: String, CaseIterable, Identifiable {
+        case app = "App"
+        case models = "Models"
+        case system = "System"
+
+        var id: String { rawValue }
+    }
 
     private enum Field: Hashable {
         case wakePhrase
@@ -18,32 +27,64 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            settingsHeader
-            Rectangle()
-                .fill(SageTheme.stroke)
-                .frame(height: 1)
-            ScrollView {
-                VStack(alignment: .leading, spacing: SageLayout.sectionSpacing) {
-                    connectionCard
-                    ModelConnectionsSettings(model: model)
-                    SettingsCard(title: "Browser companion", systemImage: "globe") {
-                        BrowserCompanionSetup(model: model)
+            VStack(alignment: .leading, spacing: 20) {
+                settingsHeader
+                HStack(spacing: 28) {
+                    ForEach(Section.allCases) { section in
+                        Button { selectedSection = section } label: {
+                            Text(section.rawValue)
+                                .font(.system(size: 13, weight: selectedSection == section ? .semibold : .medium))
+                                .foregroundStyle(selectedSection == section ? Color.primary : SageTheme.muted)
+                                .padding(.vertical, 13)
+                                .overlay(alignment: .bottom) {
+                                    if selectedSection == section {
+                                        Capsule().fill(SageTheme.accent).frame(height: 2)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selectedSection == section ? [.isSelected] : [])
                     }
-                    screenObservationCard
-                    interactionModeCard
-                    voiceCard
-                    companionCard
-                    dictationCard
-                    MemorySettingsView(model: model)
-                    WorkflowSettingsView(model: model)
-                    permissionsCard
-                    localDataCard
+                    Spacer(minLength: 0)
+                }
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(SageTheme.stroke).frame(height: 1)
+                }
+            }
+            .frame(maxWidth: SageLayout.settingsMaxWidth)
+            .padding(.horizontal, 36)
+            .padding(.top, 36)
+            .frame(maxWidth: .infinity)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    switch selectedSection {
+                    case .app:
+                        interactionModeCard
+                        voiceCard
+                        companionCard
+                        dictationCard
+                        MemorySettingsView(model: model)
+                        WorkflowSettingsView(model: model)
+                    case .models:
+                        ModelConnectionsSettings(model: model)
+                    case .system:
+                        connectionCard
+                        permissionsCard
+                        screenObservationCard
+                        SettingsCard(title: "Browser", systemImage: "globe") {
+                            BrowserCompanionSetup(model: model)
+                        }
+                        localDataCard
+                    }
                 }
                 .frame(maxWidth: SageLayout.settingsMaxWidth)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 24)
+                .padding(.horizontal, 36)
+                .padding(.top, 8)
+                .padding(.bottom, 40)
                 .frame(maxWidth: .infinity)
             }
+            .id(selectedSection)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SageTheme.canvas)
@@ -54,28 +95,33 @@ struct SettingsView: View {
     }
 
     private var settingsHeader: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 12) {
+            Text("Settings")
+                .font(.system(size: 27, weight: .semibold))
+                .tracking(-0.7)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button("Setup") { model.openSetup() }.buttonStyle(SageBorderedButtonStyle())
             Button {
                 model.settingsVisible = false
             } label: {
-                Label("Back", systemImage: "chevron.left")
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(SageTheme.muted)
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(SageBorderedButtonStyle())
+            .buttonStyle(SageSidebarButtonStyle())
             .keyboardShortcut(.cancelAction)
             .help("Back to chats")
+            .accessibilityLabel("Back to chats")
 
-            Text("Settings")
-                .font(.system(size: 19, weight: .semibold))
-            Spacer()
-            Button("Review setup…") { model.openSetup() }.buttonStyle(SageBorderedButtonStyle())
         }
-        .padding(.horizontal, 30)
-        .frame(height: 64)
+        .frame(height: 34)
     }
 
     private var connectionCard: some View {
         SettingsCard(
-            title: "Connection",
+            title: "Runtime",
             systemImage: "cpu"
         ) {
             StatusRow(
@@ -83,43 +129,29 @@ struct SettingsView: View {
                 value: model.connectionState == .connected ? "Connected" : model.connectionState.label,
                 positive: model.connectionState == .connected
             )
-            Divider()
-            StatusRow(title: "Storage", value: "On this Mac", positive: true)
         }
     }
 
     private var interactionModeCard: some View {
         SettingsCard(
-            title: "Interaction mode",
+            title: "Interaction",
             systemImage: "hand.point.up.left"
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Picker("Mode", selection: Binding(
-                    get: { model.interactionMode },
-                    set: { model.setInteractionMode($0) }
-                )) {
-                    ForEach(SageInteractionMode.allCases) { mode in
-                        Text(mode.label).tag(mode.rawValue)
-                    }
+                HStack {
+                    Text("Mode")
+                    Spacer()
+                    SageSettingsMenu("Interaction mode", selection: Binding(
+                        get: { model.interactionMode },
+                        set: { model.setInteractionMode($0) }
+                    ), options: SageInteractionMode.allCases.map { ($0.rawValue, $0.label) }, width: 156)
+                    .help(SageInteractionMode(rawValue: model.interactionMode)?.description ?? "")
                 }
-                .pickerStyle(.menu)
-                .accessibilityLabel("Sage interaction mode")
-
-                if let mode = SageInteractionMode(rawValue: model.interactionMode) {
-                    Text(mode.description)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                if !model.interactionModeReady {
+                    Label(model.interactionModeStatus, systemImage: "exclamationmark.circle")
+                        .font(SageTypography.secondary)
+                        .foregroundStyle(SageTheme.warning)
                 }
-                StatusRow(
-                    title: "Core policy",
-                    value: model.interactionModeStatus,
-                    positive: model.interactionModeReady
-                )
-                Text("Changing mode never adds permissions. Assist and Autonomous continue to use the same task scopes, approvals, and verification.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -130,37 +162,29 @@ struct SettingsView: View {
             systemImage: "viewfinder"
         ) {
             Toggle(
-                "Use local OCR when I ask about my screen",
+                "Read screen text when asked",
                 isOn: $screenTextObservationEnabled
             )
             .accessibilityLabel("Use local OCR for explicit screen questions")
+            .help("Reads the active window on this Mac. Requires Accessibility and Screen Recording. Images are not saved.")
 
-            Text("When enabled, Sage captures one unambiguous window from the foreground app only for an explicit screen question, then reads its text on this Mac. Accessibility and Screen Recording access are required. Images are not saved. Screen text is untrusted context; any hosted model request still follows its separate approval.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Exclude apps from context observation")
-                .font(.system(size: 12, weight: .medium))
-            TextEditor(text: $excludedScreenObservationApps)
-                .font(.system(size: 12, design: .monospaced))
-                .frame(height: 78)
-                .padding(5)
-                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityLabel("Excluded app identifiers")
-            Text("Enter exact macOS bundle IDs, separated by commas or new lines. An excluded foreground app suppresses selection, control, OCR, and paired-page context.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup("Excluded apps") {
+                TextEditor(text: $excludedScreenObservationApps)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(height: 78)
+                    .padding(8)
+                    .background(SageTheme.inputFill, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SageTheme.stroke))
+                    .accessibilityLabel("Excluded app identifiers")
+                    .help("Bundle IDs, separated by commas or new lines. Excluded apps provide no foreground context.")
+                    .padding(.top, 8)
+            }
             if !ScreenObservationExclusionPolicy.isValidConfiguration(excludedScreenObservationApps) {
-                Text("Exclusions are malformed or exceed the limit, so foreground context is paused until this list is corrected.")
+                Text("Fix the excluded app IDs to resume screen context.")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("macOS may ask you to allow Screen Recording. Restart Sage if capture does not become available after granting access.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -170,32 +194,26 @@ struct SettingsView: View {
             systemImage: "waveform"
         ) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Spacer()
-                    Toggle("Enable wake word", isOn: Binding(
-                        get: { model.wakeWordEnabled },
-                        set: { enabled in model.setWakeWordEnabled(enabled) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                }
+                Toggle("Wake word", isOn: Binding(
+                    get: { model.wakeWordEnabled },
+                    set: { enabled in model.setWakeWordEnabled(enabled) }
+                ))
 
-                Toggle("Speak responses to voice requests", isOn: Binding(
+                Toggle("Spoken replies", isOn: Binding(
                     get: { model.spokenRepliesEnabled },
                     set: { enabled in model.setSpokenRepliesEnabled(enabled) }
                 ))
-                .toggleStyle(.switch)
 
-                Picker("Voice", selection: Binding(
-                    get: { model.speechVoicePreference },
-                    set: { identifier in model.setSpeechVoice(identifier) }
-                )) {
-                    ForEach(SpeechVoiceOption.available) { voice in
-                        Text(voice.label).tag(voice.id)
+                if model.spokenRepliesEnabled {
+                    HStack {
+                        Text("Voice")
+                        Spacer()
+                        SageSettingsMenu("Voice", selection: Binding(
+                            get: { model.speechVoicePreference },
+                            set: { identifier in model.setSpeechVoice(identifier) }
+                        ), options: SpeechVoiceOption.available.map { ($0.id, $0.label) })
                     }
                 }
-                .pickerStyle(.menu)
-                .disabled(!model.spokenRepliesEnabled)
 
                 if model.isSpeaking {
                     HStack(spacing: 8) {
@@ -209,24 +227,26 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 }
 
-                settingsField("Wake phrase", field: .wakePhrase) {
-                    HStack {
-                        TextField("Hey Sage", text: $wakePhraseDraft)
-                            .textFieldStyle(.plain)
-                            .focused($focusedField, equals: .wakePhrase)
-                            .onSubmit { model.setWakePhrase(wakePhraseDraft) }
-                        Button("Update") {
-                            model.setWakePhrase(wakePhraseDraft)
-                            wakePhraseDraft = model.wakePhrase
+                if model.wakeWordEnabled {
+                    settingsField("Wake phrase", field: .wakePhrase) {
+                        HStack {
+                            TextField("Hey Sage", text: $wakePhraseDraft)
+                                .textFieldStyle(.plain)
+                                .focused($focusedField, equals: .wakePhrase)
+                                .onSubmit { model.setWakePhrase(wakePhraseDraft) }
+                            Button("Update") {
+                                model.setWakePhrase(wakePhraseDraft)
+                                wakePhraseDraft = model.wakePhrase
+                            }
+                            .buttonStyle(SageBorderlessButtonStyle())
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(SageTheme.accent)
+                            .disabled(
+                                wakePhraseDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || wakePhraseDraft.trimmingCharacters(in: .whitespacesAndNewlines) == model.wakePhrase
+                            )
+                            .help("Update wake phrase")
                         }
-                        .buttonStyle(SageBorderlessButtonStyle())
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(SageTheme.accent)
-                        .disabled(
-                            wakePhraseDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || wakePhraseDraft.trimmingCharacters(in: .whitespacesAndNewlines) == model.wakePhrase
-                        )
-                        .help("Update wake phrase")
                     }
                 }
             }
@@ -239,43 +259,37 @@ struct SettingsView: View {
             systemImage: "keyboard"
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Toggle("Show animated desktop companion", isOn: Binding(
+                Toggle("Show companion", isOn: Binding(
                     get: { model.desktopCompanionEnabled },
                     set: { model.setDesktopCompanionEnabled($0) }
                 ))
-                Text("The companion reflects Sage’s activity. Click to ask, drag to move, or right-click to stop tasks or hide it.")
-                    .font(.caption).foregroundStyle(.secondary)
-                StatusRow(
-                    title: "Global shortcut",
-                    value: model.companionShortcutStatus,
-                    positive: model.companionShortcutStatus.contains("Unavailable") ? false : nil
-                )
-                Picker("Preferred shortcut", selection: Binding(
-                    get: { model.companionShortcutPreference },
-                    set: { model.setCompanionShortcutPreference($0) }
-                )) {
-                    ForEach(GlobalShortcutController.availableChoices) { choice in
-                        Text(choice.label).tag(choice.id)
-                    }
+                .help("Click to ask, drag to move, or right-click for controls.")
+                HStack {
+                    Text("Shortcut")
+                    Spacer()
+                    SageSettingsMenu("Global shortcut", selection: Binding(
+                        get: { model.companionShortcutPreference },
+                        set: { model.setCompanionShortcutPreference($0) }
+                    ), options: GlobalShortcutController.availableChoices.map { ($0.id, $0.label) })
+                    .help("Tap and release the shortcut to open Sage.")
                 }
-                .pickerStyle(.menu)
-                .accessibilityLabel("Preferred global shortcut")
-                Text("Tap and release ⌘ ⌥ to open Sage. Adding another key or holding the chord cancels activation. Other shortcuts remain available if your preferred combination is busy.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if model.companionShortcutStatus.contains("Unavailable") {
+                    StatusRow(title: "Status", value: model.companionShortcutStatus, positive: false)
+                }
             }
         }
     }
 
     private var dictationCard: some View {
         SettingsCard(
-            title: "Universal dictation",
+            title: "Dictation",
             systemImage: "text.cursor"
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                StatusRow(title: "Status", value: model.dictationStatus, positive: nil)
-                Toggle("Show microphone beside editable fields", isOn: Binding(
+                if model.dictationStatus != "Ready" {
+                    StatusRow(title: "Status", value: model.dictationStatus, positive: nil)
+                }
+                Toggle("Microphone beside text fields", isOn: Binding(
                     get: { model.dictationFieldControlEnabled },
                     set: { model.setDictationFieldControlEnabled($0) }
                 ))
@@ -283,25 +297,18 @@ struct SettingsView: View {
                 if model.dictationFieldControlEnabled {
                     StatusRow(title: "Field microphone", value: model.dictationFieldControlStatus, positive: nil)
                 }
-                StatusRow(
-                    title: "Shortcut",
-                    value: model.dictationShortcutStatus,
-                    positive: model.dictationShortcutStatus.contains("Unavailable") ? false : nil
-                )
-                Picker("Preferred dictation shortcut", selection: Binding(
-                    get: { model.dictationShortcutPreference },
-                    set: { model.setDictationShortcutPreference($0) }
-                )) {
-                    ForEach(GlobalShortcutController.dictationChoices) { choice in
-                        Text(choice.label).tag(choice.id)
-                    }
+                HStack {
+                    Text("Shortcut")
+                    Spacer()
+                    SageSettingsMenu("Dictation shortcut", selection: Binding(
+                        get: { model.dictationShortcutPreference },
+                        set: { model.setDictationShortcutPreference($0) }
+                    ), options: GlobalShortcutController.dictationChoices.map { ($0.id, $0.label) })
+                    .help("Dictates on this Mac into the focused text field. Password fields are excluded.")
                 }
-                .pickerStyle(.menu)
-                .accessibilityLabel("Preferred universal dictation shortcut")
-                Text("Dictation uses on-device speech recognition. Sage inserts only into a supported focused text field and refuses password fields or changed focus.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if model.dictationShortcutStatus.contains("Unavailable") {
+                    StatusRow(title: "Status", value: model.dictationShortcutStatus, positive: false)
+                }
             }
         }
     }
@@ -313,20 +320,14 @@ struct SettingsView: View {
         ) {
             StatusRow(
                 title: "Microphone",
-                value: model.microphonePermissionLabel,
+                value: permissionLabel(model.microphonePermissionLabel),
                 positive: model.microphonePermissionLabel == "Allowed"
             )
             Divider()
             StatusRow(
                 title: "Speech recognition",
-                value: model.speechPermissionLabel,
+                value: permissionLabel(model.speechPermissionLabel),
                 positive: model.speechPermissionLabel == "Allowed"
-            )
-            Divider()
-            StatusRow(
-                title: "Credential storage",
-                value: "Local files",
-                positive: nil
             )
             Divider()
             StatusRow(
@@ -344,12 +345,7 @@ struct SettingsView: View {
                     }
                 }
                 .buttonStyle(SageBorderedButtonStyle())
-                Text(accessibilityRequested
-                     ? "Sage has already asked macOS once. If access is still off, enable Sage in System Settings → Privacy & Security → Accessibility, then return here. Sage will not repeat the system prompt."
-                     : "Allows Sage to interact with app controls and insert dictated text. Sage will ask macOS when you enable this feature.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .help("Privacy & Security → Accessibility")
             }
             Divider()
             StatusRow(
@@ -362,18 +358,20 @@ struct SettingsView: View {
 
     private var localDataCard: some View {
         SettingsCard(
-            title: "Local data",
+            title: "Storage",
             systemImage: "internaldrive"
         ) {
-            StatusRow(title: "Storage", value: "Application Support", positive: nil)
-            Divider()
-            StatusRow(title: "IPC key", value: "Owner-only", positive: nil)
             if let paths = try? SageRuntimePaths.current() {
-                Text(paths.dataDirectory.path).font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(SageTheme.muted).textSelection(.enabled)
-                Button("Show diagnostic logs…") {
-                    NSWorkspace.shared.activateFileViewerSelecting([paths.dataDirectory.appendingPathComponent("logs")])
-                }.buttonStyle(SageBorderedButtonStyle())
+                HStack {
+                    Button("Show data folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([paths.dataDirectory])
+                    }
+                    .help(paths.dataDirectory.path)
+                    Button("Show logs") {
+                        NSWorkspace.shared.activateFileViewerSelecting([paths.dataDirectory.appendingPathComponent("logs")])
+                    }
+                }
+                .buttonStyle(SageBorderedButtonStyle())
             }
             if let identity = Bundle.main.infoDictionary?["SageCoreBuildIdentifier"] as? String {
                 StatusRow(title: "Build", value: String(identity.prefix(12)), positive: nil)
@@ -394,6 +392,10 @@ struct SettingsView: View {
     private func loadSettings() {
         wakePhraseDraft = model.wakePhrase
         refreshPermissionStatus()
+    }
+
+    private func permissionLabel(_ label: String) -> String {
+        label.hasPrefix("Asked ") ? "Not requested" : label
     }
 
     private func refreshPermissionStatus() {
@@ -454,7 +456,6 @@ private struct SageBorderlessButtonStyle: ButtonStyle {
 
 struct SettingsCard<Content: View>: View {
     let title: String
-    let systemImage: String
     @ViewBuilder let content: Content
 
     init(
@@ -463,29 +464,42 @@ struct SettingsCard<Content: View>: View {
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
-        self.systemImage = systemImage
         self.content = content()
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: SageLayout.regularSpacing) {
-            HStack(spacing: 10) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 27, height: 27)
-                    .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: SageLayout.smallRadius, style: .continuous))
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-            }
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .accessibilityAddTraits(.isHeader)
             content
         }
-        .padding(16)
-        .background(SageTheme.card, in: RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: SageLayout.panelRadius, style: .continuous)
-                .stroke(SageTheme.stroke, lineWidth: 1)
+        .font(.system(size: 13))
+        .toggleStyle(SageSettingsToggleStyle())
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(SageTheme.stroke).frame(height: 1)
         }
+    }
+}
+
+struct SageSettingsToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 16) {
+            configuration.label
+                .accessibilityHidden(true)
+            Spacer(minLength: 0)
+            Toggle(isOn: configuration.$isOn) {
+                configuration.label
+            }
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .frame(minHeight: 28)
     }
 }
 
@@ -509,6 +523,6 @@ private struct StatusRow: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.trailing)
         }
-        .padding(.vertical, 2)
+        .frame(minHeight: 28)
     }
 }

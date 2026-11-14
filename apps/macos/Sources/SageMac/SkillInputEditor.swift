@@ -19,9 +19,7 @@ struct SkillInputEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Reusable inputs").font(.headline)
-            Text("Choose recorded values that should change between runs. Give shared values the same input name. Review the resulting draft before enabling it.")
-                .font(.caption).foregroundStyle(.secondary)
-            TextField("Skill name", text: $name).textFieldStyle(.roundedBorder)
+            TextField("Skill name", text: $name).textFieldStyle(.plain).modifier(SageInputSurface())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(candidates) { candidate in
@@ -35,7 +33,8 @@ struct SkillInputEditor: View {
                             if selected.contains(candidate.id) {
                                 TextField("Input name", text: Binding(
                                     get: { names[candidate.id] ?? "" }, set: { names[candidate.id] = $0 }
-                                )).textFieldStyle(.roundedBorder)
+                                )).textFieldStyle(.plain).modifier(SageInputSurface())
+                                    .help("Start with a letter; use letters, numbers, or underscores. Use the same name for shared values.")
                                 Toggle("Use a default value", isOn: Binding(
                                     get: { defaults.contains(candidate.id) },
                                     set: { if $0 { defaults.insert(candidate.id) } else { defaults.remove(candidate.id) } }
@@ -50,8 +49,6 @@ struct SkillInputEditor: View {
                     }
                 }
             }.frame(height: 360)
-            Text("Input names start with a letter and use letters, numbers or underscores. Up to 16 inputs are supported.")
-                .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Cancel", action: onDismiss)
                 Spacer()
@@ -63,6 +60,7 @@ struct SkillInputEditor: View {
                     model.workflow("parameterize_skill", id: skill.id, json: String(decoding: data, as: UTF8.self))
                     onDismiss()
                 }.disabled(definition == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Save up to 16 inputs, then review the draft before enabling it.")
             }
         }.padding(24).frame(width: 580)
             .onAppear {

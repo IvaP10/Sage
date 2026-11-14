@@ -276,6 +276,64 @@ impl PinnedPath {
         Ok(bytes)
     }
 
+    /// An explicit native file selection can pin a bounded regular descriptor
+    /// for companion preparation. This creates no task capability or lease.
+    pub(crate) fn native_transfer_handle(&self, limit: u64) -> CoreResult<std::fs::File> {
+        self.revalidate()?;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let file = self.parent.open_with(&self.leaf, &options)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > limit || Some(identity(metadata)?) != self.before {
+            return Err(CoreError::ApprovalRejected("Selected sharing file changed or exceeds its bound".into()));
+        }
+        self.revalidate()?;
+        Ok(file.into_std())
+    }
+
+    pub(crate) fn native_transfer_copy_from(&self, mut source: std::fs::File, bytes: u64, expected: &str, control: &sage_companion::TransferControl) -> CoreResult<()> {
+        use std::io::{Seek, SeekFrom};
+        if control.stop_requested() { return Err(CoreError::Cancelled); }
+        self.revalidate()?;
+        if self.exists() || bytes > sage_companion::MAX_FILE_BYTES {
+            return Err(CoreError::ApprovalRejected("Choose a new filename for the sharing copy".into()));
+        }
+        let staging_leaf = OsString::from(format!(".sage-share-{}",Uuid::new_v4()));
+        let result = (|| {
+            let mut options=OpenOptions::new();options.read(true).write(true).create_new(true).follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            {use cap_std::fs::OpenOptionsExt;options.mode(0o600);}
+            let mut file=self.parent.open_with(&staging_leaf,&options)?;
+            source.seek(SeekFrom::Start(0))?;
+            let mut buffer=Zeroizing::new(vec![0;64*1024]);let mut size=0_u64;let mut hash=Sha256::new();
+            loop {if control.stop_requested(){return Err(CoreError::Cancelled);}let count=source.read(&mut buffer)?;if count==0{break;}
+                size=size.checked_add(count as u64).filter(|size|*size<=bytes).ok_or_else(||CoreError::VerificationFailed("Received file changed during export".into()))?;
+                file.write_all(&buffer[..count])?;hash.update(&buffer[..count]);}
+            if size!=bytes || format!("{:x}",hash.finalize())!=expected {return Err(CoreError::VerificationFailed("Received file changed during export".into()));}
+            file.sync_all()?;
+            if control.stop_requested(){return Err(CoreError::Cancelled);}
+            let before=identity(file.metadata()?)?;
+            let staging=Self{parent:self.parent.try_clone()?,leaf:staging_leaf.clone(),before:Some(before.clone())};
+            staging.rename_no_replace_to(self)?;
+            let destination=Self{parent:self.parent.try_clone()?,leaf:self.leaf.clone(),before:Some(before)};
+            let mut readback=destination.native_transfer_handle(sage_companion::MAX_FILE_BYTES)?;
+            let mut actual=Sha256::new();let mut count=0_u64;
+            loop{if control.stop_requested(){return Err(CoreError::Cancelled);}let length=readback.read(&mut buffer)?;if length==0{break;}
+                count=count.checked_add(length as u64).filter(|size|*size<=bytes).ok_or_else(||CoreError::VerificationFailed("Saved copy could not be verified".into()))?;
+                actual.update(&buffer[..length]);}
+            if count!=bytes || format!("{:x}",actual.finalize())!=expected {return Err(CoreError::VerificationFailed("Saved copy could not be verified".into()));}
+            destination.revalidate()?;
+            Ok(())
+        })();
+        let _=self.parent.remove_file(&staging_leaf);
+        result
+    }
+
     /// Read a pinned regular file into a one-item-bounded async channel. The
     /// caller must run this blocking operation on Sage's bounded file lane.
     pub(crate) fn read_stream(
@@ -971,6 +1029,43 @@ pub fn hash_file_with_size(path: &Path) -> CoreResult<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_received_copy_verifies_large_files_without_replacing_existing_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        let bytes = vec![0x5a; MAX_BYTES as usize + 1];
+        std::fs::write(&source, &bytes).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let destination = root.join("copy");
+        let control = sage_companion::TransferControl::default();
+        PinnedPath::open(&destination).unwrap().native_transfer_copy_from(std::fs::File::open(&source).unwrap(), bytes.len() as u64, &hash, &control).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(PinnedPath::open(&destination).unwrap().native_transfer_copy_from(std::fs::File::open(&source).unwrap(), bytes.len() as u64, &hash, &control).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        let stopped = root.join("stopped");
+        control.request_stop();
+        assert!(matches!(PinnedPath::open(&stopped).unwrap().native_transfer_copy_from(std::fs::File::open(&source).unwrap(), bytes.len() as u64, &hash, &control), Err(CoreError::Cancelled)));
+        assert!(!stopped.exists());
+    }
+
+    #[test]
+    fn native_received_copy_rejects_changed_bytes_and_a_destination_created_after_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        std::fs::write(&source, b"received bytes").unwrap();
+        let destination = root.join("copy");
+        let pinned = PinnedPath::open(&destination).unwrap();
+        let control = sage_companion::TransferControl::default();
+        assert!(matches!(pinned.native_transfer_copy_from(std::fs::File::open(&source).unwrap(), 14, &"00".repeat(32), &control), Err(CoreError::VerificationFailed(_))));
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "failed copy removed private staging");
+        std::fs::write(&destination, b"user file").unwrap();
+        assert!(pinned.native_transfer_copy_from(std::fs::File::open(&source).unwrap(), 14, &"00".repeat(32), &control).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"user file");
+    }
+
     #[test]
     fn exclusive_write_and_changed_target_are_enforced() {
         let temp = tempfile::tempdir().unwrap();

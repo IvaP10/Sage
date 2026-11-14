@@ -116,6 +116,17 @@ impl LocalStore {
             let mut events = normalize_effects(&tx, &mut task, &finish, &summary)?;
             #[cfg(test)] crash_checkpoint("effects");
             let facts = ExecutionFacts::for_task(&task);
+            // Only normalized, independently confirmed actions can supply a
+            // content-free management confirmation. A late model answer or a
+            // forged success without its matching journal proof cannot do so.
+            let summary = if retired && matches!(finish, Finish::Answer(_)) && facts.all_verified() {
+                task.tool_results.iter().rev().filter(|result| result.verdict == Verdict::Confirmed)
+                    .find_map(|result| task.actions.get(&result.action_id)
+                        .filter(|action| task.action_is_current(result.action_id) && action.status == ActionStatus::Succeeded)
+                        .and_then(|action| crate::memory_control::change_confirmation(&action.proposal.action)))
+                    .map(|confirmation| format!("{confirmation} Start a new request for any remaining work."))
+                    .unwrap_or(summary)
+            } else { summary };
             task.status = match &finish {
                 Finish::Answer(_) => facts.answer_status(),
                 Finish::Failure(_) | Finish::Incomplete(_) if facts.uncertain > 0 => TaskStatus::Interrupted,
@@ -825,6 +836,55 @@ mod tests {
                 .iter()
                 .all(|m| m.id != done.id)
         );
+    }
+
+    #[test]
+    fn retired_memory_confirmation_requires_the_matching_independent_journal_proof() {
+        for forgetting in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, mut task) = fixture(&dir.path().join("state.db"), false);
+            let action = task.actions.values_mut().next().unwrap();
+            action.proposal.action = if forgetting {
+                Action::ForgetMemory {
+                    id: Uuid::new_v4(),
+                    expected_digest: "a".repeat(64),
+                }
+            } else {
+                Action::UpdateMemory {
+                    id: Uuid::new_v4(),
+                    expected_digest: "a".repeat(64),
+                    subject: "private orchid subject".into(),
+                    content: "private orchid value".into(),
+                }
+            };
+            let result = task.tool_results.last_mut().unwrap();
+            result.tool = action.proposal.action.kind().into();
+            result.output = json!({"retention_revoked":true});
+            store.save_task(&mut task).unwrap();
+            store
+                .with_connection(|db| {
+                    db.execute(
+                        "INSERT INTO retired_task_data VALUES(?1,?2)",
+                        params![task.id.to_string(), Utc::now().to_rfc3339()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let (done, events) = store
+                .finalize_run(
+                    task,
+                    Finish::Answer("Updated the saved memory. private orchid value".into()),
+                )
+                .unwrap();
+            assert_eq!(done.status, TaskStatus::Interrupted);
+            let outcome = done.final_outcome.unwrap();
+            assert!(
+                !outcome.contains("Updated the saved memory")
+                    && !outcome.contains("Removed the saved memory")
+                    && !outcome.contains("orchid")
+            );
+            assert!(!serde_json::to_string(&events).unwrap().contains("orchid"));
+        }
     }
 
     #[test]

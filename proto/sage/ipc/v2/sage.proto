@@ -120,10 +120,33 @@ message UiCommand {
     WorldModelCommand world_model_command = 23;
     PeerCommand peer_command = 24;
     ModelConfigurationCommand model_configuration_command = 25;
+    DeviceDirectoryCommand device_directory_command = 26;
+    CompanionCommand companion_command = 27;
   }
 }
 
 message UnlockStorage {}
+
+// Native-only explicit sharing, bound to the current authenticated UI owner.
+// JSON is a closed, versioned command envelope; never an arbitrary peer RPC.
+message CompanionCommand { bytes json = 1; }
+message CompanionState { string request_id = 1; string json = 2; }
+
+// Native, explicit preferences only. No remote-control permission is stored.
+message DeviceDirectoryCommand {
+  oneof operation {
+    bool list = 1;
+    SaveDeviceProfile save = 2;
+  }
+}
+message SaveDeviceProfile {
+  uint64 expected_revision = 1;
+  bytes profile_json = 2;
+}
+message DeviceDirectoryState {
+  string request_id = 1;
+  string json = 2;
+}
 
 // Native-only, feature-negotiated model setup. Saving never contacts a service
 // or authorizes disclosure. Every generated remote turn still needs approval.
@@ -335,6 +358,8 @@ message CoreEvent {
     PeerDiscoveryState peer_discovery_state = 26;
     PeerPairingState peer_pairing_state = 27;
     ModelConfigurationState model_configuration_state = 28;
+    DeviceDirectoryState device_directory_state = 29;
+    CompanionState companion_state = 30;
   }
 }
 
@@ -408,6 +433,10 @@ message TaskUpdate {
   // Original broker-validated read scopes, retained for an explicit manual
   // retry. Action grants, write scopes and provider releases are not replayed.
   repeated string read_scope_roots = 22;
+  // Broker classification of the current action graph. This does not prove
+  // completion; the client must also require all actions to be verified.
+  // Older clients ignore this additive field and retain their concise result.
+  bool read_only_task = 23;
 }
 
 // Broker-derived execution evidence; model text cannot assign these counts.

@@ -501,6 +501,7 @@ mod tests {
             Action::InspectModelConnections {},
             Action::SearchConversations {
                 query: "Project".into(),
+                include_messages: false,
                 archived: None,
                 max_results: 10,
                 cursor: None,

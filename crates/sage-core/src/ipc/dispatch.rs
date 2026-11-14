@@ -31,6 +31,8 @@ struct PeerOperation {
 /// Pairing prompts and their one-shot answers belong to one authenticated UI
 /// connection. They never use the process-wide Core event broadcast.
 pub(super) struct PeerIpcSession {
+    owner_id: Uuid,
+    companion_enabled: AtomicBool,
     responses: mpsc::Sender<wire::frame::Payload>,
     connected: Arc<AtomicBool>,
     confirmations: std::sync::Mutex<std::collections::HashMap<Uuid, oneshot::Sender<bool>>>,
@@ -42,12 +44,21 @@ impl PeerIpcSession {
     fn new(responses: mpsc::Sender<wire::frame::Payload>, connected: Arc<AtomicBool>) -> Self {
         let (cancellation, _) = watch::channel(0_u64);
         Self {
+            owner_id: Uuid::new_v4(),
+            companion_enabled: AtomicBool::new(false),
             responses,
             connected,
             confirmations: std::sync::Mutex::new(std::collections::HashMap::new()),
             operation: std::sync::Mutex::new(None),
             cancellation,
         }
+    }
+
+    pub(super) fn owner_id(&self) -> Uuid {self.owner_id}
+    pub(super) async fn retain_companion(&self, core:&Arc<SageCore>, paired:sage_peer::PairedPeerStream<tokio::net::TcpStream>) -> CoreResult<()> {
+        if !self.companion_enabled.load(Ordering::Acquire) {return Ok(());}
+        core.companion_sessions.attach(core,self.owner_id,paired,self.responses.clone(),self.connected.clone()).await?;
+        Ok(())
     }
 
     pub(super) fn begin_operation(
@@ -217,6 +228,7 @@ impl PeerIpcSession {
 }
 
 impl CommandDispatcher {
+    pub(super) fn enable_companions(&self) {self.peer_session.companion_enabled.store(true,Ordering::Release);}
     pub fn new(core: Arc<SageCore>, responses: mpsc::Sender<wire::frame::Payload>) -> Self {
         let (regular, regular_rx) = mpsc::channel(16);
         let (control, control_rx) = mpsc::channel(8);
@@ -277,6 +289,9 @@ impl CommandDispatcher {
     }
 
     pub fn enqueue(&self, command: wire::UiCommand) -> CoreResult<()> {
+        let companion_control=if let Some(wire::ui_command::Command::CompanionCommand(request))=command.command.as_ref() {
+            self.core.companion_sessions.signal_control(self.peer_session.owner_id,&request.json)?
+        } else {false};
         let mut interrupted = false;
         let mut intent_control = false;
         // Typed corrections use the priority lane. Receipt lookup and Hold
@@ -378,7 +393,7 @@ impl CommandDispatcher {
             }
             _ => false,
         };
-        let sender = if intent_control
+        let sender = if companion_control || intent_control
             || correction
             || streamed_submit
             || matches!(command.command.as_ref(), Some(wire::ui_command::Command::WorldModelCommand(command)) if command.operation == "cancel_setup_check" || is_global_stop(command))
@@ -505,6 +520,7 @@ async fn run_preparation(
 impl Drop for CommandDispatcher {
     fn drop(&mut self) {
         self.connected.store(false, Ordering::Release);
+        self.core.companion_sessions.stop_owner(self.peer_session.owner_id);
         self.peer_session.cancel_all();
         let streams = self
             .streamed_prefixes

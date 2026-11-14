@@ -732,6 +732,22 @@ nonisolated struct Sage_Ipc_V2_UiCommand: Sendable {
     set {command = .modelConfigurationCommand(newValue)}
   }
 
+  var deviceDirectoryCommand: Sage_Ipc_V2_DeviceDirectoryCommand {
+    get {
+      if case .deviceDirectoryCommand(let v)? = command {return v}
+      return Sage_Ipc_V2_DeviceDirectoryCommand()
+    }
+    set {command = .deviceDirectoryCommand(newValue)}
+  }
+
+  var companionCommand: Sage_Ipc_V2_CompanionCommand {
+    get {
+      if case .companionCommand(let v)? = command {return v}
+      return Sage_Ipc_V2_CompanionCommand()
+    }
+    set {command = .companionCommand(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Command: Equatable, Sendable {
@@ -751,6 +767,8 @@ nonisolated struct Sage_Ipc_V2_UiCommand: Sendable {
     case worldModelCommand(Sage_Ipc_V2_WorldModelCommand)
     case peerCommand(Sage_Ipc_V2_PeerCommand)
     case modelConfigurationCommand(Sage_Ipc_V2_ModelConfigurationCommand)
+    case deviceDirectoryCommand(Sage_Ipc_V2_DeviceDirectoryCommand)
+    case companionCommand(Sage_Ipc_V2_CompanionCommand)
 
   }
 
@@ -761,6 +779,97 @@ nonisolated struct Sage_Ipc_V2_UnlockStorage: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+/// Native-only explicit sharing, bound to the current authenticated UI owner.
+/// JSON is a closed, versioned command envelope; never an arbitrary peer RPC.
+nonisolated struct Sage_Ipc_V2_CompanionCommand: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var json: Data = Data()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_CompanionState: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var requestID: String = String()
+
+  var json: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+/// Native, explicit preferences only. No remote-control permission is stored.
+nonisolated struct Sage_Ipc_V2_DeviceDirectoryCommand: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var operation: Sage_Ipc_V2_DeviceDirectoryCommand.OneOf_Operation? = nil
+
+  var list: Bool {
+    get {
+      if case .list(let v)? = operation {return v}
+      return false
+    }
+    set {operation = .list(newValue)}
+  }
+
+  var save: Sage_Ipc_V2_SaveDeviceProfile {
+    get {
+      if case .save(let v)? = operation {return v}
+      return Sage_Ipc_V2_SaveDeviceProfile()
+    }
+    set {operation = .save(newValue)}
+  }
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  nonisolated enum OneOf_Operation: Equatable, Sendable {
+    case list(Bool)
+    case save(Sage_Ipc_V2_SaveDeviceProfile)
+
+  }
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_SaveDeviceProfile: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var expectedRevision: UInt64 = 0
+
+  var profileJson: Data = Data()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_DeviceDirectoryState: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var requestID: String = String()
+
+  var json: String = String()
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1409,6 +1518,22 @@ nonisolated struct Sage_Ipc_V2_CoreEvent: Sendable {
     set {event = .modelConfigurationState(newValue)}
   }
 
+  var deviceDirectoryState: Sage_Ipc_V2_DeviceDirectoryState {
+    get {
+      if case .deviceDirectoryState(let v)? = event {return v}
+      return Sage_Ipc_V2_DeviceDirectoryState()
+    }
+    set {event = .deviceDirectoryState(newValue)}
+  }
+
+  var companionState: Sage_Ipc_V2_CompanionState {
+    get {
+      if case .companionState(let v)? = event {return v}
+      return Sage_Ipc_V2_CompanionState()
+    }
+    set {event = .companionState(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Event: Equatable, Sendable {
@@ -1431,6 +1556,8 @@ nonisolated struct Sage_Ipc_V2_CoreEvent: Sendable {
     case peerDiscoveryState(Sage_Ipc_V2_PeerDiscoveryState)
     case peerPairingState(Sage_Ipc_V2_PeerPairingState)
     case modelConfigurationState(Sage_Ipc_V2_ModelConfigurationState)
+    case deviceDirectoryState(Sage_Ipc_V2_DeviceDirectoryState)
+    case companionState(Sage_Ipc_V2_CompanionState)
 
   }
 
@@ -1669,6 +1796,14 @@ nonisolated struct Sage_Ipc_V2_TaskUpdate: @unchecked Sendable {
   var readScopeRoots: [String] {
     get {_storage._readScopeRoots}
     set {_uniqueStorage()._readScopeRoots = newValue}
+  }
+
+  /// Broker classification of the current action graph. This does not prove
+  /// completion; the client must also require all actions to be verified.
+  /// Older clients ignore this additive field and retain their concise result.
+  var readOnlyTask: Bool {
+    get {_storage._readOnlyTask}
+    set {_uniqueStorage()._readOnlyTask = newValue}
   }
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -2943,7 +3078,7 @@ nonisolated extension Sage_Ipc_V2_AuthenticationResult: SwiftProtobuf.Message, S
 
 nonisolated extension Sage_Ipc_V2_UiCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".UiCommand"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}request_id\0\u{4}\u{9}submit_task\0\u{3}control_task\0\u{3}approval_response\0\u{3}get_state\0\u{3}update_permission\0\u{3}undo_last_action\0\u{3}user_answer\0\u{3}save_provider_settings\0\u{3}test_provider_connection\0\u{3}knowledge_command\0\u{3}workflow_command\0\u{3}unlock_storage\0\u{3}update_intent\0\u{3}world_model_command\0\u{3}peer_command\0\u{3}model_configuration_command\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}request_id\0\u{4}\u{9}submit_task\0\u{3}control_task\0\u{3}approval_response\0\u{3}get_state\0\u{3}update_permission\0\u{3}undo_last_action\0\u{3}user_answer\0\u{3}save_provider_settings\0\u{3}test_provider_connection\0\u{3}knowledge_command\0\u{3}workflow_command\0\u{3}unlock_storage\0\u{3}update_intent\0\u{3}world_model_command\0\u{3}peer_command\0\u{3}model_configuration_command\0\u{3}device_directory_command\0\u{3}companion_command\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3160,6 +3295,32 @@ nonisolated extension Sage_Ipc_V2_UiCommand: SwiftProtobuf.Message, SwiftProtobu
           self.command = .modelConfigurationCommand(v)
         }
       }()
+      case 26: try {
+        var v: Sage_Ipc_V2_DeviceDirectoryCommand?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .deviceDirectoryCommand(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .deviceDirectoryCommand(v)
+        }
+      }()
+      case 27: try {
+        var v: Sage_Ipc_V2_CompanionCommand?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .companionCommand(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .companionCommand(v)
+        }
+      }()
       default: break
       }
     }
@@ -3238,6 +3399,14 @@ nonisolated extension Sage_Ipc_V2_UiCommand: SwiftProtobuf.Message, SwiftProtobu
       guard case .modelConfigurationCommand(let v)? = self.command else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 25)
     }()
+    case .deviceDirectoryCommand?: try {
+      guard case .deviceDirectoryCommand(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 26)
+    }()
+    case .companionCommand?: try {
+      guard case .companionCommand(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 27)
+    }()
     case nil: break
     }
     try unknownFields.traverse(visitor: &visitor)
@@ -3265,6 +3434,203 @@ nonisolated extension Sage_Ipc_V2_UnlockStorage: SwiftProtobuf.Message, SwiftPro
   }
 
   static func ==(lhs: Sage_Ipc_V2_UnlockStorage, rhs: Sage_Ipc_V2_UnlockStorage) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_CompanionCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".CompanionCommand"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}json\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.json) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.json.isEmpty {
+      try visitor.visitSingularBytesField(value: self.json, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_CompanionCommand, rhs: Sage_Ipc_V2_CompanionCommand) -> Bool {
+    if lhs.json != rhs.json {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_CompanionState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".CompanionState"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}request_id\0\u{1}json\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.requestID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.json) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.requestID.isEmpty {
+      try visitor.visitSingularStringField(value: self.requestID, fieldNumber: 1)
+    }
+    if !self.json.isEmpty {
+      try visitor.visitSingularStringField(value: self.json, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_CompanionState, rhs: Sage_Ipc_V2_CompanionState) -> Bool {
+    if lhs.requestID != rhs.requestID {return false}
+    if lhs.json != rhs.json {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_DeviceDirectoryCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".DeviceDirectoryCommand"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}list\0\u{1}save\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try {
+        var v: Bool?
+        try decoder.decodeSingularBoolField(value: &v)
+        if let v = v {
+          if self.operation != nil {try decoder.handleConflictingOneOf()}
+          self.operation = .list(v)
+        }
+      }()
+      case 2: try {
+        var v: Sage_Ipc_V2_SaveDeviceProfile?
+        var hadOneofValue = false
+        if let current = self.operation {
+          hadOneofValue = true
+          if case .save(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.operation = .save(v)
+        }
+      }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    switch self.operation {
+    case .list?: try {
+      guard case .list(let v)? = self.operation else { preconditionFailure() }
+      try visitor.visitSingularBoolField(value: v, fieldNumber: 1)
+    }()
+    case .save?: try {
+      guard case .save(let v)? = self.operation else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    }()
+    case nil: break
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_DeviceDirectoryCommand, rhs: Sage_Ipc_V2_DeviceDirectoryCommand) -> Bool {
+    if lhs.operation != rhs.operation {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_SaveDeviceProfile: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".SaveDeviceProfile"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}expected_revision\0\u{3}profile_json\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.expectedRevision) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.profileJson) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.expectedRevision != 0 {
+      try visitor.visitSingularUInt64Field(value: self.expectedRevision, fieldNumber: 1)
+    }
+    if !self.profileJson.isEmpty {
+      try visitor.visitSingularBytesField(value: self.profileJson, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_SaveDeviceProfile, rhs: Sage_Ipc_V2_SaveDeviceProfile) -> Bool {
+    if lhs.expectedRevision != rhs.expectedRevision {return false}
+    if lhs.profileJson != rhs.profileJson {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_DeviceDirectoryState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".DeviceDirectoryState"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}request_id\0\u{1}json\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.requestID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.json) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.requestID.isEmpty {
+      try visitor.visitSingularStringField(value: self.requestID, fieldNumber: 1)
+    }
+    if !self.json.isEmpty {
+      try visitor.visitSingularStringField(value: self.json, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_DeviceDirectoryState, rhs: Sage_Ipc_V2_DeviceDirectoryState) -> Bool {
+    if lhs.requestID != rhs.requestID {return false}
+    if lhs.json != rhs.json {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4274,7 +4640,7 @@ nonisolated extension Sage_Ipc_V2_TestProviderConnection: SwiftProtobuf.Message,
 
 nonisolated extension Sage_Ipc_V2_CoreEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".CoreEvent"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}event_id\0\u{3}occurred_at_unix_ms\0\u{4}\u{8}state_snapshot\0\u{3}task_update\0\u{3}agent_event\0\u{3}approval_request\0\u{3}model_response_delta\0\u{1}error\0\u{1}notification\0\u{3}permission_request\0\u{3}question_request\0\u{3}provider_connection_result\0\u{3}knowledge_state\0\u{3}workflow_state\0\u{3}task_accepted\0\u{3}decision_resolved\0\u{3}intent_preview\0\u{3}world_model_state\0\u{3}peer_discovery_state\0\u{3}peer_pairing_state\0\u{3}model_configuration_state\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}event_id\0\u{3}occurred_at_unix_ms\0\u{4}\u{8}state_snapshot\0\u{3}task_update\0\u{3}agent_event\0\u{3}approval_request\0\u{3}model_response_delta\0\u{1}error\0\u{1}notification\0\u{3}permission_request\0\u{3}question_request\0\u{3}provider_connection_result\0\u{3}knowledge_state\0\u{3}workflow_state\0\u{3}task_accepted\0\u{3}decision_resolved\0\u{3}intent_preview\0\u{3}world_model_state\0\u{3}peer_discovery_state\0\u{3}peer_pairing_state\0\u{3}model_configuration_state\0\u{3}device_directory_state\0\u{3}companion_state\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4531,6 +4897,32 @@ nonisolated extension Sage_Ipc_V2_CoreEvent: SwiftProtobuf.Message, SwiftProtobu
           self.event = .modelConfigurationState(v)
         }
       }()
+      case 29: try {
+        var v: Sage_Ipc_V2_DeviceDirectoryState?
+        var hadOneofValue = false
+        if let current = self.event {
+          hadOneofValue = true
+          if case .deviceDirectoryState(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.event = .deviceDirectoryState(v)
+        }
+      }()
+      case 30: try {
+        var v: Sage_Ipc_V2_CompanionState?
+        var hadOneofValue = false
+        if let current = self.event {
+          hadOneofValue = true
+          if case .companionState(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.event = .companionState(v)
+        }
+      }()
       default: break
       }
     }
@@ -4623,6 +5015,14 @@ nonisolated extension Sage_Ipc_V2_CoreEvent: SwiftProtobuf.Message, SwiftProtobu
     case .modelConfigurationState?: try {
       guard case .modelConfigurationState(let v)? = self.event else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 28)
+    }()
+    case .deviceDirectoryState?: try {
+      guard case .deviceDirectoryState(let v)? = self.event else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 29)
+    }()
+    case .companionState?: try {
+      guard case .companionState(let v)? = self.event else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 30)
     }()
     case nil: break
     }
@@ -4889,7 +5289,7 @@ nonisolated extension Sage_Ipc_V2_ProviderSettings: SwiftProtobuf.Message, Swift
 
 nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".TaskUpdate"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}task_id\0\u{1}request\0\u{1}status\0\u{1}summary\0\u{3}completed_actions\0\u{3}total_actions\0\u{3}current_action\0\u{3}final_outcome\0\u{3}undo_available\0\u{3}conversation_id\0\u{3}message_id\0\u{1}actions\0\u{3}execution_facts\0\u{3}control_scope_id\0\u{3}continued_task_id\0\u{3}undo_state\0\u{3}undo_summary\0\u{3}undo_action_id\0\u{3}intent_revision\0\u{3}intent_change_summary\0\u{3}routine_summary\0\u{3}read_scope_roots\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}task_id\0\u{1}request\0\u{1}status\0\u{1}summary\0\u{3}completed_actions\0\u{3}total_actions\0\u{3}current_action\0\u{3}final_outcome\0\u{3}undo_available\0\u{3}conversation_id\0\u{3}message_id\0\u{1}actions\0\u{3}execution_facts\0\u{3}control_scope_id\0\u{3}continued_task_id\0\u{3}undo_state\0\u{3}undo_summary\0\u{3}undo_action_id\0\u{3}intent_revision\0\u{3}intent_change_summary\0\u{3}routine_summary\0\u{3}read_scope_roots\0\u{3}read_only_task\0")
 
   fileprivate class _StorageClass {
     var _taskID: String = String()
@@ -4914,6 +5314,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
     var _intentChangeSummary: String = String()
     var _routineSummary: String = String()
     var _readScopeRoots: [String] = []
+    var _readOnlyTask: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -4946,6 +5347,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
       _intentChangeSummary = source._intentChangeSummary
       _routineSummary = source._routineSummary
       _readScopeRoots = source._readScopeRoots
+      _readOnlyTask = source._readOnlyTask
     }
   }
 
@@ -4986,6 +5388,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
         case 20: try { try decoder.decodeSingularStringField(value: &_storage._intentChangeSummary) }()
         case 21: try { try decoder.decodeSingularStringField(value: &_storage._routineSummary) }()
         case 22: try { try decoder.decodeRepeatedStringField(value: &_storage._readScopeRoots) }()
+        case 23: try { try decoder.decodeSingularBoolField(value: &_storage._readOnlyTask) }()
         default: break
         }
       }
@@ -5064,6 +5467,9 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
       if !_storage._readScopeRoots.isEmpty {
         try visitor.visitRepeatedStringField(value: _storage._readScopeRoots, fieldNumber: 22)
       }
+      if _storage._readOnlyTask != false {
+        try visitor.visitSingularBoolField(value: _storage._readOnlyTask, fieldNumber: 23)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -5095,6 +5501,7 @@ nonisolated extension Sage_Ipc_V2_TaskUpdate: SwiftProtobuf.Message, SwiftProtob
         if _storage._intentChangeSummary != rhs_storage._intentChangeSummary {return false}
         if _storage._routineSummary != rhs_storage._routineSummary {return false}
         if _storage._readScopeRoots != rhs_storage._readScopeRoots {return false}
+        if _storage._readOnlyTask != rhs_storage._readOnlyTask {return false}
         return true
       }
       if !storagesAreEqual {return false}

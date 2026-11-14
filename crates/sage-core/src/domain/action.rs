@@ -353,6 +353,11 @@ pub enum Condition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExpectedOutcome {
+    MemorySearch { request_digest: String },
+    MemoryStored { id: Uuid, record_digest: String },
+    MemoryForgotten { id: Uuid },
+    DevicePreferencesRead,
+    DevicePreferencesChanged { state: crate::companion_devices::DeviceDirectory },
     ScheduleCreated { definition: Box<crate::schedule_control::PreparedSchedule> },
     ModelSettingsRead,
     ModelSettingsSelected {
@@ -526,6 +531,21 @@ impl ApplicationControlValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    SearchMemories { query: String, enabled_only: bool, max_results: u32, cursor: Option<String> },
+    RememberMemory { kind: crate::knowledge::MemoryKind, subject: String, content: String, scope: crate::memory_control::MemoryScope },
+    UpdateMemory { id: Uuid, expected_digest: String, subject: String, content: String },
+    ForgetMemory { id: Uuid, expected_digest: String },
+    InspectDevicePreferences {},
+    SaveDevicePreference {
+        expected_revision: u64,
+        expected_digest: String,
+        device: crate::companion_devices::DeviceProfileInput,
+    },
+    ForgetDevicePreference {
+        id: Uuid,
+        expected_revision: u64,
+        expected_digest: String,
+    },
     CreateSchedule { schedule: crate::schedule_control::ScheduleRequest },
     InspectModelConnections {},
     SelectModelConnection {
@@ -535,6 +555,8 @@ pub enum Action {
     },
     SearchConversations {
         query: String,
+        #[serde(default)]
+        include_messages: bool,
         archived: Option<bool>,
         max_results: u32,
         cursor: Option<String>,
@@ -731,6 +753,13 @@ pub enum Action {
 impl Action {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::SearchMemories { .. } => "search_memories",
+            Self::RememberMemory { .. } => "remember_memory",
+            Self::UpdateMemory { .. } => "update_memory",
+            Self::ForgetMemory { .. } => "forget_memory",
+            Self::InspectDevicePreferences {} => "inspect_device_preferences",
+            Self::SaveDevicePreference { .. } => "save_device_preference",
+            Self::ForgetDevicePreference { .. } => "forget_device_preference",
             Self::CreateSchedule { .. } => "create_schedule",
             Self::InspectModelConnections {} => "inspect_model_connections",
             Self::SelectModelConnection { .. } => "select_model_connection",

@@ -18,19 +18,14 @@ struct FileStreamCopyView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 6) {
-                Label("Copy a local file", systemImage: "arrow.left.arrow.right")
-                    .font(.system(size: 18, weight: .semibold))
-                Text("Sage streams one file of up to 16 MiB on this Mac and verifies the destination after writing it.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Label("Copy file", systemImage: "arrow.left.arrow.right")
+                .font(.system(size: 18, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
 
             VStack(alignment: .leading, spacing: 12) {
                 pathRow(title: "Source", path: sourcePath, button: "Choose source…", action: chooseSource)
                 pathRow(title: "Destination", path: destinationPath, button: "Choose destination…", action: chooseDestination)
-                Toggle("Replace the destination if it already exists", isOn: $overwrite)
+                Toggle("Replace existing file", isOn: $overwrite)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 12))
                     .disabled(model.worldModelBusy || model.fileStreamCopyNeedsRetry)
@@ -39,7 +34,7 @@ struct FileStreamCopyView: View {
             .background(SageTheme.inputFill, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(SageTheme.stroke))
 
-            Text("Sage will show separate approvals for reading the source and writing the destination. The request grants no ongoing access.")
+            Text("Up to 16 MiB")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -56,22 +51,23 @@ struct FileStreamCopyView: View {
 
             Divider()
             HStack {
-                Button("Later") { dismiss() }
+                Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .disabled(model.worldModelBusy)
                 Spacer()
                 if model.fileStreamCopyNeedsRetry {
-                    Button("Retry exact request") { model.retryFileStreamCopy() }
+                    Button("Retry") { model.retryFileStreamCopy() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(model.worldModelBusy)
                 } else {
-                    Button("Start and request approvals") {
+                    Button("Copy") {
                         model.submitFileStreamCopy(
                             sourcePath: sourcePath,
                             destinationPath: destinationPath,
                             overwrite: overwrite
                         )
                     }
+                    .help("Review access to the source and destination before copying.")
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canStart)
                 }

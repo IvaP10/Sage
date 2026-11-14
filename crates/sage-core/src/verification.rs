@@ -10,6 +10,12 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
     use sha2::{Digest, Sha256};
     proposal.expected_outcome = match &proposal.action {
         Action::CreateSchedule { .. } => ExpectedOutcome::ScheduleCreated {definition:Box::new(crate::schedule_control::from_proposal(proposal)?)},
+        Action::SearchMemories { .. } => ExpectedOutcome::MemorySearch { request_digest: crate::memory_control::request_digest(proposal)? },
+        Action::RememberMemory { .. } => ExpectedOutcome::MemoryStored { id: proposal.id, record_digest: crate::memory_control::expected_digest(proposal)? },
+        Action::UpdateMemory { id, .. } => ExpectedOutcome::MemoryStored { id: *id, record_digest: crate::memory_control::expected_digest(proposal)? },
+        Action::ForgetMemory { id, .. } => ExpectedOutcome::MemoryForgotten { id: *id },
+        Action::InspectDevicePreferences {} => ExpectedOutcome::DevicePreferencesRead,
+        Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => ExpectedOutcome::DevicePreferencesChanged { state: crate::device_control::expected(proposal)? },
         Action::InspectModelConnections {} => ExpectedOutcome::ModelSettingsRead,
         Action::SelectModelConnection { .. } => ExpectedOutcome::ModelSettingsSelected { state:crate::model_control::expected(proposal)? },
         Action::SearchConversations { .. } => ExpectedOutcome::ConversationSearch {
@@ -622,8 +628,13 @@ impl Verifier {
             return Err(CoreError::VerificationFailed("Observation expired".into()));
         }
         let verified = match expected {
+            ExpectedOutcome::MemorySearch { request_digest } => crate::features::valid_lower_hex_digest(request_digest) && observation.evidence.iter().any(|e| matches!(e, Evidence::MemorySearch { request_digest: observed, result_digest } if observed==request_digest && crate::features::valid_lower_hex_digest(result_digest))),
+            ExpectedOutcome::MemoryStored { id, record_digest } => !id.is_nil() && crate::features::valid_lower_hex_digest(record_digest) && observation.evidence.iter().any(|e| matches!(e, Evidence::MemoryState { id: observed, digest: Some(digest) } if observed==id && digest==record_digest)),
+            ExpectedOutcome::MemoryForgotten { id } => !id.is_nil() && observation.evidence.iter().any(|e| matches!(e, Evidence::MemoryState { id: observed, digest: None } if observed==id)),
             ExpectedOutcome::ScheduleCreated { definition } => observation.evidence.iter().any(|evidence|matches!(evidence,
                 Evidence::ScheduleCreated {id,definition_digest} if *id==definition.id && definition.digest().is_ok_and(|digest|digest==*definition_digest))),
+            ExpectedOutcome::DevicePreferencesRead => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::DevicePreferences { .. })),
+            ExpectedOutcome::DevicePreferencesChanged { state } => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::DevicePreferences { state: observed } if observed == state)),
             ExpectedOutcome::ModelSettingsRead => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ModelSettings { .. })),
             ExpectedOutcome::ModelSettingsSelected { state } => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ModelSettings { state:observed } if observed == state)),
             ExpectedOutcome::ConversationSearch { request_digest } => crate::features::valid_lower_hex_digest(request_digest)

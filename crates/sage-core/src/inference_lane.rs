@@ -170,7 +170,7 @@ impl CandidateModelProvider {
     ) -> CoreResult<crate::domain::ActionGraph> {
         match self.generate(context).await? {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) | ModelTurn::ToolSelection(_) => Err(CoreError::Model(
                 "The local candidate returned an answer where an action graph was required".into(),
             )),
         }

@@ -4,23 +4,23 @@ import SwiftUI
 /// Shared layout, typography and shape values for the native chat interface.
 /// Keep geometry here so the sidebar, conversation and Settings stay aligned.
 enum SageLayout {
-    static let interfaceScale: CGFloat = 1.05
+    static let interfaceScale: CGFloat = 1
 
     static func sidebarWidth(for windowWidth: CGFloat) -> CGFloat {
-        min(320, max(210, windowWidth * 0.18))
+        windowWidth < 1_000 ? 216 : 244
     }
     static let collapsedSidebarWidth: CGFloat = 48
-    static let sidebarInset: CGFloat = 14
-    static let sidebarControlHeight: CGFloat = 34
-    static let sidebarControlRadius: CGFloat = 11
-    static let conversationMaxWidth: CGFloat = 1_600
-    static let composerMaxWidth: CGFloat = 1_600
-    static let settingsMaxWidth: CGFloat = 760
-    static let chatRowHeight: CGFloat = 28
+    static let sidebarInset: CGFloat = 16
+    static let sidebarControlHeight: CGFloat = 36
+    static let sidebarControlRadius: CGFloat = 8
+    static let conversationMaxWidth: CGFloat = 800
+    static let composerMaxWidth: CGFloat = 800
+    static let settingsMaxWidth: CGFloat = 680
+    static let chatRowHeight: CGFloat = 32
     static let smallRadius: CGFloat = 6
     static let controlRadius: CGFloat = 8
     static let panelRadius: CGFloat = 12
-    static let composerRadius: CGFloat = 18
+    static let composerRadius: CGFloat = 16
     static let composerButtonSize: CGFloat = 34
     static let toolbarButtonSize: CGFloat = 30
     static let compactSpacing: CGFloat = 6
@@ -29,11 +29,11 @@ enum SageLayout {
 }
 
 enum SageTypography {
-    static let conversation = Font.system(size: 13.5)
-    static let sidebar = Font.system(size: 12.5)
-    static let secondary = Font.system(size: 11)
+    static let conversation = Font.system(size: 14)
+    static let sidebar = Font.system(size: 13)
+    static let secondary = Font.system(size: 12)
     static let toolbarTitle = Font.system(size: 13, weight: .medium)
-    static let welcome = Font.system(size: 20, weight: .medium)
+    static let welcome = Font.system(size: 30, weight: .medium)
 }
 
 struct SageStatusMark: View {
@@ -104,11 +104,7 @@ struct SageConversationMessage: View {
 /// Static tonal depth for the main window; no animated background or blur work.
 struct SageWorkspaceBackground: View {
     var body: some View {
-        LinearGradient(
-            colors: [SageTheme.canvas, SageTheme.canvas, SageTheme.sidebar.opacity(0.35)],
-            startPoint: .topLeading, endPoint: .bottomTrailing
-        )
-        .background(SageTheme.canvas)
+        SageTheme.canvas
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

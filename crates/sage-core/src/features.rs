@@ -26,6 +26,8 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
         }
     }
     let valid = match action {
+        Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => crate::memory_control::validate(action).is_ok(),
+        Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => crate::device_control::validate(action).is_ok(),
         Action::CreateSchedule { schedule } => schedule.validate().is_ok(),
         Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => crate::model_control::validate(action).is_ok(),
         Action::SearchConversations { .. } | Action::UpdateConversation { .. } => {
@@ -347,6 +349,12 @@ pub fn is_enabled(kind: &str) -> bool {
         .any(|manifest| manifest.enabled && manifest.id == kind)
 }
 
+pub(crate) fn is_read_only_data(action: &crate::domain::Action) -> bool {
+    registry().iter().find(|manifest| manifest.enabled && manifest.id == action.kind())
+        .is_some_and(|manifest| !manifest.effects.is_empty()
+            && manifest.effects.iter().all(|effect| effect == "read"))
+}
+
 pub fn validate_enabled(action: &crate::domain::Action) -> CoreResult<()> {
     validate(action)?;
     if !is_enabled(action.kind()) {
@@ -403,10 +411,17 @@ fn build_manifests() -> Vec<FeatureManifest> {
     let schema = |properties: Value, required: Vec<&str>| json!({"type":"object","additionalProperties":false,"properties":properties,"required":required});
     let semantic_selector = |roles: &[&str]| json!({"type":"object","additionalProperties":false,"properties":{"role":{"type":"string","enum":roles},"label":{"type":"string","minLength":1,"maxLength":160}},"required":["role","label"]});
     [
+        ("search_memories","native",vec!["read"],"review a bounded query over current-chat and explicitly global memories; encrypted storage, query/scope/revision-bound pagination and independent readback; never reads other chats or grants authority",crate::memory_control::search_schema()),
+        ("remember_memory","native",vec!["read","modify"],"review exact subject, content, kind and scope and save a new untrusted memory sourced to the actual user message; rejects credentials and disabled memory; independent durable readback; no implicit replacement",crate::memory_control::remember_schema()),
+        ("update_memory","native",vec!["read","modify"],"review and atomically correct one saved fact using its current digest, preserving kind, scope and enabled state; revoke the old context and derived memories in the same transaction; ends this management run",crate::memory_control::update_schema()),
+        ("forget_memory","native",vec!["read","modify"],"review one exact current memory with its digest; atomically reject stale records, remove derived memories and retire their context; ends management run without another model call; historical messages remain inspectable but excluded",crate::memory_control::forget_schema()),
         ("create_schedule","native",vec!["read","create"],"review exact future instructions, time or file trigger, read/create folders, expiry and run budget; atomically create a new schedule and its conversation, then independently verify its stored definition before the scheduler can fire",crate::schedule_control::input_schema()),
+        ("inspect_device_preferences","native",vec!["read"],"read per-user saved device names, types, routes, defaults, revision and digest; independently verify encrypted storage; names create no pairing, transfer or remote-control authority",schema(json!({}),vec![])),
+        ("save_device_preference","native",vec!["read","modify"],"review and save a user-supplied device preference using current revision and digest; companion fingerprints must already be paired; transactional stale-state rejection and independent readback; never sends content",crate::device_control::save_schema()),
+        ("forget_device_preference","native",vec!["read","modify"],"review and remove an exact saved device preference using current revision and digest; independent readback; retains pairing, connections and received files",crate::device_control::forget_schema()),
         ("inspect_model_connections","native",vec!["read"],"read bounded metadata for saved model connections and current selection; independently confirm durable settings; no keys, endpoint requests, downloads or readiness claims",schema(json!({}),vec![])),
         ("select_model_connection","native",vec!["read","modify"],"select an existing connection, startup provider or disabled mode using exact current settings revision and digest; approve the actual endpoint, atomically persist selection and verify durable readback; ends this management request and does not test inference",schema(json!({"selection":{"anyOf":[{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["startup","disabled"]}},"required":["kind"]},{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"connection"},"id":{"type":"string","format":"uuid"}},"required":["kind","id"]}]},"expected_revision":{"type":"integer","minimum":0,"maximum":i64::MAX-1},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),vec!["selection","expected_revision","expected_digest"])),
-        ("search_conversations","native",vec!["read"],"bounded literal title search across retained conversation metadata with stable query-bound pagination; independently compare the returned page with fresh storage; never reads messages",schema(json!({"query":{"type":"string","maxLength":256},"archived":{"type":["boolean","null"]},"max_results":{"type":"integer","minimum":1,"maximum":10},"cursor":{"type":["string","null"],"maxLength":256}}),vec!["query","archived","max_results","cursor"])),
+        ("search_conversations","native",vec!["read"],"reviewed title lookup with optional indexed message-word matching across retained chats; excludes retired context from message matching, returns metadata only and independently compares each bounded page with fresh storage",schema(json!({"query":{"type":"string","maxLength":256},"include_messages":{"type":"boolean","description":"False searches titles only. True also matches all query words in one eligible message; excludes retired context. No message text is returned."},"archived":{"type":["boolean","null"]},"max_results":{"type":"integer","minimum":1,"maximum":10},"cursor":{"type":["string","null"],"minLength":1,"maxLength":256,"description":"Use null for the first page. For another page, copy the returned next_cursor exactly with the same query, archived filter and include_messages value. Never use an empty string."}}),vec!["query","include_messages","archived","max_results","cursor"])),
         ("update_conversation","native",vec!["read","modify"],"change only requested title, pin or archive flags on an exact conversation and expected metadata digest from search_conversations; exact review, transactional stale-state rejection and fresh storage readback; unfinished conversations cannot be archived",schema(json!({"id":{"type":"string","format":"uuid"},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"title":{"type":["string","null"],"minLength":1,"maxLength":512},"pinned":{"type":["boolean","null"]},"archived":{"type":["boolean","null"]}}),vec!["id","expected_digest","title","pinned","archived"])),
         ("control_application_window","native",vec!["read","control_application"],"set the minimized state of one retained standard AX window in a signed process after exact approval; independently verify the same window and final state; no activation, keys or menu invocation",schema(json!({"application":{"type":["string","null"],"minLength":1,"maxLength":256},"operation":{"type":"string","enum":["minimize","restore"]},"window_title":{"type":["string","null"],"minLength":1,"maxLength":512}}),vec!["application","operation","window_title"])),
         ("change_setting","native",vec!["read","modify"],"bind the default output device, topology and prior levels; change output volume in percent, volume_delta in percentage points, or mute as 0/1 after exact approval; independently verify the same device and final values",schema(json!({"namespace":{"type":"string","enum":[crate::system_audio::NAMESPACE]},"key":{"type":"string","enum":["volume","volume_delta","mute"]},"value":{"type":"number","minimum":-100,"maximum":100}}),vec!["namespace","key","value"])),
@@ -417,7 +432,7 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("find_browser_text","browser",vec!["read","control_browser"],"find a bounded text query in the visible rendered content of the active paired page, select and scroll to the match, then verify the result without returning surrounding page text",schema(json!({"query":{"type":"string","minLength":1,"maxLength":128}}),vec!["query"])),
         ("browser_tab_control","browser",vec!["control_browser"],"perform one typed control on the prepared active paired Chrome tab or window and independently verify the corresponding tab, navigation, window, bookmark, or restored-session state",schema(json!({"operation":{"type":"string","enum":BrowserTabOperation::ALL}}),vec!["operation"])),
         ("read_file","native",vec!["read"],"bounded regular-file read",schema(json!({"path":string(),"max_bytes":{"type":"integer","minimum":1,"maximum":16777216}}),vec!["path","max_bytes"])),
-        ("list_directory","native",vec!["read"],"fresh directory identity and exact bounded page; continue with next_cursor until null",schema(json!({"path":string(),"page_size":{"type":"integer","minimum":1,"maximum":64},"cursor":{"type":["string","null"],"maxLength":4096}}),vec!["path","page_size","cursor"])),
+        ("list_directory","native",vec!["read"],"fresh directory identity and exact bounded page; continue with next_cursor until null",schema(json!({"path":string(),"page_size":{"type":"integer","minimum":1,"maximum":64},"cursor":{"type":["string","null"],"minLength":1,"maxLength":4096,"description":"Use null for the first page. For another page, copy the returned next_cursor exactly. Never use an empty string."}}),vec!["path","page_size","cursor"])),
         ("search_files","native",vec!["read"],"bounded recursive search of filenames, UTF-8 text, and supported PDF/Office documents inside one authorized folder; returns redacted paths, excerpts, document locations, optional normalized PDF OCR regions, and completeness in an 8 KiB report",schema(json!({"root":{"type":"string","minLength":1,"maxLength":2048},"query":{"type":"string","minLength":1,"maxLength":512},"max_results":{"type":"integer","minimum":1,"maximum":25}}),vec!["root","query","max_results"])),
         ("write_file","native",vec!["create","modify"],"exact target content hash",schema(json!({"path":string(),"content":crate::plan_bindings::content_schema(),"overwrite":{"type":"boolean"}}),vec!["path","content","overwrite"])),
         ("copy_file","native",vec!["read","create"],"new destination contains the exact prepared source bytes",schema(json!({"source":string(),"destination":string()}),vec!["source","destination"])),
@@ -443,7 +458,7 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("open_browser_tab","browser",vec!["release_data","external_commitment"],"open one exact public HTTPS URL or one fixed local Chrome page through the Sage Chrome companion; set new_window=true only when a separate new Chrome window is requested, otherwise open a new tab; verify the created tab/window identity and address without reading existing pages",schema(json!({"application":{"type":"string","const":"com.google.Chrome"},"url":{"type":"string","maxLength":4096},"new_window":{"type":"boolean"}}),vec!["application","url","new_window"])),
         ("ask_user","user_interaction",vec![],"authenticated user reply",schema(json!({"question":string()}),vec!["question"])),
     ].into_iter().map(|(id,executor,effects,verifier,input_schema)|FeatureManifest {
-        id:id.into(),version:2,input_schema,executor:executor.into(),effects:effects.into_iter().map(String::from).collect(),
+        id:id.into(),version:if id=="search_conversations" {3} else {2},input_schema,executor:executor.into(),effects:effects.into_iter().map(String::from).collect(),
         verifier:verifier.into(),max_duration_ms:if matches!(id,"change_setting"|"control_application_window") { 500 } else { 30_000 },
         enabled: (!matches!(id, "set_application_control" | "type_text" | "activate_application_control" | "set_application_toggle" | "edit_application" | "change_setting" | "control_application_window") || cfg!(target_os = "macos"))
             && (!matches!(id, "open_application" | "close_application" | "open_user_folder" | "open_browser_tab" | "inspect_application") || cfg!(target_os = "macos"))
@@ -481,10 +496,17 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
 
 fn tool_description(id: &str) -> &'static str {
     match id {
-        "create_schedule" => "Create a bounded background task after exact review of timing, future read/create folders, expiry and run budget. Future task execution is verified separately.",
+        "search_memories" => "Search saved facts and personal preferences in current-chat and global memory. Empty query lists records. Returns record IDs and digests.",
+        "remember_memory" => "Save one reviewed fact or preference in this chat or global scope. New record only; no credentials or authority. Search before correcting information.",
+        "update_memory" => "Correct a saved fact or preference using its ID and digest from relevant_memories or search_memories. Preserves kind/scope; ends this run.",
+        "forget_memory" => "Forget a saved fact or preference using its ID and digest from relevant_memories or search_memories. Revokes derived context; ends this run.",
+        "inspect_device_preferences" => "Read saved device IDs, names, types, sharing routes, defaults, revision and digest. Does not connect, pair or transfer content.",
+        "save_device_preference" => "Save/update a named device's sharing name, route and default. Use inspect_device_preferences for revision/digest; null ID creates a record. No transfer.",
+        "forget_device_preference" => "Remove an iPhone, Mac or other device's sharing/default record. Use inspect_device_preferences for ID/revision/digest. Keeps pairing and received files.",
+        "create_schedule" => "Save future instructions for a time or file condition with read/create scopes, expiry and run limit. Do not execute or search for future inputs now.",
         "inspect_model_connections" => "Read saved model connection IDs, names, model IDs, endpoints, selection, revision and digest. Credentials and inference readiness are excluded.",
         "select_model_connection" => "Select an existing connection, startup provider or disabled mode with current revision/digest. Applies to future requests; does not test inference.",
-        "search_conversations" => "Search conversation titles and return IDs, digests and pin/archive flags. No message content. Continue with next_cursor when incomplete.",
+        "search_conversations" => "Find chats by title or, with include_messages=true, eligible message words. Returns IDs, digests and metadata only. Continue incomplete pages.",
         "update_conversation" => "Rename, pin/unpin or archive/restore an exact conversation using its current digest. Null fields preserve values; unfinished work blocks archiving.",
         "control_application_window" => {
             "Minimize or restore one exact standard window in the current or named Mac app."
@@ -547,7 +569,7 @@ fn tool_description(id: &str) -> &'static str {
         "open_browser_tab" => {
             "Open one public HTTPS URL or fixed local Chrome page in a new tab or window."
         }
-        "ask_user" => "Ask the user for a missing detail or decision.",
+        "ask_user" => "Ask only for missing user input or a choice. Core handles operation approvals and verification.",
         _ => "",
     }
 }

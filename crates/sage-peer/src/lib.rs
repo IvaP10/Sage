@@ -64,6 +64,11 @@ pub enum PeerError {
     InvalidInput,
     #[error("peer discovery socket operation failed")]
     DiscoveryIo,
+    #[error("peer discovery {operation} failed ({kind})")]
+    DiscoverySocket {
+        operation: &'static str,
+        kind: std::io::ErrorKind,
+    },
     #[error("peer discovery connection exceeded its deadline")]
     DiscoveryTimedOut,
     #[error("system clock is unavailable for peer discovery")]
@@ -843,6 +848,8 @@ pub enum PeerMessageKind {
     Checkpoint = 5,
     CheckpointReceipt = 6,
     Artifact = 7,
+    /// Bounded file/link companion messages. This conveys no execution lease.
+    Companion = 8,
 }
 
 impl TryFrom<u8> for PeerMessageKind {
@@ -857,6 +864,7 @@ impl TryFrom<u8> for PeerMessageKind {
             5 => Ok(Self::Checkpoint),
             6 => Ok(Self::CheckpointReceipt),
             7 => Ok(Self::Artifact),
+            8 => Ok(Self::Companion),
             _ => Err(PeerError::InvalidFrame),
         }
     }

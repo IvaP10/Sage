@@ -94,6 +94,21 @@ impl ResourceResolver {
         Ok(())
     }
 
+    /// The authenticated native picker authorizes this exact selected file,
+    /// not a folder grant. Perform only metadata/policy checks here; the caller
+    /// pins a no-follow, nonblocking regular descriptor before reading bytes.
+    pub(crate) fn prepare_native_selected_read(&self, path: &Path) -> CoreResult<()> {
+        validate_file_path(path)?;
+        let target = path.canonicalize()?;
+        if !target.is_file() {
+            return Err(CoreError::InvalidAction("Select an existing regular sharing file".into()));
+        }
+        if self.protected_roots.iter().any(|root| target.starts_with(root)) {
+            return Err(CoreError::PolicyDenied("Sage internal state and installed components cannot be shared through this file picker".into()));
+        }
+        Ok(())
+    }
+
     pub fn validate_scope_root(&self, root: &Path) -> CoreResult<PathBuf> {
         validate_file_path(root)?;
         if !root.is_absolute() || !root.is_dir() {
@@ -350,6 +365,8 @@ pub(crate) fn validate_file_path(path: &Path) -> CoreResult<()> {
 pub(crate) fn target_resource(action: &Action) -> String {
     match action {
         Action::CreateSchedule { schedule } => format!("Background task: {}",schedule.name),
+        Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => "sage:memories".into(),
+        Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => "sage:devices".into(),
         Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => "sage:models".into(),
         Action::SearchConversations { .. } => "sage:conversations".into(),
         Action::UpdateConversation { id, .. } => format!("sage:conversation:{id}"),

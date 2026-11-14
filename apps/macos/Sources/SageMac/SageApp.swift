@@ -9,6 +9,15 @@ struct SageApp: App {
     @State private var model = AppModel()
     @Environment(\.openWindow) private var openWindow
 
+    @MainActor
+    private func startSession() async {
+        appDelegate.configureCompanion(model: model) {
+            openWindow(id: "main")
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+        await model.start()
+    }
+
     private var taskCommands: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New chat") {
@@ -22,6 +31,18 @@ struct SageApp: App {
                 .disabled(model.connectionState != .connected || model.worldModelBusy || model.learningSessionID != nil || model.pendingDecision != nil)
             Button("Copy file…", action: model.openFileStreamCopy)
                 .disabled(model.connectionState != .connected || model.worldModelBusy || model.learningSessionID != nil || model.pendingDecision != nil)
+            Button("Send to iPhone…") {
+                openWindow(id: "airdrop")
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+            Button("Devices…") {
+                openWindow(id: "device-defaults")
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+            Button("Share with paired device…") {
+                openWindow(id: "paired-sharing")
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
             Divider()
             Button("Voice input") {
                 model.toggleVoiceInput()
@@ -38,17 +59,45 @@ struct SageApp: App {
                 .frame(minWidth: 760, minHeight: 560)
                 .preferredColorScheme(.dark)
                 .tint(SageTheme.accent)
-                .task {
-                    appDelegate.model = model
-                    appDelegate.configureCompanion(model: model) {
-                        openWindow(id: "main")
-                        NSApplication.shared.activate(ignoringOtherApps: true)
-                    }
-                    await model.start()
-                }
+                .task { await startSession() }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1_280, height: 900)
+        .commands { taskCommands }
+
+        Window("Send to iPhone", id: "airdrop") {
+            VStack(spacing: 0) {
+                HStack {
+                    if let device = model.deviceDirectory?.defaultFor("iphone") {
+                        Text("Default iPhone: \(device.name)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Device defaults…") { openWindow(id: "device-defaults") }
+                }.padding(.horizontal, 24).padding(.top, 14)
+                AirDropSharingView(controller: model.airDropTransfer,
+                    preferredRecipientName: model.deviceDirectory?.defaultFor("iphone")?.route.recipientHint)
+            }
+            .tint(SageTheme.accent)
+            .task { await startSession(); model.loadDeviceDirectory() }
+            .onChange(of: model.deviceDirectoryAvailable) { _, available in
+                if available && model.deviceDirectory == nil { model.loadDeviceDirectory() }
+            }
+        }
+        .defaultSize(width: 620, height: 440)
+        .commands { taskCommands }
+
+        Window("Share with paired device", id: "paired-sharing") {
+            CompanionSharingView(model: model).tint(SageTheme.accent)
+                .task { await startSession(); model.loadCompanionSessions(); if model.deviceDirectory == nil { model.loadDeviceDirectory() } }
+        }
+        .defaultSize(width: 720, height: 650)
+        .commands { taskCommands }
+
+        Window("Your devices", id: "device-defaults") {
+            DeviceDefaultsView(model: model).tint(SageTheme.accent)
+                .task { await startSession() }
+        }
+        .defaultSize(width: 640, height: 500)
         .commands { taskCommands }
 
         Window("Pair Sage devices", id: "peer-pairing") {
@@ -56,7 +105,7 @@ struct SageApp: App {
                 .frame(minWidth: 520, minHeight: 620)
                 .preferredColorScheme(.dark)
                 .tint(SageTheme.accent)
-                .task { await model.start() }
+                .task { await startSession() }
         }
         .defaultSize(width: 620, height: 700)
         .commands { taskCommands }
@@ -82,11 +131,23 @@ struct SageApp: App {
                 openPairing: {
                     openWindow(id: "peer-pairing")
                     NSApplication.shared.activate(ignoringOtherApps: true)
+                },
+                openAirDrop: {
+                    openWindow(id: "airdrop")
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                },
+                openDevices: {
+                    openWindow(id: "device-defaults")
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                },
+                openSharing: {
+                    openWindow(id: "paired-sharing")
+                    NSApplication.shared.activate(ignoringOtherApps: true)
                 }
             )
         } label: {
-            SageMenuBarIcon(hasLearningRequests: !model.learningCandidates.isEmpty && model.learningSessionID == nil)
-                .accessibilityLabel(model.learningCandidates.isEmpty ? "Sage" : "Sage, \(model.learningCandidates.count) learning requests")
+            SageMenuBarIcon(hasLearningRequests: (!model.learningCandidates.isEmpty && model.learningSessionID == nil) || model.companionSharing.transfers.contains(where: { $0.phase == "incoming_review" }))
+                .accessibilityLabel(model.companionSharing.transfers.contains(where: { $0.phase == "incoming_review" }) ? "Sage, incoming share awaiting review" : model.learningCandidates.isEmpty ? "Sage" : "Sage, \(model.learningCandidates.count) learning requests")
         }
         .menuBarExtraStyle(.window)
     }
@@ -148,11 +209,17 @@ private struct PeerPairingWindow: View {
 
             GroupBox("Join an invitation") {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("First discover devices, then select the peer showing the QR invitation.")
+                    HStack {
+                        Button(model.peerDiscoveryBusy ? "Searching…" : "Discover Sage devices", action: model.discoverSagePeers)
+                            .disabled(!model.sagePeerDiscoveryAvailable || model.worldModelBusy || model.peerPairingBusy)
+                        Text("Search this local network").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !model.worldModelStatus.isEmpty { Text(model.worldModelStatus).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                    Text("Discover devices, then select the peer showing the QR invitation.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if model.sagePeerCandidates.isEmpty {
-                        Text("No current signed peer candidates. Run discovery from the menu bar first.")
+                        Text("No current signed peer candidates. Choose Discover Sage devices to search.")
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(model.sagePeerCandidates) { candidate in
@@ -264,6 +331,7 @@ private enum PeerQRCode {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var quitDrainTask: Task<Void, Never>?
     weak var model: AppModel?
     private let globalShortcutController = GlobalShortcutController()
     private let globalDictationShortcutController = GlobalShortcutController(signature: 0x53444943)
@@ -332,6 +400,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, model.companionSharingAvailable else { return .terminateNow }
+        guard quitDrainTask == nil else { return .terminateLater }
+        quitDrainTask = Task { @MainActor in
+            await model.drainCompanionsForQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

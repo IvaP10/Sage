@@ -8,6 +8,9 @@ struct SageMenuBarPanel: View {
     let openCompanion: () -> Void
     let openSettings: () -> Void
     let openPairing: () -> Void
+    let openAirDrop: () -> Void
+    let openDevices: () -> Void
+    let openSharing: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var requestFocused: Bool
@@ -35,7 +38,7 @@ struct SageMenuBarPanel: View {
             if model.connectionState != .connected {
                 connectionNotice
             }
-            if model.tasks.contains(where: { !TaskPresentation.isFinished($0.status) }) || model.stoppingAllTasks {
+            if model.tasks.contains(where: { !TaskPresentation.isFinished($0.status) }) || model.stoppingAllTasks || model.airDropTransfer.isBusy || model.companionSharing.hasUnsettledWork {
                 Button(action: model.stopAllTasks) {
                     Label(model.stoppingAllTasks ? "Stopping…" : "Stop all tasks", systemImage: "stop.circle.fill")
                 }.buttonStyle(SageBorderedButtonStyle(destructive: true))
@@ -153,6 +156,16 @@ struct SageMenuBarPanel: View {
     private var toolList: some View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 12) {
+                Button("Send to iPhone…") {
+                    dismiss()
+                    openAirDrop()
+                }
+                Button("Device defaults…") {
+                    dismiss()
+                    openDevices()
+                }
+                Button(model.companionSharing.transfers.contains(where: { $0.phase == "incoming_review" }) ? "Review incoming share…" : "Share with paired device…", action: openSharing)
+
                 Button(model.worldModelBusy ? "Discovering current app…" : "Discover current app") {
                     model.discoverCurrentApplication()
                 }

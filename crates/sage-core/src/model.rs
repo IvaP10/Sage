@@ -79,6 +79,7 @@ pub enum ModelTurn {
     Actions(ActionGraph),
     Skills(crate::skills::SkillPlan),
     SkillDraft(crate::skills::DraftSkillRequest),
+    ToolSelection(crate::tool_discovery::ToolSelection),
 }
 
 /// Exact, bounded arguments from a task action, for replay beside its result.
@@ -134,6 +135,9 @@ pub struct TurnContext {
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn descriptor(&self) -> ProviderDescriptor;
+    /// Maximum selected operation schemas, plus discovery/clarification helpers.
+    /// None preserves the complete tool set; a limit uses bounded discovery.
+    fn tool_schema_limit(&self) -> Option<usize> { None }
     async fn create_plan(&self, context: PlanningContext) -> CoreResult<ActionGraph>;
     async fn replan(&self, context: ReplanContext) -> CoreResult<ActionGraph>;
 
@@ -863,7 +867,8 @@ pub fn validate_turn_json(content: &str) -> CoreResult<()> {
     if draft.actions.is_empty() {
         return Ok(());
     }
-    if draft.actions.iter().any(|action| crate::skills::is_skill_tool(&action.kind)) {
+    if draft.actions.iter().any(|action| crate::skills::is_skill_tool(&action.kind)
+        || action.kind == crate::tool_discovery::TOOL_NAME) {
         return draft_to_turn(draft, Uuid::from_u128(1)).map(|_| ());
     }
     let proposal_ids = (0..draft.actions.len())
@@ -886,6 +891,15 @@ fn draft_to_turn(draft: DraftPlan, task_id: Uuid) -> CoreResult<ModelTurn> {
     validate_draft_shape(&draft)?;
     if draft.actions.is_empty() {
         return Ok(ModelTurn::Answer(draft.answer));
+    }
+    if draft.actions.iter().any(|action| action.kind == crate::tool_discovery::TOOL_NAME) {
+        if draft.actions.len() != 1 || draft.actions[0].depends_on.as_ref().is_some_and(|dependencies| !dependencies.is_empty()) {
+            return Err(CoreError::Model("Tool schema selection must be a standalone planning turn".into()));
+        }
+        let selection: crate::tool_discovery::ToolSelection = serde_json::from_value(draft.actions.into_iter().next().expect("one selection").payload)
+            .map_err(|_| CoreError::Model("Invalid tool schema selection".into()))?;
+        selection.validate_shape()?;
+        return Ok(ModelTurn::ToolSelection(selection));
     }
     if draft.actions.iter().any(|action| crate::skills::is_skill_tool(&action.kind)) {
         return draft_to_skill_turn(draft);
@@ -1106,6 +1120,21 @@ mod tests {
     fn plan(actions: Vec<serde_json::Value>) -> String {
         serde_json::json!({"goal":"Run the requested sequence","answer":"","actions":actions})
             .to_string()
+    }
+
+    #[test]
+    fn tool_schema_selection_is_standalone_metadata_and_cannot_smuggle_an_action_graph() {
+        let select=serde_json::json!({"kind":crate::tool_discovery::TOOL_NAME,
+            "payload":{"catalog_digest":"a".repeat(64),"names":["read_file"]},"depends_on":[]});
+        let encoded=plan(vec![select.clone()]);
+        assert!(matches!(parse_turn(&encoded,Uuid::new_v4()).unwrap(),ModelTurn::ToolSelection(_)));
+        validate_turn_json(&encoded).unwrap();
+        let action=serde_json::json!({"kind":"read_file","payload":{"path":"/tmp/fixture","max_bytes":64},"depends_on":[]});
+        assert!(parse_turn(&plan(vec![select.clone(),action]),Uuid::new_v4()).is_err());
+        let mut repeated=select.clone();repeated["payload"]["names"]=serde_json::json!(["read_file","read_file"]);
+        assert!(parse_turn(&plan(vec![repeated]),Uuid::new_v4()).is_err());
+        let mut grant=select;grant["payload"]["capability_grant"]=serde_json::json!("invented");
+        assert!(parse_turn(&plan(vec![grant]),Uuid::new_v4()).is_err());
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub enum CoreError {
     VerificationFailed(String),
     #[error("model provider failed: {0}")]
     Model(String),
+    #[error("model argument proposal rejected: {0}")]
+    ModelArguments(crate::model_arguments::ArgumentFeedback),
     #[error("storage failed: {0}")]
     Storage(String),
     #[error("secret store failed: {0}")]

@@ -68,6 +68,13 @@ impl VerifiedAction {
         crate::verification::Verifier.verify(&proposal.expected_outcome, observation)?;
         crate::conversation_control::verify_output(proposal, receipt, observation)?;
         crate::model_control::verify_output(proposal, receipt, observation)?;
+        crate::device_control::verify_output(proposal, receipt, observation)?;
+        if mode == VerificationMode::Recovery && crate::memory_control::is_control(&proposal.action)
+        {
+            crate::memory_control::verify_read_recovery_output(proposal, receipt, observation)?;
+        } else {
+            crate::memory_control::verify_output(proposal, receipt, observation)?;
+        }
         crate::schedule_control::verify_output(proposal, receipt, observation)?;
         if let crate::domain::Action::ListDirectory {
             path,
@@ -280,8 +287,12 @@ impl VerifiedAction {
 
     fn discard_returned_content(&mut self) {
         self.artifact = None;
-        let summary =
-            "Outcome verified; returned content was not retained after forgetting related memory.";
+        let summary = crate::memory_control::change_confirmation(
+            &self.task.actions[&self.record.action_id].proposal.action,
+        )
+        .unwrap_or(
+            "Outcome verified; returned content was not retained after related memory changed.",
+        );
         let result = self
             .task
             .tool_results

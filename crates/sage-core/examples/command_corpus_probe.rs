@@ -282,6 +282,9 @@ async fn main() -> Result<()> {
             Ok(ModelTurn::Skills(_)) | Ok(ModelTurn::SkillDraft(_)) => {
                 row["planner_status"] = json!("skill_requires_broker_validation");
             }
+            Ok(ModelTurn::ToolSelection(_)) => {
+                row["planner_status"] = json!("tool_schema_selection_only");
+            }
             Err(error) => {
                 row["planner_status"] = json!("planner_error");
                 row["error"] = json!(error.to_string());

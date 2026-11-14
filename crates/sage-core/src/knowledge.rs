@@ -268,6 +268,8 @@ impl LocalStore {
             "#)?;
             Ok(())
         })?;
+        self.with_connection(|db| { db.execute_batch(crate::memory_control::CLOCK_SCHEMA)?; Ok(()) })?;
+        crate::conversation_control::migrate_search_index(self)?;
         let scoped_memory_index_migrated: bool = self.with_connection(|db| {
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=19)",
@@ -535,16 +537,7 @@ impl LocalStore {
             .map_err(|_| CoreError::Storage("Retention lock poisoned".into()))?;
         self.with_connection(|db| {
             let tx=db.transaction()?;
-            tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS forgetting_ids(id TEXT PRIMARY KEY); DELETE FROM forgetting_ids; CREATE TEMP TABLE IF NOT EXISTS forgetting_tasks(id TEXT PRIMARY KEY); DELETE FROM forgetting_tasks;")?;
-            tx.execute("INSERT INTO forgetting_ids WITH RECURSIVE children(id) AS (SELECT ?1 UNION SELECT l.child_id FROM memory_lineage l JOIN children c ON c.id=l.parent_id) SELECT id FROM children",params![id.to_string()])?;
-            tx.execute_batch("INSERT OR IGNORE INTO forgetting_tasks SELECT task_id FROM context_memory_sources WHERE memory_id IN (SELECT id FROM forgetting_ids);")?;
-            // A cancelled reader may still return. Persist revocation in the
-            // same transaction as deletion so late replies cannot restore it.
-            tx.execute_batch("INSERT OR IGNORE INTO retired_task_data SELECT id,CURRENT_TIMESTAMP FROM forgetting_tasks;")?;
-            // Preserve explicit history for inspection, while preventing its
-            // retained source or derived answers from re-entering model context.
-            tx.execute_batch("INSERT OR IGNORE INTO excluded_context_messages SELECT messages.id FROM messages WHERE task_id IN (SELECT id FROM forgetting_tasks) OR id IN (SELECT json_extract(provenance_json,'$.source_id') FROM memory_records WHERE id IN (SELECT id FROM forgetting_ids)); DELETE FROM working_memory WHERE conversation_id IN (SELECT conversation_id FROM conversation_tasks WHERE task_id IN (SELECT id FROM forgetting_tasks)); UPDATE conversations SET summary='' WHERE id IN (SELECT conversation_id FROM conversation_tasks WHERE task_id IN (SELECT id FROM forgetting_tasks)); DELETE FROM memory WHERE id IN (SELECT id FROM forgetting_ids); DELETE FROM forgetting_ids; DELETE FROM forgetting_tasks;")?;
-            tx.execute_batch("DELETE FROM working_memory WHERE conversation_id IN (SELECT conversation_id FROM messages JOIN excluded_context_messages ON messages.id=message_id);")?;
+            delete_memory_in_transaction(&tx, id)?;
             tx.commit()?;Ok(())
         })?;
         // Content is intentionally absent from audit so forgetting does not leave a second copy.
@@ -733,13 +726,6 @@ impl LocalStore {
     }
 }
 
-pub fn is_memory_command(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    lower.starts_with("remember ")
-        || lower.starts_with("forget ")
-        || lower.starts_with("what do you remember about me")
-}
-
 pub(crate) fn outcome_retired(db: &rusqlite::Transaction<'_>, task_id: Uuid) -> CoreResult<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM retired_task_data WHERE task_id=?1 UNION ALL SELECT 1 FROM undo_journal WHERE task_id=?1 AND phase!='prepared')", [task_id.to_string()], |row| row.get(0))?)
 }
@@ -779,9 +765,11 @@ pub(crate) fn write_outcome(db: &rusqlite::Transaction<'_>, task: &Task) -> Core
         )?;
         return Ok(());
     }
-    if !is_memory_command(&task.request) {
-        write_working_memory(db, task)?;
+    if task.actions.values().any(|state| crate::memory_control::is_control(&state.proposal.action)) {
+        db.execute("DELETE FROM working_memory WHERE conversation_id=?1 AND json_extract(content_json,'$.task_id')=?2", params![conversation.to_string(), task.id.to_string()])?;
+        return Ok(());
     }
+    write_working_memory(db, task)?;
     let previous: String = db.query_row(
         "SELECT summary FROM conversations WHERE id=?1",
         [conversation.to_string()],
@@ -790,11 +778,9 @@ pub(crate) fn write_outcome(db: &rusqlite::Transaction<'_>, task: &Task) -> Core
     let mut facts: Vec<serde_json::Value> = serde_json::from_str(&previous).unwrap_or_default();
     let id = task.id.to_string();
     facts.retain(|fact| fact["task_id"].as_str() != Some(&id));
-    if !is_memory_command(&task.request) {
-        facts.push(serde_json::json!({"task_id":task.id,"request":clipped(&task.request,180),"status":task.status,
+    facts.push(serde_json::json!({"task_id":task.id,"request":clipped(&task.request,180),"status":task.status,
             "execution":crate::domain::ExecutionFacts::for_task(task),"answer":clipped(outcome,220),"answer_is_execution_evidence":false,
             "resources":task.current_actions().map(|(_, state)| state).filter(|state|state.status==crate::domain::ActionStatus::Succeeded && !task.undone_actions.contains(&state.proposal.id)).take(4).map(|state|clipped(&state.proposal.target_resource,180)).collect::<Vec<_>>() }));
-    }
     while facts.len() > 1 && serde_json::to_string(&facts)?.len() > SUMMARY_CHARS {
         facts.remove(0);
     }
@@ -887,7 +873,7 @@ fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     })
 }
 
-fn fts_query(query: &str) -> String {
+pub(crate) fn fts_query(query: &str) -> String {
     query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.chars().count() > 1)
@@ -902,9 +888,24 @@ fn fts_query_for_scope(query: &str, scope: Uuid) -> String {
     format!("(({query}) AND \"{scope_token}\") OR (({query}) AND \"sagescopeglobal\")")
 }
 
-fn write_memory(db: &rusqlite::Transaction<'_>, record: &MemoryRecord) -> CoreResult<()> {
+pub(crate) fn write_memory(db: &rusqlite::Transaction<'_>, record: &MemoryRecord) -> CoreResult<()> {
     db.execute("INSERT INTO memory(id,kind,content,metadata_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,content=excluded.content,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at", params![record.id.to_string(),serde_json::to_value(record.kind)?.as_str(),record.content,serde_json::to_string(&record.metadata)?,record.created_at.to_rfc3339(),record.updated_at.to_rfc3339()])?;
     db.execute("INSERT INTO memory_records(id,subject,confidence,provenance_json,enabled) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET subject=excluded.subject,confidence=excluded.confidence,provenance_json=excluded.provenance_json,enabled=excluded.enabled", params![record.id.to_string(),record.subject,record.confidence,serde_json::to_string(&record.provenance)?,record.enabled])?;
+    Ok(())
+}
+
+/// The native and typed forgetting paths share one atomic lineage revocation.
+pub(crate) fn delete_memory_in_transaction(tx: &rusqlite::Transaction<'_>, id: Uuid) -> CoreResult<()> {
+    tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS forgetting_ids(id TEXT PRIMARY KEY); DELETE FROM forgetting_ids; CREATE TEMP TABLE IF NOT EXISTS forgetting_tasks(id TEXT PRIMARY KEY); DELETE FROM forgetting_tasks;")?;
+    tx.execute("INSERT INTO forgetting_ids WITH RECURSIVE children(id) AS (SELECT ?1 UNION SELECT l.child_id FROM memory_lineage l JOIN children c ON c.id=l.parent_id) SELECT id FROM children",params![id.to_string()])?;
+    tx.execute_batch("INSERT OR IGNORE INTO forgetting_tasks SELECT task_id FROM context_memory_sources WHERE memory_id IN (SELECT id FROM forgetting_ids);")?;
+    // A cancelled reader may still return. Persist revocation in the
+    // same transaction as deletion so late replies cannot restore it.
+    tx.execute_batch("INSERT OR IGNORE INTO retired_task_data SELECT id,CURRENT_TIMESTAMP FROM forgetting_tasks;")?;
+    // Preserve explicit history for inspection, while preventing its
+    // retained source or derived answers from re-entering model context.
+    tx.execute_batch("INSERT OR IGNORE INTO excluded_context_messages SELECT messages.id FROM messages WHERE task_id IN (SELECT id FROM forgetting_tasks) OR id IN (SELECT json_extract(provenance_json,'$.source_id') FROM memory_records WHERE id IN (SELECT id FROM forgetting_ids)); DELETE FROM working_memory WHERE conversation_id IN (SELECT conversation_id FROM conversation_tasks WHERE task_id IN (SELECT id FROM forgetting_tasks)); UPDATE conversations SET summary='' WHERE id IN (SELECT conversation_id FROM conversation_tasks WHERE task_id IN (SELECT id FROM forgetting_tasks)); DELETE FROM memory WHERE id IN (SELECT id FROM forgetting_ids); DELETE FROM forgetting_ids; DELETE FROM forgetting_tasks;")?;
+    tx.execute_batch("DELETE FROM working_memory WHERE conversation_id IN (SELECT conversation_id FROM messages JOIN excluded_context_messages ON messages.id=message_id);")?;
     Ok(())
 }
 

@@ -38,6 +38,8 @@ impl InteractionMode {
             Self::Guide => matches!(
                 action,
                 Action::InspectModelConnections {}
+                    | Action::SearchMemories { .. }
+                    | Action::InspectDevicePreferences {}
                     | Action::SearchConversations { .. }
                     | Action::FetchPublic { .. }
                     | Action::InspectApplication { .. }
@@ -57,6 +59,8 @@ impl InteractionMode {
             Self::Guide => matches!(
                 name,
                 "inspect_model_connections"
+                    | "search_memories"
+                    | "inspect_device_preferences"
                     | "search_conversations"
                     | "fetch_public"
                     | "inspect_application"

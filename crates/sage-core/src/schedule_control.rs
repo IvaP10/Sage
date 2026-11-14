@@ -452,7 +452,7 @@ pub(crate) fn preview(proposal: &ActionProposal) -> CoreResult<String> {
         .collect::<Vec<_>>()
         .join("\n");
     Ok(format!(
-        "Schedule: {}\nInstructions: {}\nTrigger: {}\nFirst eligible time: {}\nExpires: {}\nMaximum runs: {}\nFuture folder access:\n{}\nEvery firing uses the ordinary broker. Access outside these folders, destructive actions and provider data release require separate authorization. Creating this schedule does not perform its future task.",
+        "Schedule: {}\nInstructions: {}\nTrigger: {}\nFirst eligible time: {}\nExpires: {}\nMaximum runs: {}\nFuture folder access:\n{}\nEach run checks its permissions again. Access outside these folders, destructive actions and sending data to a model service require separate authorization. Creating this schedule does not perform its future task.",
         prepared.request.name,
         prepared.request.instructions,
         prepared.request.trigger_description(),

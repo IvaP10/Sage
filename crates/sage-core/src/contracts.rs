@@ -259,6 +259,18 @@ impl PreparedAction {
             })
         };
         let (target, effects) = match &proposal.action {
+            Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => {
+                crate::memory_control::check_prepared(proposal)?;
+                (PreparedTarget::SageState { key: crate::memory_control::RESOURCE_KEY.into() },
+                    if crate::memory_control::is_read(&proposal.action) { BTreeSet::from([Effect::Read]) }
+                    else { BTreeSet::from([Effect::Read, Effect::Modify]) })
+            }
+            Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => {
+                if !crate::device_control::is_read(&proposal.action) { crate::device_control::expected(proposal)?; }
+                (PreparedTarget::SageState { key: crate::device_control::RESOURCE_KEY.into() },
+                    if crate::device_control::is_read(&proposal.action) { BTreeSet::from([Effect::Read]) }
+                    else { BTreeSet::from([Effect::Read, Effect::Modify]) })
+            }
             Action::CreateSchedule { .. } => {
                 crate::schedule_control::from_proposal(proposal)?;
                 (PreparedTarget::SageState {key:"schedules".into()},BTreeSet::from([Effect::Read,Effect::Create]))

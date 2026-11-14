@@ -136,6 +136,12 @@ impl ActionCompiler {
             ));
         }
         match &proposal.action {
+            Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => {
+                candidates.push(candidate(InteractionTier::StructuredIntegration, ExecutionDomain::Native, "reviewed scoped memory management"));
+            }
+            Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => {
+                candidates.push(candidate(InteractionTier::StructuredIntegration, ExecutionDomain::Native, "reviewed saved device preferences"));
+            }
             Action::CreateSchedule { .. } => {
                 candidates.push(candidate(InteractionTier::StructuredIntegration,ExecutionDomain::Native,"reviewed background-task authorization"));
             }

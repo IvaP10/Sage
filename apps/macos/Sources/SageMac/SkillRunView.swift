@@ -21,7 +21,7 @@ struct SkillParameterFields: View {
                     }.labelsHidden()
                 } else {
                     TextField(parameter.kind == "text" ? "Value" : "Number", text: binding(for: parameter))
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain).modifier(SageInputSurface())
                         .disabled(emptyTextInputs.contains(parameter.name))
                     if parameter.kind == "text" {
                         Toggle("Use empty text", isOn: Binding(
@@ -70,15 +70,13 @@ struct SkillRunView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(skill.name).font(.headline)
-            Text("Recorded request: \(skill.description)").font(.caption).foregroundStyle(.secondary)
+            Text(skill.description).font(.caption).foregroundStyle(.secondary)
             SkillParameterFields(parameters: parameters, values: $values, emptyTextInputs: $emptyTextInputs)
             if let preview = currentPreview {
                 ScrollView {
                     Text(preview.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 260)
             }
-            Text("Preview shows the proposed steps. Each action checks current access and verifies its result when run.")
-                .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Cancel", action: onDismiss)
                 Spacer()

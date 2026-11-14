@@ -24,22 +24,33 @@ struct BrowserCompanionSetup: View {
                 Label(connectionLabel, systemImage: model.browserCompanionConnected && model.connectionState == .connected ? "checkmark.circle" : "circle.dashed")
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
-                Button("Refresh", action: model.refreshState)
-                    .buttonStyle(SageBorderedButtonStyle())
-                    .disabled(model.connectionState != .connected)
+                Button(action: model.refreshState) {
+                    Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
+                }
+                .buttonStyle(SageSidebarButtonStyle())
+                .help("Refresh browser connection")
+                .accessibilityLabel("Refresh browser connection")
+                .disabled(model.connectionState != .connected)
             }
-            Text("Chrome Extensions: enable Developer mode, load this folder, then paste its ID.")
-                .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
-            Button("Show extension folder…") {
-                let folder = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/BrowserCompanion")
-                NSWorkspace.shared.activateFileViewerSelecting([folder])
-            }.buttonStyle(SageBorderedButtonStyle())
-            TextField("Extension ID", text: $extensionID)
-                .textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced))
-                .accessibilityLabel("Sage Browser Companion extension ID")
-            Button(busy ? "Connecting…" : "Connect") {
-                register()
-            }.buttonStyle(SageBorderedButtonStyle()).disabled(!validID || busy)
+            DisclosureGroup("Extension setup") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("In Chrome Extensions, enable Developer mode and load this folder.")
+                        .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
+                    Button("Show extension folder") {
+                        let folder = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/BrowserCompanion")
+                        NSWorkspace.shared.activateFileViewerSelecting([folder])
+                    }.buttonStyle(SageBorderedButtonStyle())
+                    HStack(spacing: 10) {
+                        TextField("Extension ID", text: $extensionID)
+                            .textFieldStyle(.plain).modifier(SageInputSurface()).font(.system(size: 12, design: .monospaced))
+                            .accessibilityLabel("Sage Browser Companion extension ID")
+                        Button(busy ? "Connecting…" : "Connect") {
+                            register()
+                        }.buttonStyle(SageBorderedButtonStyle()).disabled(!validID || busy)
+                    }
+                }
+                .padding(.top, 10)
+            }
             if !status.isEmpty {
                 Text(status).font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                     .fixedSize(horizontal: false, vertical: true).accessibilityLabel(status)

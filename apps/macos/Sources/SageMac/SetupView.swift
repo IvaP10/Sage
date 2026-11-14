@@ -15,7 +15,7 @@ struct SetupView: View {
                 Spacer()
                 Text("\(setup.page.rawValue + 1) of \(SetupPage.allCases.count)")
                     .font(.system(size: 12, design: .monospaced)).foregroundStyle(SageTheme.muted)
-                Button("Done for now") { setup.close() }.buttonStyle(SageBorderedButtonStyle()).keyboardShortcut(.cancelAction)
+                Button("Close") { setup.close() }.buttonStyle(SageBorderedButtonStyle()).keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 26).frame(height: 64)
             Divider()
@@ -27,9 +27,10 @@ struct SetupView: View {
                         }
                     }.accessibilityHidden(true)
                     Text(title).font(.system(size: 24, weight: .medium))
+                        .accessibilityAddTraits(.isHeader)
                     pageContent
                     if !setup.runtime.connected || !setup.runtime.storageReady || !setup.runtime.checksAvailable {
-                        Label("Component checks are available after Sage reconnects and opens its local storage.", systemImage: "info.circle")
+                        Label("Reconnect Sage to run checks.", systemImage: "info.circle")
                             .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                     }
                 }
@@ -41,11 +42,11 @@ struct SetupView: View {
                     Button("Back") { setup.go(to: SetupPage(rawValue: setup.page.rawValue - 1) ?? .welcome) }.buttonStyle(SageBorderedButtonStyle())
                 }
                 Spacer()
-                Text("Optional · You can change this later").font(.system(size: 11.5)).foregroundStyle(SageTheme.muted)
-                Button(setup.page == .finish ? "Start using Sage" : (setup.page == .welcome ? "Get started" : "Continue")) {
+                Text("Optional").font(.system(size: 11.5)).foregroundStyle(SageTheme.muted)
+                Button(setup.page == .finish ? "Done" : (setup.page == .welcome ? "Get started" : "Continue")) {
                     if setup.page == .finish { setup.close() }
                     else { setup.go(to: SetupPage(rawValue: setup.page.rawValue + 1) ?? .finish) }
-                }.buttonStyle(.borderedProminent)
+                }.buttonStyle(SagePrimaryButtonStyle())
             }.padding(.horizontal, 26).padding(.vertical, 14)
         }
         .background(SageWorkspaceBackground()).foregroundStyle(.primary)
@@ -61,30 +62,28 @@ struct SetupView: View {
     @ViewBuilder private var pageContent: some View {
         switch setup.page {
         case .welcome:
-            description("A few optional steps to connect the parts you want to use. You can review setup from Settings anytime.")
-            SettingsCard(title: "Your Mac, with a little help", systemImage: "sparkles") {
-                capability("doc.text", "Work with files", "Read supported documents and create files inside folders you choose for a task.")
+            SettingsCard(title: "Sage", systemImage: "sparkles") {
+                capability("doc.text", "Files")
                 Divider()
-                capability("rectangle.on.rectangle", "Work alongside you", "Use supported app controls and a paired browser page after configuration and permission.")
+                capability("rectangle.on.rectangle", "Apps & browser")
                 Divider()
-                capability("waveform", "Speak or type", "On-device dictation works separately from model answers. Background listening is optional.")
+                capability("waveform", "Voice & chat")
             }
-            description("On-device model requests stay on this Mac. Hosted requests and actions that need approval are reviewed before they run. You can skip every step.")
         case .model:
             ModelConnectionsSettings(model: model)
-            SettingsCard(title: "Try the selected model", systemImage: "checkmark.message") {
+            SettingsCard(title: "Model check", systemImage: "checkmark.message") {
                 Text(setup.runtime.modelName.map { "Selected: \($0)" } ?? "No model selected").font(.system(size: 13, weight: .medium))
-                description("Send a short test phrase with no chat history, files or screen content. Hosted services require review of the exact request. A saved connection has not been checked yet.")
                 checkControl(.model, title: "Check model")
+                    .help("Sends a test phrase without chat history or files. Hosted requests require approval.")
             }
         case .voice:
-            SettingsCard(title: "Say a short sentence", systemImage: "mic") {
-                configuration("Microphone permission", value: setup.microphoneStatus)
-                configuration("Speech recognition permission", value: setup.speechStatus)
-                description("Start a check to request permission and try on-device transcription. The transcript stays here; it is not sent to a model or inserted into another app. Recording ends after 30 seconds, when you leave setup, or when the Mac locks.")
+            SettingsCard(title: "Microphone", systemImage: "mic") {
+                configuration("Microphone", value: setup.microphoneStatus)
+                configuration("Speech recognition", value: setup.speechStatus)
                 checkControl(.voice, title: "Try microphone")
+                    .help("Try on-device transcription for up to 30 seconds.")
                 if setup.voiceRecording {
-                    Label("Listening… Say a short sentence, then finish.", systemImage: "waveform").font(.system(size: 12)).foregroundStyle(SageTheme.accent)
+                    Label("Listening…", systemImage: "waveform").font(.system(size: 12)).foregroundStyle(SageTheme.accent)
                     Button("Finish recording") { setup.finishVoice() }.buttonStyle(SageBorderedButtonStyle())
                 }
                 if !setup.voiceTranscript.isEmpty {
@@ -92,13 +91,9 @@ struct SetupView: View {
                         .padding(12).background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 10))
                 }
             }
-            description("This check does not enable wake listening or universal dictation. Choose those separately in Settings.")
         case .access:
             SettingsCard(title: "App controls", systemImage: "cursorarrow.click") {
                 configuration("App access", value: setup.accessibilityAllowed ? "Allowed" : "Not allowed")
-                if !setup.accessibilityAllowed {
-                    description("Allow Sage to read and control apps in System Settings.")
-                }
                 if !setup.accessibilityAllowed && !setup.accessibilityRequested {
                     Button("Allow app access…") { setup.requestAccessibility() }.buttonStyle(SageBorderedButtonStyle())
                 }
@@ -107,16 +102,15 @@ struct SetupView: View {
             }
             SettingsCard(title: "Browser companion", systemImage: "globe") {
                 BrowserCompanionSetup(model: model)
-                description("Pair a page from the extension to use its controls.")
                 checkControl(.browser, title: "Check paired page")
             }
         case .files:
-            SettingsCard(title: "Choose a document folder", systemImage: "folder") {
-                description("Try a read-only listing of up to 16 names in a folder you choose. The check does not read document contents or change files. Folder access for later tasks is chosen separately.")
+            SettingsCard(title: "Folder access", systemImage: "folder") {
                 if let folder = setup.selectedFolder { Label(folder, systemImage: "folder").font(.system(size: 12)).lineLimit(3).textSelection(.enabled) }
                 Button(setup.selectedFolder == nil ? "Choose folder…" : "Choose another folder…") { setup.chooseFolder() }
                     .buttonStyle(SageBorderedButtonStyle()).disabled(setup.ledger.active != nil)
                 checkControl(.files, title: "Check folder access")
+                    .help("Lists folder names without opening or changing files.")
             }
         case .finish:
             SettingsCard(title: "Your setup", systemImage: "checklist") {
@@ -129,18 +123,16 @@ struct SetupView: View {
                     if component != SetupComponent.allCases.last { Divider() }
                 }
             }
-            description("Checks describe what worked at that moment. They expire and clear when the connection or relevant settings change. Individual tasks still need their own permissions and verification. You can continue with any component left unconfigured.")
         }
     }
 
     private func description(_ text: String) -> some View {
         Text(text).font(.system(size: 12)).foregroundStyle(SageTheme.muted).fixedSize(horizontal: false, vertical: true)
     }
-    private func capability(_ symbol: String, _ title: String, _ detail: String) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            Image(systemName: symbol).font(.system(size: 18)).foregroundStyle(SageTheme.muted).frame(width: 26)
-            VStack(alignment: .leading, spacing: 5) { Text(title).font(.system(size: 13, weight: .semibold)); description(detail) }
-        }
+    private func capability(_ symbol: String, _ title: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.system(size: 13, weight: .medium))
+            .padding(.vertical, 4)
     }
     private func configuration(_ title: String, value: String) -> some View {
         HStack { Text(title); Spacer(); Text(value).foregroundStyle(SageTheme.muted) }.font(.system(size: 12))
@@ -182,12 +174,12 @@ struct SetupView: View {
     }
     private var title: String {
         switch setup.page {
-        case .welcome: "Make Sage yours."
-        case .model: "Choose how Sage answers."
-        case .voice: "Try your voice."
-        case .access: "Connect your workspace."
-        case .files: "Start with a folder."
-        case .finish: "Your setup, at a glance."
+        case .welcome: "Welcome"
+        case .model: "Models"
+        case .voice: "Voice"
+        case .access: "App access"
+        case .files: "Files"
+        case .finish: "Setup"
         }
     }
 }

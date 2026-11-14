@@ -11,6 +11,9 @@ use crate::execution::ExecutionReceipt;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Evidence {
+    MemorySearch { request_digest: String, result_digest: String },
+    MemoryState { id: uuid::Uuid, digest: Option<String> },
+    DevicePreferences { state: crate::companion_devices::DeviceDirectory },
     ScheduleCreated { id:uuid::Uuid,definition_digest:String },
     ModelSettings { state:crate::model_control::ModelSettings },
     ConversationSearch {
@@ -265,6 +268,12 @@ impl Observer for DeterministicObserver {
         receipt: &ExecutionReceipt,
     ) -> CoreResult<Observation> {
         let evidence = match &proposal.expected_outcome {
+            ExpectedOutcome::MemorySearch { .. } | ExpectedOutcome::MemoryStored { .. } | ExpectedOutcome::MemoryForgotten { .. } => {
+                return Err(CoreError::VerificationFailed("Memory operations require an independent storage observer".into()));
+            }
+            ExpectedOutcome::DevicePreferencesRead | ExpectedOutcome::DevicePreferencesChanged { .. } => {
+                return Err(CoreError::VerificationFailed("Device preferences require an independent storage observer".into()));
+            }
             ExpectedOutcome::ScheduleCreated { .. } => {
                 return Err(CoreError::VerificationFailed("Schedule creation requires an independent storage observer".into()));
             }
@@ -863,6 +872,9 @@ fn summarize(evidence: &[Evidence]) -> String {
     evidence
         .iter()
         .map(|item| match item {
+            Evidence::MemorySearch { .. } => "Verified a bounded scoped memory search".into(),
+            Evidence::MemoryState { id, digest } => format!("Verified memory {id}: {}", if digest.is_some() { "stored" } else { "forgotten" }),
+            Evidence::DevicePreferences { state } => format!("Verified device preference revision {}", state.revision),
             Evidence::ScheduleCreated { id,.. } => format!("Verified saved schedule {id}"),
             Evidence::ModelSettings { state } => format!("Verified model settings revision {}",state.revision),
             Evidence::ConversationSearch { .. } => "Verified a bounded conversation metadata search".into(),
