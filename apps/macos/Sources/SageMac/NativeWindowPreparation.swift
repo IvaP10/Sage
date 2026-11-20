@@ -81,11 +81,25 @@ actor NativeWindowPreparation {
     /// Read only the focused window's location, never folder contents. A
     /// running Finder or a successful launch response is insufficient.
     func observeFolder(processID: pid_t, expected: URL, deadline: Date) async throws -> String {
+        try await observeDocument(processID: processID, deadline: deadline) { document in
+            guard NativeFolderReadbackPolicy.matches(document: document, expected: expected) else { return nil }
+            return Self.digest(expected.resolvingSymlinksInPath().standardizedFileURL.absoluteString)
+        }
+    }
+
+    func observeLocalItem(processID: pid_t, expected: URL, deadline: Date) async throws -> String {
+        try await observeDocument(processID: processID, deadline: deadline) {
+            LocalItemOpening.documentPathDigest($0, expected: expected)
+        }
+    }
+
+    private func observeDocument(processID: pid_t, deadline: Date,
+                                 match: @Sendable (String) -> String?) async throws -> String {
         let until = min(deadline, Date().addingTimeInterval(2))
         repeat {
             try Task.checkCancellation()
             guard Date() < until else { throw NativeWindowError.unverified }
-            do { return try folderSnapshot(processID: processID, expected: expected) }
+            do { return try documentSnapshot(processID: processID, match: match) }
             catch NativeWindowError.unverified {
                 // A newly opened Finder window can appear after launch returns.
                 // Retry only bounded reads; never repeat the open operation.
@@ -95,7 +109,7 @@ actor NativeWindowPreparation {
         } while true
     }
 
-    private func folderSnapshot(processID: pid_t, expected: URL) throws -> String {
+    private func documentSnapshot(processID: pid_t, match: (String) -> String?) throws -> String {
         try requirePermission()
         queryDeadline = ContinuousClock().now.advanced(by: .milliseconds(200))
         defer { queryDeadline = nil }
@@ -107,17 +121,21 @@ actor NativeWindowPreparation {
               string(kAXSubroleAttribute, from: window) == (kAXStandardWindowSubrole as String),
               let minimized = attribute(kAXMinimizedAttribute, from: window) as? NSNumber,
               CFGetTypeID(minimized) == CFBooleanGetTypeID(), !minimized.boolValue,
-              let document = string(kAXDocumentAttribute, from: window),
-              NativeFolderReadbackPolicy.matches(document: document, expected: expected) else {
+              let document = windowDocument(window), let digest = match(document) else {
             throw NativeWindowError.unverified
         }
         var owner: pid_t = 0
         guard AXUIElementGetPid(window, &owner) == .success, owner == processID,
               let focused = element(kAXFocusedWindowAttribute, from: app), CFEqual(focused, window),
-              string(kAXDocumentAttribute, from: window) == document else {
+              windowDocument(window) == document else {
             throw NativeWindowError.changed
         }
-        return Self.digest(expected.resolvingSymlinksInPath().standardizedFileURL.absoluteString)
+        return digest
+    }
+
+    private func windowDocument(_ window: AXUIElement) -> String? {
+        let value = attribute(kAXDocumentAttribute, from: window)
+        return (value as? URL)?.absoluteString ?? (value as? String)
     }
 
     func prepare(processID: pid_t, operation: NativeWindowOperation, windowTitle: String?, requiresForeground: Bool) throws -> NativeWindowAnchor {

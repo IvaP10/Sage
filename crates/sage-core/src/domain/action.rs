@@ -358,6 +358,8 @@ pub enum ExpectedOutcome {
     MemoryForgotten { id: Uuid },
     DevicePreferencesRead,
     DevicePreferencesChanged { state: crate::companion_devices::DeviceDirectory },
+    CompanionItemStored { review: crate::companion_devices::CompanionShareReview },
+    AirDropReported { action_id: Uuid, review_digest: String },
     ScheduleCreated { definition: Box<crate::schedule_control::PreparedSchedule> },
     ModelSettingsRead,
     ModelSettingsSelected {
@@ -366,6 +368,7 @@ pub enum ExpectedOutcome {
     ConversationSearch {
         request_digest: String,
     },
+    ConversationOpened { anchor: crate::conversation_navigation::ViewAnchor },
     ConversationUpdated {
         state: crate::conversation_control::ConversationState,
     },
@@ -391,6 +394,15 @@ pub enum ExpectedOutcome {
         target: crate::application_target::ApplicationTarget,
         folder: UserFolder,
     },
+    OpenedLocalItem {
+        review_digest: String,
+        path_sha256: String,
+    },
+    BrowserDownloadCompleted { review_digest: String },
+    PdfMatchShown { review_digest: String },
+    ImagePdfCreated { review_digest: String, page_count: u32 },
+    PdfTablesExported { review_digest: String },
+    FolderOrganization { review_digest: String },
     ClosedApplication {
         target: crate::application_target::ApplicationTarget,
         anchor: crate::application_target::ApplicationCloseAnchor,
@@ -463,6 +475,11 @@ pub enum ExpectedOutcome {
         path: PathBuf,
         sha256: String,
     },
+    DocumentRead {
+        path: PathBuf,
+        identity: crate::contracts::FileIdentity,
+        maximum_bytes: u64,
+    },
     FilesCompared {
         first: PathBuf,
         second: PathBuf,
@@ -528,6 +545,34 @@ impl ApplicationControlValue {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalFileSelection {
+    FinderSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum LocalFileInputs {
+    Paths(Vec<PathBuf>),
+    Selection { source: LocalFileSelection },
+}
+
+impl LocalFileInputs {
+    pub fn paths(&self) -> Option<&[PathBuf]> {
+        match self {
+            Self::Paths(paths) => Some(paths),
+            Self::Selection { .. } => None,
+        }
+    }
+}
+
+impl From<Vec<PathBuf>> for LocalFileInputs {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self::Paths(paths)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -546,6 +591,15 @@ pub enum Action {
         expected_revision: u64,
         expected_digest: String,
     },
+    ShareWithCompanion {
+        recipient: crate::companion_devices::CompanionRecipient,
+        content: crate::companion_devices::CompanionContent,
+    },
+    ShareWithDevice {
+        method: crate::companion_devices::ShareMethod,
+        recipient: Option<crate::companion_devices::CompanionRecipient>,
+        content: crate::companion_devices::CompanionContent,
+    },
     CreateSchedule { schedule: crate::schedule_control::ScheduleRequest },
     InspectModelConnections {},
     SelectModelConnection {
@@ -561,6 +615,7 @@ pub enum Action {
         max_results: u32,
         cursor: Option<String>,
     },
+    OpenConversation { id: Uuid, expected_digest: String },
     UpdateConversation {
         id: Uuid,
         expected_digest: String,
@@ -578,6 +633,26 @@ pub enum Action {
     OpenUserFolder {
         application: String,
         folder: UserFolder,
+    },
+    OpenLocalItem {
+        path: PathBuf,
+        #[serde(default)]
+        application: Option<String>,
+    },
+    ShowPdfMatch {
+        path: Option<PathBuf>,
+        query: String,
+        occurrence: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        semantic: bool,
+    },
+    ComposeImagePdf {
+        images: LocalFileInputs,
+        destination: PathBuf,
+    },
+    ExportPdfTables {
+        source: Option<PathBuf>,
+        destination: Option<PathBuf>,
     },
     InspectApplication {
         application: String,
@@ -654,6 +729,12 @@ pub enum Action {
         path: PathBuf,
         max_bytes: u64,
     },
+    ReadDocuments {
+        sources: LocalFileInputs,
+    },
+    OrganizeFolder {
+        organization: crate::folder_organization::Request,
+    },
     ListDirectory {
         path: PathBuf,
         page_size: u32,
@@ -663,6 +744,8 @@ pub enum Action {
         root: PathBuf,
         query: String,
         max_results: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<crate::execution::search::FileSearchFilter>,
     },
     WriteFile {
         path: PathBuf,
@@ -713,6 +796,10 @@ pub enum Action {
         url: String,
         destination: PathBuf,
     },
+    WatchBrowserDownload {
+        selector: crate::browser_download::Selector,
+        wait_seconds: u32,
+    },
     UploadFile {
         path: PathBuf,
         destination_origin: String,
@@ -751,6 +838,26 @@ pub enum Action {
 }
 
 impl Action {
+    pub(crate) fn sharing_request(&self) -> Option<(
+        crate::companion_devices::ShareMethod,
+        Option<&crate::companion_devices::CompanionRecipient>,
+        &crate::companion_devices::CompanionContent,
+    )> {
+        use crate::companion_devices::ShareMethod;
+        match self {
+            Self::ShareWithCompanion { recipient, content } => Some((ShareMethod::Companion, Some(recipient), content)),
+            Self::ShareWithDevice { method, recipient, content } => Some((*method, recipient.as_ref(), content)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sharing_content_mut(&mut self) -> Option<&mut crate::companion_devices::CompanionContent> {
+        match self {
+            Self::ShareWithCompanion { content, .. } | Self::ShareWithDevice { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::SearchMemories { .. } => "search_memories",
@@ -758,16 +865,23 @@ impl Action {
             Self::UpdateMemory { .. } => "update_memory",
             Self::ForgetMemory { .. } => "forget_memory",
             Self::InspectDevicePreferences {} => "inspect_device_preferences",
+            Self::ShareWithCompanion { .. } => "share_with_companion",
+            Self::ShareWithDevice { .. } => "share_with_device",
             Self::SaveDevicePreference { .. } => "save_device_preference",
             Self::ForgetDevicePreference { .. } => "forget_device_preference",
             Self::CreateSchedule { .. } => "create_schedule",
             Self::InspectModelConnections {} => "inspect_model_connections",
             Self::SelectModelConnection { .. } => "select_model_connection",
             Self::SearchConversations { .. } => "search_conversations",
+            Self::OpenConversation { .. } => "open_conversation",
             Self::UpdateConversation { .. } => "update_conversation",
             Self::FetchPublic { .. } => "fetch_public",
             Self::OpenApplication { .. } => "open_application",
             Self::OpenUserFolder { .. } => "open_user_folder",
+            Self::OpenLocalItem { .. } => "open_local_item",
+            Self::ShowPdfMatch { .. } => "show_pdf_match",
+            Self::ComposeImagePdf { .. } => "compose_image_pdf",
+            Self::ExportPdfTables { .. } => "export_pdf_tables",
             Self::InspectApplication { .. } => "inspect_application",
             Self::ControlApplicationWindow { .. } => "control_application_window",
             Self::OpenBrowserTab { .. } => "open_browser_tab",
@@ -786,6 +900,8 @@ impl Action {
             Self::BrowserTabControl { .. } => "browser_tab_control",
             Self::CloseApplication { .. } => "close_application",
             Self::ReadFile { .. } => "read_file",
+            Self::ReadDocuments { .. } => "read_documents",
+            Self::OrganizeFolder { .. } => crate::folder_organization::TOOL,
             Self::ListDirectory { .. } => "list_directory",
             Self::SearchFiles { .. } => "search_files",
             Self::WriteFile { .. } => "write_file",
@@ -800,6 +916,7 @@ impl Action {
             Self::PressShortcut { .. } => "press_shortcut",
             Self::NavigateUrl { .. } => "navigate_url",
             Self::DownloadFile { .. } => "download_file",
+            Self::WatchBrowserDownload { .. } => "watch_browser_download",
             Self::UploadFile { .. } => "upload_file",
             Self::SendMessage { .. } => "send_message",
             Self::SubmitForm { .. } => "submit_form",
@@ -831,6 +948,7 @@ impl Action {
             | Self::ScrollBrowserPage { .. }
             | Self::BrowserTabControl { .. }
             | Self::DownloadFile { .. }
+            | Self::WatchBrowserDownload { .. }
             | Self::UploadFile { .. }
             | Self::SubmitForm { .. } => ExecutionDomain::Browser,
             Self::RunCommand { .. } => ExecutionDomain::Sandbox,
@@ -849,8 +967,10 @@ impl Action {
                 | Self::MoveFile { .. }
                 | Self::DeleteFile { .. }
                 | Self::CreateFolder { .. }
+                | Self::ComposeImagePdf { .. }
+                | Self::ExportPdfTables { .. }
                 | Self::ChangeSetting { .. }
-        )
+        ) || matches!(self, Self::OrganizeFolder { organization } if !organization.preview)
     }
 
     pub fn redacted_summary(&self) -> String {
@@ -879,6 +999,20 @@ impl Action {
             Self::OpenUserFolder { folder, .. } => {
                 format!("Open the {folder:?} folder in Finder")
             }
+            Self::OpenLocalItem { .. } => "Open the reviewed local item".into(),
+            Self::ShowPdfMatch { .. } => "Show the matching PDF passage".into(),
+            Self::ComposeImagePdf { .. } => "Combine the reviewed images into a PDF".into(),
+            Self::ExportPdfTables { .. } => "Export PDF tables to a workbook".into(),
+            Self::ReadDocuments { .. } => "Read the selected document set".into(),
+            Self::OrganizeFolder { organization } if organization.downloaded_rename.is_some() => {
+                if organization.preview { "Preview the download rename".into() } else { "Find and rename a Chrome download".into() }
+            },
+            Self::OrganizeFolder { organization } => if organization.preview {
+                "Preview folder organization".into()
+            } else {
+                "Organize files in one folder".into()
+            },
+            Self::WatchBrowserDownload { .. } => "Watch the reviewed Chrome download".into(),
             Self::OpenBrowserTab {
                 application,
                 url,

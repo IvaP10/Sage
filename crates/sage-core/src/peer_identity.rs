@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use sage_peer::{DeviceIdentity, PeerDispatchJournal, PeerId, PublicPeerIdentity};
+use sage_peer::{DeviceIdentity, PeerDispatchJournal, PeerId, PublicPeerIdentity, StoredPeerTrust};
 use zeroize::Zeroizing;
 
 use crate::{CoreError, CoreResult, secrets::SecretStore};
@@ -102,6 +102,10 @@ impl PeerIdentityVault {
         &self,
         peer_id: PeerId,
     ) -> CoreResult<Option<PublicPeerIdentity>> {
+        Ok(self.load_peer_trust(peer_id)?.map(|trust| trust.identity()))
+    }
+
+    pub(crate) fn load_peer_trust(&self, peer_id: PeerId) -> CoreResult<Option<StoredPeerTrust>> {
         let _guard = self
             .creation_lock
             .lock()
@@ -124,7 +128,11 @@ impl PeerIdentityVault {
                 "paired peer record does not match its account identity".into(),
             ));
         }
-        Ok(Some(identity))
+        let mut root = Zeroizing::new([0_u8; 32]);
+        root.copy_from_slice(&record.expose()[32..]);
+        Ok(Some(StoredPeerTrust::from_protected_storage(
+            identity, root,
+        )))
     }
 
     pub(crate) fn delete_peer_trust(&self, peer_id: PeerId) -> CoreResult<()> {

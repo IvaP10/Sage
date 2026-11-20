@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
         },
         results: Vec::new(),
         previous_calls: Vec::new(),
+        user_clarifications: Vec::new(),
         destination: None,
     };
     let context = if let Some(path) = context_json {

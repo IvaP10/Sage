@@ -94,19 +94,69 @@ impl ResourceResolver {
         Ok(())
     }
 
-    /// The authenticated native picker authorizes this exact selected file,
-    /// not a folder grant. Perform only metadata/policy checks here; the caller
-    /// pins a no-follow, nonblocking regular descriptor before reading bytes.
-    pub(crate) fn prepare_native_selected_read(&self, path: &Path) -> CoreResult<()> {
+    /// Only validate a regular sharing source. The caller separately checks
+    /// the exact picker selection or a read scope before reading any bytes.
+    pub(crate) fn validate_sharing_file(&self, path: &Path) -> CoreResult<()> {
         validate_file_path(path)?;
         let target = path.canonicalize()?;
         if !target.is_file() {
             return Err(CoreError::InvalidAction("Select an existing regular sharing file".into()));
         }
         if self.protected_roots.iter().any(|root| target.starts_with(root)) {
-            return Err(CoreError::PolicyDenied("Sage internal state and installed components cannot be shared through this file picker".into()));
+            return Err(CoreError::PolicyDenied("Sage internal state and installed components cannot be shared".into()));
         }
         Ok(())
+    }
+
+    /// Prepare a download destination, which can still be absent while
+    /// Chrome writes its intermediate file. Final symlinks never bind.
+    pub(crate) fn prepare_download_path(&self, path: &Path) -> CoreResult<PathBuf> {
+        self.prepare_file_observation_path(path, true)
+    }
+
+    pub(crate) fn prepare_pdf_path(&self, path: &Path) -> CoreResult<PathBuf> {
+        self.prepare_file_observation_path(path, false)
+    }
+
+    pub(crate) fn prepare_image_pdf_source(&self, path: &Path) -> CoreResult<PathBuf> {
+        self.prepare_file_observation_path(path, false)
+    }
+
+    pub(crate) fn prepare_image_pdf_destination(&self, path: &Path) -> CoreResult<PathBuf> {
+        let canonical = self.prepare_file_observation_path(path, true)?;
+        if crate::execution::files::PinnedPath::open(&canonical)?.exists() {
+            return Err(CoreError::PolicyDenied(
+                "Choose an unused destination for the new PDF".into(),
+            ));
+        }
+        Ok(canonical)
+    }
+
+    pub(crate) fn prepare_file_observation_path(&self, path: &Path, may_not_exist: bool) -> CoreResult<PathBuf> {
+        crate::local_item_open::validate_input(path, None)?;
+        if let Some(reason) = crate::policy::protected_path_reason(path) {
+            return Err(CoreError::PolicyDenied(reason));
+        }
+        let leaf = path.file_name().expect("validated filename");
+        let parent = path.parent().expect("validated absolute parent").canonicalize()?;
+        let candidate = parent.join(leaf);
+        let mut preparation = self.clone();
+        preparation.preview_only = true;
+        let canonical = preparation.resolve(&candidate, may_not_exist)?;
+        if canonical.as_os_str() != candidate.as_os_str()
+            || crate::policy::protected_path_reason(&canonical).is_some()
+        {
+            return Err(CoreError::PolicyDenied(
+                "Choose a direct, accessible local file path".into(),
+            ));
+        }
+        let pinned = crate::execution::files::PinnedPath::open(&canonical)?;
+        if pinned.is_directory() {
+            return Err(CoreError::InvalidAction(
+                "The requested path points to a folder".into(),
+            ));
+        }
+        Ok(canonical)
     }
 
     pub fn validate_scope_root(&self, root: &Path) -> CoreResult<PathBuf> {
@@ -129,6 +179,11 @@ impl ResourceResolver {
         Ok(root)
     }
 
+    pub(crate) fn allows_relocation_path(&self, path: &Path) -> bool {
+        crate::policy::protected_path_reason(path).is_none()
+            && !self.protected_roots.iter().any(|root| path.starts_with(root))
+    }
+
     pub fn resolve_proposal(&self, proposal: &ActionProposal) -> CoreResult<ActionProposal> {
         let mut resolved = proposal.clone();
         resolved.action = self.resolve_action(&proposal.action)?;
@@ -138,6 +193,11 @@ impl ResourceResolver {
     }
 
     fn resolve_action(&self, action: &Action) -> CoreResult<Action> {
+        if let Some((_, _, crate::companion_devices::CompanionContent::File { path })) = action.sharing_request() {
+            let mut resolved = action.clone();
+            *resolved.sharing_content_mut().expect("sharing action") = crate::companion_devices::CompanionContent::File { path: self.resolve(path, false)? };
+            return Ok(resolved);
+        }
         Ok(match action {
             Action::FetchPublic { url, max_bytes } => Action::FetchPublic {
                 url: crate::network::public_url(url)?.to_string(),
@@ -146,6 +206,13 @@ impl ResourceResolver {
             Action::ReadFile { path, max_bytes } => Action::ReadFile {
                 path: self.resolve(path, false)?,
                 max_bytes: *max_bytes,
+            },
+            Action::OpenLocalItem { path, application } => Action::OpenLocalItem {
+                path: {
+                    validate_file_path(path)?;
+                    self.validate_canonical_path(path.canonicalize()?, false)?
+                },
+                application: application.clone(),
             },
             Action::ListDirectory {
                 path,
@@ -156,14 +223,22 @@ impl ResourceResolver {
                 page_size: *page_size,
                 cursor: cursor.clone(),
             },
+            Action::OrganizeFolder { organization } => {
+                organization.validate()?;
+                let mut organization = organization.clone();
+                organization.root = self.validate_scope_root(&organization.root)?;
+                Action::OrganizeFolder { organization }
+            }
             Action::SearchFiles {
                 root,
                 query,
                 max_results,
+                filter,
             } => Action::SearchFiles {
                 root: self.resolve_path(root, false, true)?,
                 query: query.clone(),
                 max_results: *max_results,
+                filter: filter.clone(),
             },
             Action::WriteFile {
                 path,
@@ -324,6 +399,10 @@ impl ResourceResolver {
             )));
         };
 
+        self.validate_canonical_path(canonical, listing)
+    }
+
+    fn validate_canonical_path(&self, canonical: PathBuf, listing: bool) -> CoreResult<PathBuf> {
         if self
             .protected_roots
             .iter()
@@ -367,8 +446,19 @@ pub(crate) fn target_resource(action: &Action) -> String {
         Action::CreateSchedule { schedule } => format!("Background task: {}",schedule.name),
         Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => "sage:memories".into(),
         Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => "sage:devices".into(),
+        Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => "sage:companion-share".into(),
+        Action::WatchBrowserDownload { .. } => "chrome:downloads".into(),
+        Action::ShowPdfMatch { path, .. } => path.as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "current local PDF".into()),
+        Action::ComposeImagePdf { destination, .. } => destination.to_string_lossy().into_owned(),
+        Action::ExportPdfTables { destination, .. } => destination.as_ref()
+            .map_or_else(|| "PDF table workbook".into(), |path| path.to_string_lossy().into_owned()),
+        Action::ReadDocuments { .. } => "document set".into(),
+        Action::OrganizeFolder { organization } => organization.root.to_string_lossy().into_owned(),
         Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => "sage:models".into(),
         Action::SearchConversations { .. } => "sage:conversations".into(),
+        Action::OpenConversation { id, .. } => format!("sage:conversation-view:{id}"),
         Action::UpdateConversation { id, .. } => format!("sage:conversation:{id}"),
         Action::EditApplication { application, .. }
         | Action::ControlApplicationWindow { application, .. } => application
@@ -377,6 +467,7 @@ pub(crate) fn target_resource(action: &Action) -> String {
         Action::FetchPublic { url, .. } => url.clone(),
         Action::ReadFile { path, .. }
         | Action::ListDirectory { path, .. }
+        | Action::OpenLocalItem { path, .. }
         | Action::WriteFile { path, .. }
         | Action::DeleteFile { path }
         | Action::CreateFolder { path }

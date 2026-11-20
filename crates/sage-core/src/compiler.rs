@@ -31,10 +31,16 @@ pub struct ExecutorAvailability {
     pub native_text_entry: bool,
     pub native_editing: bool,
     pub native_window_control: bool,
+    pub local_item_opening: bool,
+    pub pdf_navigation: bool,
+    pub image_pdf: bool,
+    pub pdf_tables: bool,
     pub native_activation: bool,
     pub native_toggle: bool,
     pub browser_tab_opening: bool,
+    pub browser_download_watch: bool,
     pub native_inspection: bool,
+    pub conversation_navigation: bool,
     pub browser_dom: bool,
 }
 
@@ -46,10 +52,16 @@ impl Default for ExecutorAvailability {
             native_text_entry: false,
             native_editing: false,
             native_window_control: false,
+            local_item_opening: false,
+            pdf_navigation: false,
+            image_pdf: false,
+            pdf_tables: false,
             native_activation: false,
             native_toggle: false,
             browser_tab_opening: false,
+            browser_download_watch: false,
             native_inspection: false,
+            conversation_navigation: false,
             browser_dom: true,
         }
     }
@@ -68,6 +80,7 @@ impl ActionCompiler {
     ) -> CoreResult<()> {
         crate::plan_bindings::clear_materialized_content(&mut proposal)?;
         proposal.metadata.remove(crate::plan_bindings::RECIPE_KEY);
+        proposal.metadata.remove(crate::plan_bindings::PATH_RECIPE_KEY);
         self.compile(proposal, availability).map(|_| ())
     }
 
@@ -78,6 +91,11 @@ impl ActionCompiler {
     ) -> CoreResult<CompiledAction> {
         crate::plan_bindings::validate_materialized(&proposal)?;
         crate::features::validate_enabled(&proposal.action)?;
+        if matches!(proposal.action, Action::ReadDocuments { .. }) {
+            return Err(CoreError::InvalidAction(
+                "Resolve the document set into individual scoped reads before compilation".into(),
+            ));
+        }
         if matches!(proposal.action, Action::ControlApplicationWindow { .. })
             && !availability.native_window_control
         {
@@ -89,6 +107,26 @@ impl ActionCompiler {
         {
             return Err(CoreError::ExecutorUnavailable(
                 "The connected native client has not negotiated standard editing support".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::OpenLocalItem { .. }) && !availability.local_item_opening {
+            return Err(CoreError::ExecutorUnavailable(
+                "Opening a local item needs a compatible native client with Accessibility allowed".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::ShowPdfMatch { .. }) && !availability.pdf_navigation {
+            return Err(CoreError::ExecutorUnavailable(
+                "Connect a compatible Sage macOS client to show a PDF passage".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::ComposeImagePdf { .. }) && !availability.image_pdf {
+            return Err(CoreError::ExecutorUnavailable(
+                "The packaged Sage image and PDF worker is unavailable".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::ExportPdfTables { .. }) && !availability.pdf_tables {
+            return Err(CoreError::ExecutorUnavailable(
+                "PDF table export needs the packaged Sage document helpers".into(),
             ));
         }
         if matches!(
@@ -108,6 +146,9 @@ impl ActionCompiler {
             ));
         }
         let mut candidates = Vec::new();
+        if matches!(proposal.action, Action::OpenConversation { .. }) && !availability.conversation_navigation {
+            return Err(CoreError::ExecutorUnavailable("Conversation navigation requires a connected compatible Sage UI".into()));
+        }
         if matches!(proposal.action, Action::InspectApplication { .. })
             && !availability.native_inspection
         {
@@ -119,6 +160,13 @@ impl ActionCompiler {
             return Err(CoreError::ExecutorUnavailable(
                 "The Sage Chrome companion is not connected with new-tab support. No URL was sent."
                     .into(),
+            ));
+        }
+        if matches!(proposal.action, Action::WatchBrowserDownload { .. })
+            && !availability.browser_download_watch
+        {
+            return Err(CoreError::ExecutorUnavailable(
+                "Connect a compatible Sage Chrome companion and allow Downloads in its options".into(),
             ));
         }
         if matches!(proposal.action, Action::SetApplicationToggle { .. })
@@ -136,6 +184,10 @@ impl ActionCompiler {
             ));
         }
         match &proposal.action {
+            Action::OpenConversation { .. } => candidates.push(candidate(InteractionTier::StructuredIntegration, ExecutionDomain::Native, "exact native Sage conversation navigation")),
+            Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration, ExecutionDomain::Native, "reviewed device share"
+            )),
             Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => {
                 candidates.push(candidate(InteractionTier::StructuredIntegration, ExecutionDomain::Native, "reviewed scoped memory management"));
             }
@@ -208,6 +260,7 @@ impl ActionCompiler {
             Action::ReadFile { .. }
             | Action::ListDirectory { .. }
             | Action::SearchFiles { .. }
+            | Action::OrganizeFolder { .. }
             | Action::FetchPublic { .. }
             | Action::WriteFile { .. }
             | Action::CopyFile { .. }
@@ -238,6 +291,31 @@ impl ActionCompiler {
                     "signed Finder standard-folder opening",
                 ));
             }
+            Action::OpenLocalItem { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration,
+                ExecutionDomain::Native,
+                "signed application and local item with exact focused-window readback",
+            )),
+            Action::ShowPdfMatch { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration,
+                ExecutionDomain::Native,
+                "find an exact passage and verify it in the Sage PDF viewer",
+            )),
+            Action::ComposeImagePdf { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration,
+                ExecutionDomain::Native,
+                "assemble the ordered images and independently verify the PDF before publishing",
+            )),
+            Action::ExportPdfTables { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration,
+                ExecutionDomain::Native,
+                "inspect PDF table layout, read selectable or scanned cells and verify the workbook",
+            )),
+            Action::WatchBrowserDownload { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration,
+                ExecutionDomain::Browser,
+                "observe one reviewed Chrome download and verify its destination file",
+            )),
             Action::OpenBrowserTab { .. }
                 if availability.browser_tab_opening && availability.browser_dom =>
             {

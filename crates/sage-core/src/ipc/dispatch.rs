@@ -55,6 +55,13 @@ impl PeerIpcSession {
     }
 
     pub(super) fn owner_id(&self) -> Uuid {self.owner_id}
+    pub(super) fn companion_owner(&self) -> crate::companion_sessions::NativeCompanionOwner {
+        crate::companion_sessions::NativeCompanionOwner {
+            id: self.owner_id,
+            responses: self.responses.clone(),
+            connected: self.connected.clone(),
+        }
+    }
     pub(super) async fn retain_companion(&self, core:&Arc<SageCore>, paired:sage_peer::PairedPeerStream<tokio::net::TcpStream>) -> CoreResult<()> {
         if !self.companion_enabled.load(Ordering::Acquire) {return Ok(());}
         core.companion_sessions.attach(core,self.owner_id,paired,self.responses.clone(),self.connected.clone()).await?;
@@ -286,6 +293,10 @@ impl CommandDispatcher {
 
     pub(super) fn cancel_peer_operation(&self, id: Uuid) -> CoreResult<Option<Uuid>> {
         self.peer_session.cancel_operation(id)
+    }
+
+    pub(super) fn stop_companion_listener(&self, id: Uuid) -> CoreResult<()> {
+        self.core.companion_sessions.stop_listener(self.peer_session.owner_id, id)
     }
 
     pub fn enqueue(&self, command: wire::UiCommand) -> CoreResult<()> {

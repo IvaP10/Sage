@@ -29,6 +29,50 @@ pub enum ShareRoute {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompanionRecipient {
+    Default { device_kind: DeviceKind },
+    Saved { id: Uuid },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompanionContent {
+    File { path: std::path::PathBuf },
+    HttpsLink { url: String },
+    CurrentItem { source: ShareReferenceKind },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareReferenceKind {
+    Foreground,
+    File,
+    HttpsLink,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareMethod {
+    SavedRoute,
+    Companion,
+    Airdrop,
+}
+
+/// The exact live target and bytes presented in one sender approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionShareReview {
+    pub profile_id: Uuid,
+    pub name: String,
+    pub peer_id: String,
+    pub session_id: Uuid,
+    pub directory_revision: u64,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceProfile {
     pub id: Uuid,
@@ -105,6 +149,37 @@ impl DeviceDirectory {
         self.devices
             .iter()
             .find(|device| device.device_kind == kind && device.default_for_sharing)
+    }
+
+    pub(crate) fn resolve(&self, recipient: &CompanionRecipient) -> CoreResult<&DeviceProfile> {
+        match recipient {
+            CompanionRecipient::Default { device_kind } => self.default_for(*device_kind),
+            CompanionRecipient::Saved { id } => self.devices.iter().find(|device| device.id == *id),
+        }
+        .ok_or_else(|| {
+            CoreError::InvalidAction(match recipient {
+                CompanionRecipient::Default { .. } => {
+                    "Choose a saved device or set a sharing default for that device type".into()
+                }
+                CompanionRecipient::Saved { .. } => {
+                    "The selected device preference is unavailable".into()
+                }
+            })
+        })
+    }
+
+    pub(crate) fn resolve_companion(
+        &self,
+        recipient: &CompanionRecipient,
+    ) -> CoreResult<(&DeviceProfile, sage_peer::PeerId)> {
+        let device = self.resolve(recipient)?;
+        let ShareRoute::Companion { peer_id } = &device.route else {
+            return Err(CoreError::ExecutorUnavailable(
+                "This device uses AirDrop. Choose its recipient in the system AirDrop picker."
+                    .into(),
+            ));
+        };
+        Ok((device, parse_peer_id(peer_id)?))
     }
 
     pub(crate) fn validate(&self) -> CoreResult<()> {

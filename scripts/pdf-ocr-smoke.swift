@@ -10,9 +10,18 @@ import SageDocumentOCR
 
 @main
 struct PDFOCRSmoke {
-    static func main() throws {
+    static func main() {
+        do {
+            try run()
+        } catch {
+            FileHandle.standardError.write(Data("PDF smoke check failed: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+
+    private static func run() throws {
         guard (2...3).contains(CommandLine.arguments.count) else {
-            fatalError("Specify the worker executable and optional fixture output path")
+            throw SmokeError.missingWorker
         }
         let source = try scannedPDF(text: "SAGE OCR CHECK 42817")
         if CommandLine.arguments.count == 3 {
@@ -23,10 +32,13 @@ struct PDFOCRSmoke {
         let directMilliseconds = Int((ProcessInfo.processInfo.systemUptime - directStart) * 1_000)
         try verify(direct)
         let workerStart = ProcessInfo.processInfo.systemUptime
-        let throughWorker = try invokeWorker(at: URL(fileURLWithPath: CommandLine.arguments[1]), source: source)
+        let worker = URL(fileURLWithPath: CommandLine.arguments[1])
+        let throughWorker = try invokeWorker(at: worker, source: source)
         let workerMilliseconds = Int((ProcessInfo.processInfo.systemUptime - workerStart) * 1_000)
         try verify(throughWorker)
         print("Scanned PDF OCR passed: raster text recognized locally, page identity and normalized text regions verified through the worker protocol; direct=\(directMilliseconds)ms worker=\(workerMilliseconds)ms.")
+        try verifyTableLayout(at: worker)
+        print("PDF table layout passed: rotated selectable text, merged and borderless tables, and a rejected nonrectangular cell.")
     }
 
     private static func verify(_ result: PDFOCRResult) throws {
@@ -54,7 +66,11 @@ struct PDFOCRSmoke {
         append(UInt16(1), to: &request)
         append(UInt32(1), to: &request)
         request.append(source)
+        let reply = try exchange(at: url, request: request, nonce: nonce, responseMagic: "SAGEORR1")
+        return try JSONDecoder().decode(PDFOCRResult.self, from: reply)
+    }
 
+    private static func exchange(at url: URL, request: Data, nonce: Data, responseMagic: String) throws -> Data {
         let input = Pipe()
         let output = Pipe()
         let process = Process()
@@ -69,12 +85,100 @@ struct PDFOCRSmoke {
         process.waitUntilExit()
         guard process.terminationStatus == 0,
               response.count >= 45,
-              response.prefix(8) == Data("SAGEORR1".utf8),
+              response.prefix(8) == Data(responseMagic.utf8),
               response.subdata(in: 8..<40) == nonce,
               response[40] == 0 else { throw SmokeError.invalidWorkerResponse }
         let length = response[41..<45].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         guard Int(length) == response.count - 45 else { throw SmokeError.invalidWorkerResponse }
-        return try JSONDecoder().decode(PDFOCRResult.self, from: response.subdata(in: 45..<response.count))
+        return response.subdata(in: 45..<response.count)
+    }
+
+    private static func verifyTableLayout(at url: URL) throws {
+        for (irregular, borderless) in [(false, false), (true, false), (false, true)] {
+            let source = try tablePDF(irregular: irregular, borderless: borderless)
+            let nonce = Data((0..<32).map { UInt8($0) })
+            let digest = Data(SHA256.hash(data: source))
+            var request = Data("SAGETBL1".utf8)
+            request.append(nonce)
+            append(UInt32(source.count), to: &request)
+            request.append(digest)
+            request.append(source)
+            let reply = try exchange(at: url, request: request, nonce: nonce, responseMagic: "SAGETBR1")
+            guard let result = try JSONSerialization.jsonObject(with: reply) as? [String: Any],
+                  let pages = result["pages"] as? [[String: Any]], pages.count == 1,
+                  let page = pages.first,
+                  let tables = page["tables"] as? [[String: Any]] else { throw SmokeError.invalidTableResult }
+            if irregular {
+                guard page["status"] as? String == "needs_review", tables.isEmpty else {
+                    throw SmokeError.invalidTableResult
+                }
+            } else {
+                guard page["status"] as? String == "checked",
+                      tables.count == 1, let table = tables.first,
+                      table["method"] as? String == "text_layer",
+                      table["rows"] as? [[String]] == (borderless ? borderlessRows : mergedRows)
+                else { throw SmokeError.invalidTableResult }
+                if borderless {
+                    guard table["layout"] as? String == "borderless", table["merges"] == nil else {
+                        throw SmokeError.invalidTableResult
+                    }
+                } else {
+                    guard table["merges"] as? [[String: Int]] == [
+                        ["row_start": 0, "column_start": 0, "row_end": 0, "column_end": 1]
+                    ] else { throw SmokeError.invalidTableResult }
+                }
+            }
+        }
+    }
+
+    private static let mergedRows = [
+        ["Field Sites", "", "Status"], ["West", "Pine", "Ready"], ["East", "Maple", "Open"]
+    ]
+    private static let borderlessRows = [
+        ["Field Sites", "Species", "Count"], ["West Pond", "Pine", "0091"], ["East Basin", "Maple", "0084"]
+    ]
+
+    private static func tablePDF(irregular: Bool, borderless: Bool) throws -> Data {
+        let data = NSMutableData()
+        var media = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: &media, nil)
+        else { throw SmokeError.cannotRenderFixture }
+        context.beginPDFPage(nil)
+        let columns = [65.0, 225.0, 385.0, 545.0]
+        let rows = [657.0, 612.0, 567.0, 522.0]
+        if !borderless {
+            context.setStrokeColor(gray: 0, alpha: 1)
+            context.setLineWidth(1)
+            for (column, x) in columns.enumerated() {
+                context.move(to: CGPoint(x: x, y: rows[3]))
+                context.addLine(to: CGPoint(x: x, y: column == 1 ? rows[1] : rows[0]))
+            }
+            for (row, y) in rows.enumerated() {
+                context.move(to: CGPoint(x: irregular && row == 1 ? columns[1] : columns[0], y: y))
+                context.addLine(to: CGPoint(x: columns[3], y: y))
+            }
+            context.strokePath()
+        }
+        let font = CTFontCreateWithName("Helvetica" as CFString, 16, nil)
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+        ]
+        let table = borderless ? borderlessRows : mergedRows
+        for (row, values) in table.enumerated() {
+            for (column, value) in values.enumerated() where !value.isEmpty {
+                context.textPosition = CGPoint(x: columns[column] + 13, y: rows[row] - 28)
+                CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: value, attributes: attributes)), context)
+            }
+        }
+        context.endPDFPage()
+        context.closePDF()
+        guard let document = PDFDocument(data: data as Data), let page = document.page(at: 0)
+        else { throw SmokeError.cannotRenderFixture }
+        page.rotation = 90
+        guard let rotated = document.dataRepresentation() else { throw SmokeError.cannotRenderFixture }
+        return rotated
     }
 
     private static func append(_ value: UInt32, to data: inout Data) {
@@ -120,8 +224,10 @@ struct PDFOCRSmoke {
     }
 
     private enum SmokeError: Error {
+        case missingWorker
         case cannotRenderFixture
         case invalidOCRResult
         case invalidWorkerResponse
+        case invalidTableResult
     }
 }

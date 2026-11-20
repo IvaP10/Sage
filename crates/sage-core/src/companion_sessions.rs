@@ -8,12 +8,16 @@ use sage_companion::{
     CompanionInbox, InboxPolicy, SessionEvent, SessionHandle, SessionPhase, SharedInbox,
     TransferControl, TransferId, TransferOffer,
 };
-use sage_peer::{PairedPeerStream, PeerId, PublicPeerIdentity};
+use sage_peer::{
+    AuthenticatedPeerStream, PairedPeerStream, PeerId, PeerTrustVersion, PublicPeerIdentity,
+    StoredPeerTrust, reconnect_as_host,
+};
 use sage_protocol::sage::ipc::v2 as wire;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -21,14 +25,38 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, watch},
+};
 use uuid::Uuid;
 
 pub(crate) const FEATURE: &str = "companion_sessions_v1";
+pub(crate) const RECONNECT_FEATURE: &str = "companion_reconnect_v1";
+
+#[derive(Clone)]
+pub(crate) struct NativeCompanionOwner {
+    pub id: Uuid,
+    pub responses: mpsc::Sender<wire::frame::Payload>,
+    pub connected: Arc<AtomicBool>,
+}
+
+struct ListenerEntry {
+    owner: Uuid,
+    id: Uuid,
+    stop: watch::Sender<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct ListenerPermit {
+    id: Uuid,
+    generation: u64,
+}
 
 struct Entry {
     owner: Uuid,
     identity: PublicPeerIdentity,
+    trust: PeerTrustVersion,
     handle: SessionHandle,
 }
 #[derive(Clone)]
@@ -40,6 +68,7 @@ pub(crate) struct CompanionSessions {
     opening_control: Arc<Mutex<Option<TransferControl>>>,
     epoch: Arc<AtomicU64>,
     active_work: Arc<AtomicUsize>,
+    listener: Arc<Mutex<Option<ListenerEntry>>>,
 }
 
 struct NativeWork(Arc<AtomicUsize>);
@@ -73,6 +102,7 @@ impl CompanionSessions {
             opening_control: Arc::new(Mutex::new(None)),
             epoch: Arc::new(AtomicU64::new(0)),
             active_work: Arc::new(AtomicUsize::new(0)),
+            listener: Arc::new(Mutex::new(None)),
         }
     }
     fn begin_work(&self) -> CoreResult<NativeWork> {
@@ -84,6 +114,11 @@ impl CompanionSessions {
         Ok(NativeWork(self.active_work.clone()))
     }
     pub(crate) fn stop_all(&self) {
+        if let Ok(listener) = self.listener.lock()
+            && let Some(listener) = listener.as_ref()
+        {
+            listener.stop.send_replace(true);
+        }
         if let Ok(inbox) = self.inbox.lock()
             && let Some(inbox) = inbox.as_ref()
         {
@@ -101,6 +136,11 @@ impl CompanionSessions {
         }
     }
     pub(crate) fn stop_owner(&self, owner: Uuid) {
+        if let Ok(listener) = self.listener.lock()
+            && let Some(listener) = listener.as_ref().filter(|entry| entry.owner == owner)
+        {
+            listener.stop.send_replace(true);
+        }
         if let Ok(entries) = self.entries.lock() {
             for entry in entries.values().filter(|entry| entry.owner == owner) {
                 entry.handle.disconnect();
@@ -117,6 +157,26 @@ impl CompanionSessions {
                 entry.handle.disconnect();
             }
         }
+    }
+
+    pub(crate) fn ready_share_session(
+        &self,
+        peer: PeerId,
+    ) -> CoreResult<(Uuid, SessionHandle, PeerTrustVersion)> {
+        let entries = self.entries.lock().map_err(|_| unavailable())?;
+        let (id, entry) = entries
+            .iter()
+            .find(|(_, entry)| {
+                entry.identity.peer_id() == peer
+                    && entry.handle.phase() == SessionPhase::Ready
+                    && !entry.handle.stop_handle().stop_requested()
+            })
+            .ok_or_else(|| {
+                CoreError::ExecutorUnavailable(
+                    "Connect the selected paired device before sharing".into(),
+                )
+            })?;
+        Ok((*id, entry.handle.clone(), entry.trust))
     }
     pub(crate) fn signal_control(&self, owner: Uuid, bytes: &[u8]) -> CoreResult<bool> {
         if bytes.is_empty() || bytes.len() > 16 * 1024 {
@@ -233,24 +293,72 @@ impl CompanionSessions {
         responses: mpsc::Sender<wire::frame::Payload>,
         connected: Arc<AtomicBool>,
     ) -> CoreResult<Uuid> {
+        let owner = NativeCompanionOwner {
+            id: owner,
+            responses,
+            connected,
+        };
+        let version = StoredPeerTrust::from_protected_storage(
+            paired.outcome.trusted_peer,
+            paired.outcome.trust_material.copy_for_key_store(),
+        )
+        .version();
+        self.attach_authenticated(core, owner, paired.into(), version, None)
+            .await
+    }
+
+    async fn attach_authenticated(
+        &self,
+        core: &Arc<SageCore>,
+        owner: NativeCompanionOwner,
+        authenticated: AuthenticatedPeerStream<TcpStream>,
+        version: PeerTrustVersion,
+        listener: Option<ListenerPermit>,
+    ) -> CoreResult<Uuid> {
         let _work = self.begin_work()?;
-        let generation = core.companion_generation();
+        let generation = listener.map_or_else(
+            || core.companion_generation(),
+            |listener| listener.generation,
+        );
         let epoch = self.epoch.load(Ordering::Acquire);
         core.check_companion_admission(generation)?;
-        let identity = paired.outcome.trusted_peer;
+        let identity = authenticated.peer;
         if core.paired_peer_identity(identity.peer_id()).await? != Some(identity) {
             return Err(CoreError::AuthenticationFailed);
         }
         core.unlock_storage().await?;
         let inbox = self
-            .shared_inbox(core, generation, paired.outcome.local_peer_id)
+            .shared_inbox(core, generation, authenticated.local)
             .await?;
         let (handle, mut events) = {
+            // Keep trust current through registration. Forget acquires this
+            // fence before deleting trust and stopping the registered peer.
+            let _trust_fence = core.peer_trust_changes.lock().await;
+            if !core
+                .paired_peer_trust(identity.peer_id())
+                .await?
+                .is_some_and(|trust| trust.identity() == identity && trust.version() == version)
+            {
+                return Err(CoreError::AuthenticationFailed);
+            }
+            let _listener_fence = if let Some(listener) = listener {
+                let fence = self.listener.lock().map_err(|_| unavailable())?;
+                if !fence.as_ref().is_some_and(|entry| {
+                    entry.owner == owner.id && entry.id == listener.id && !*entry.stop.borrow()
+                }) {
+                    return Err(CoreError::Cancelled);
+                }
+                Some(fence)
+            } else {
+                None
+            };
             let mut entries = self.entries.lock().map_err(|_| unavailable())?;
             // Stop increments its generation before taking this same registry
             // lock. A late pair cannot escape a concurrent global Stop.
             core.check_companion_admission(generation)?;
-            if !connected.load(Ordering::Acquire) || self.epoch.load(Ordering::Acquire) != epoch {
+            if !owner.connected.load(Ordering::Acquire)
+                || self.epoch.load(Ordering::Acquire) != epoch
+            {
                 return Err(CoreError::Cancelled);
             }
             if entries.len() >= 4
@@ -263,13 +371,14 @@ impl CompanionSessions {
                 ));
             }
             let (handle, events) =
-                sage_companion::spawn_session(paired, inbox).map_err(companion_error)?;
+                sage_companion::spawn_session(authenticated, inbox).map_err(companion_error)?;
             let id = uuid(handle.id());
             entries.insert(
                 id,
                 Entry {
-                    owner,
+                    owner: owner.id,
                     identity,
+                    trust: version,
                     handle: handle.clone(),
                 },
             );
@@ -277,6 +386,7 @@ impl CompanionSessions {
         };
         let id = uuid(handle.id());
         let sessions = self.clone();
+        let responses = owner.responses;
         let announced=responses.try_send(wire::frame::Payload::CoreEvent(response_event(String::new(),json!({"phase":"attached","session_id":id,"peer_id":hex(identity.peer_id().as_bytes())})))).is_ok();
         if !announced {
             handle.disconnect();
@@ -312,6 +422,147 @@ impl CompanionSessions {
             Err(CoreError::Busy(
                 "Native companion event queue is full; connection is closing".into(),
             ))
+        }
+    }
+
+    pub(crate) async fn start_listener(
+        &self,
+        core: &Arc<SageCore>,
+        owner: NativeCompanionOwner,
+        request_id: String,
+        interface: Option<Ipv4Addr>,
+    ) -> CoreResult<()> {
+        let work = self.begin_work()?;
+        let generation = core.companion_generation();
+        core.check_companion_admission(generation)?;
+        let address = match interface {
+            Some(address) => address,
+            None => crate::peer_discovery::select_lan_interface()?,
+        };
+        if !(address.is_private() || address.is_link_local()) {
+            return Err(CoreError::PermissionRequired(
+                "Companion availability requires a private IPv4 address".into(),
+            ));
+        }
+        let identity = core.local_peer_identity().await?;
+        let socket = TcpListener::bind((address, 0)).await?;
+        let bound = socket.local_addr()?;
+        let id = Uuid::new_v4();
+        let (stop, cancellation) = watch::channel(false);
+        {
+            let mut listener = self.listener.lock().map_err(|_| unavailable())?;
+            core.check_companion_admission(generation)?;
+            if !owner.connected.load(Ordering::Acquire) {
+                return Err(CoreError::Cancelled);
+            }
+            if listener.is_some() {
+                return Err(CoreError::Busy(
+                    "Companion availability is already active or stopping".into(),
+                ));
+            }
+            let event = response_event(
+                request_id,
+                json!({
+                    "phase": "listener_started",
+                    "listener_id": id,
+                    "peer_id": hex(identity.peer_id().as_bytes()),
+                    "service_name": sage_companion::companion_service_name(identity.peer_id()),
+                    "service_type": sage_companion::BONJOUR_SERVICE_TYPE,
+                    "ipv4": address,
+                    "port": bound.port()
+                }),
+            );
+            owner
+                .responses
+                .try_send(wire::frame::Payload::CoreEvent(event))
+                .map_err(|_| CoreError::Busy("Native companion event queue is full".into()))?;
+            *listener = Some(ListenerEntry {
+                owner: owner.id,
+                id,
+                stop,
+            });
+        }
+        let core = core.clone();
+        let sessions = self.clone();
+        tokio::spawn(async move {
+            let _work = work;
+            let permit = ListenerPermit { id, generation };
+            let closed = sessions
+                .serve_listener(&core, &owner, permit, &identity, &socket, cancellation)
+                .await;
+            drop(socket);
+            if let Ok(mut listener) = sessions.listener.lock()
+                && listener.as_ref().is_some_and(|entry| entry.id == id)
+            {
+                listener.take();
+            }
+            let detail = closed.err().map(|error| error.to_string());
+            let event = response_event(
+                String::new(),
+                json!({
+                    "phase": "listener_stopped",
+                    "listener_id": id,
+                    "detail": detail,
+                }),
+            );
+            let _ = owner
+                .responses
+                .try_send(wire::frame::Payload::CoreEvent(event));
+        });
+        Ok(())
+    }
+
+    pub(crate) fn stop_listener(&self, owner: Uuid, id: Uuid) -> CoreResult<()> {
+        let listener = self.listener.lock().map_err(|_| unavailable())?;
+        let entry = listener
+            .as_ref()
+            .filter(|entry| entry.owner == owner && entry.id == id)
+            .ok_or_else(|| CoreError::InvalidAction("This companion listener has closed".into()))?;
+        entry.stop.send_replace(true);
+        Ok(())
+    }
+
+    async fn serve_listener(
+        &self,
+        core: &Arc<SageCore>,
+        owner: &NativeCompanionOwner,
+        permit: ListenerPermit,
+        identity: &sage_peer::DeviceIdentity,
+        socket: &TcpListener,
+        mut cancellation: watch::Receiver<bool>,
+    ) -> CoreResult<()> {
+        // A single bounded handshake runs at a time. Unknown peers cannot
+        // allocate sessions or occupy the listener beyond the I/O deadline.
+        loop {
+            let (stream, remote) = tokio::select! {
+                biased;
+                _ = cancellation.changed() => return Ok(()),
+                accepted = socket.accept() => accepted?,
+            };
+            if !matches!(remote, SocketAddr::V4(remote)
+                if remote.ip().is_private() || remote.ip().is_link_local())
+            {
+                continue;
+            }
+            let handshake = reconnect_as_host(
+                stream,
+                identity,
+                |peer| async move { core.paired_peer_trust(peer).await.ok().flatten() },
+                Duration::from_secs(5),
+            );
+            let result = tokio::select! {
+                biased;
+                _ = cancellation.changed() => return Ok(()),
+                result = handshake => result,
+            };
+            let Ok(reconnected) = result else {
+                continue;
+            };
+            tokio::select! {
+                biased;
+                _ = cancellation.changed() => return Ok(()),
+                _ = self.attach_authenticated(core, owner.clone(), reconnected.authenticated, reconnected.verified_trust, Some(permit)) => {}
+            }
         }
     }
 
@@ -487,7 +738,7 @@ impl CompanionSessions {
             };
         }
         let session_id = command.session_id().ok_or_else(unavailable)?;
-        let (identity, handle) = {
+        let (identity, version, handle) = {
             let entries = self.entries.lock().map_err(|_| unavailable())?;
             let entry = entries
                 .get(&session_id)
@@ -497,13 +748,17 @@ impl CompanionSessions {
                         "This companion session does not belong to this native connection".into(),
                     )
                 })?;
-            (entry.identity, entry.handle.clone())
+            (entry.identity, entry.trust, entry.handle.clone())
         };
         if matches!(command, NativeCommand::Disconnect { .. }) {
             handle.disconnect();
             return Ok(json!({"phase":"disconnect_requested", "session_id":session_id}));
         }
-        if core.paired_peer_identity(identity.peer_id()).await? != Some(identity) {
+        if !core
+            .paired_peer_trust(identity.peer_id())
+            .await?
+            .is_some_and(|trust| trust.identity() == identity && trust.version() == version)
+        {
             handle.disconnect();
             return Err(CoreError::AuthenticationFailed);
         }
@@ -521,7 +776,9 @@ impl CompanionSessions {
                         CoreError::InvalidAction("Select a sharing file with a valid name".into())
                     })?
                     .to_owned();
-                let file = core.native_companion_file(path).await?;
+                let file = core
+                    .native_companion_file(path, handle.stop_handle())
+                    .await?;
                 core.check_companion_admission(generation)?;
                 handle
                     .prepare_file(transfer_id(request_id)?, file, name)
@@ -719,7 +976,7 @@ fn transfer_id(id: Uuid) -> CoreResult<TransferId> {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-fn digest(value: &str) -> CoreResult<[u8; 32]> {
+pub(crate) fn digest(value: &str) -> CoreResult<[u8; 32]> {
     if !crate::features::valid_lower_hex_digest(value) {
         return Err(CoreError::Protocol(
             "Use the exact current companion review digest".into(),
@@ -804,6 +1061,516 @@ mod tests {
                 &serde_json::to_vec(&value).unwrap(),
             )
             .await
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ShareProvider(Mutex<Option<crate::domain::Action>>);
+
+    #[cfg(target_os = "macos")]
+    #[async_trait::async_trait]
+    impl crate::model::ModelProvider for ShareProvider {
+        fn descriptor(&self) -> crate::model::ProviderDescriptor {
+            crate::model::ModelProvider::descriptor(&UnconfiguredModelProvider)
+        }
+        async fn create_plan(
+            &self,
+            _: crate::model::PlanningContext,
+        ) -> CoreResult<crate::domain::ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(
+            &self,
+            _: crate::model::ReplanContext,
+        ) -> CoreResult<crate::domain::ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(
+            &self,
+            context: crate::model::TurnContext,
+        ) -> CoreResult<crate::model::ModelTurn> {
+            use crate::domain::{
+                ActionGraph, ActionNode, ActionProposal, ExpectedOutcome, Provenance,
+            };
+            use crate::model::ModelTurn;
+            if !context.results.is_empty() {
+                return Ok(ModelTurn::Answer("The companion transfer finished.".into()));
+            }
+            let action = self
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| CoreError::Model("No share fixture remains".into()))?;
+            Ok(ModelTurn::Actions(ActionGraph {
+                goal: "Share one selected item".into(),
+                nodes: vec![ActionNode {
+                    proposal: ActionProposal {
+                        id: Uuid::new_v4(),
+                        task_id: context.planning.task_id,
+                        action,
+                        expected_outcome: ExpectedOutcome::UserAnswered,
+                        target_resource: "untrusted fixture hint".into(),
+                        provenance: Provenance::model(Vec::new()),
+                        metadata: Default::default(),
+                    },
+                    depends_on: Default::default(),
+                }],
+            }))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn settle_task(core: &Arc<SageCore>, task_id: Uuid) -> crate::domain::Task {
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let task = core.get_task(task_id).await.unwrap();
+                if !task.status.is_active() {
+                    return task;
+                }
+                assert!(
+                    task.completed_count() == 0
+                        || !matches!(
+                            task.status,
+                            crate::domain::TaskStatus::WaitingForApproval
+                                | crate::domain::TaskStatus::WaitingForUser
+                        ),
+                    "The single-item request produced another review or question after delivery"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn conversational_sharing_binds_the_default_exact_bytes_and_authenticated_receipt() {
+        let provider = Arc::new(ShareProvider(Mutex::new(None)));
+        exercise_conversation_sharing(
+            provider.clone(),
+            Some(&provider),
+            &[
+                "no_default",
+                "no_scope",
+                "link",
+                "file",
+                "changed_file",
+                "changed_default",
+                "decline",
+                "stop",
+            ],
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn current_item_sharing_binds_the_initial_document_and_requires_scope() {
+        let provider = Arc::new(ShareProvider(Mutex::new(None)));
+        exercise_conversation_sharing(
+            provider.clone(),
+            Some(&provider),
+            &[
+                "current_link",
+                "current_file",
+                "current_no_scope",
+                "current_changed",
+                "current_unrequested",
+            ],
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires the selected 2B model serving on local Ollama"]
+    async fn local_2b_can_deliver_a_reviewed_companion_link() {
+        exercise_conversation_sharing(local_companion_provider(), None, &["link"]).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires the selected 2B model serving on local Ollama"]
+    async fn local_2b_can_share_the_current_item() {
+        exercise_conversation_sharing(local_companion_provider(), None, &["current_link"]).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn local_companion_provider() -> Arc<dyn crate::model::ModelProvider> {
+        let model = std::env::var("SAGE_COMPANION_TEST_MODEL").unwrap();
+        assert_eq!(model, "qwen3.5:2b-q4_K_M");
+        let provider = crate::openai_provider::OpenAIResponsesProvider::configured(
+            crate::secrets::SecretBytes::new(Vec::new()),
+            model,
+            "http://127.0.0.1:11434/api/chat",
+        )
+        .unwrap();
+        Arc::new(provider)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exercise_conversation_sharing(
+        provider: Arc<dyn crate::model::ModelProvider>,
+        scripted: Option<&ShareProvider>,
+        scenarios: &[&str],
+    ) {
+        use crate::companion_devices::{
+            CompanionContent, CompanionRecipient, DeviceKind, DeviceProfileInput, ShareMethod,
+            ShareReferenceKind, ShareRoute,
+        };
+        use crate::contracts::{Effect, ResourceScope, Verdict};
+        use crate::{
+            domain::{Action, TaskStatus},
+            engine::ApprovalResolution,
+            events::CoreEventKind,
+        };
+
+        let data_a = tempfile::tempdir().unwrap();
+        let data_b = tempfile::tempdir().unwrap();
+        let selected = tempfile::tempdir().unwrap();
+        let fixture = selected.path().join("Share fixture.txt");
+        let original = b"Harmless Sage paired task fixture.".repeat(3500);
+        std::fs::write(&fixture, &original).unwrap();
+        let a = SageCore::new(CoreConfig::for_test(data_a.path()), provider).unwrap();
+        let b = SageCore::new(
+            CoreConfig::for_test(data_b.path()),
+            Arc::new(UnconfiguredModelProvider),
+        )
+        .unwrap();
+        let reference = Arc::new(Mutex::new(serde_json::Value::Null));
+        let observations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let native_worker = if scenarios
+            .iter()
+            .any(|scenario| scenario.starts_with("current_"))
+        {
+            let session = Uuid::new_v4().to_string();
+            let (requests, mut receiver) = mpsc::channel(4);
+            a.adapters
+                .register(
+                    "native",
+                    &session,
+                    wire::ClientKind::Macos as i32,
+                    crate::execution::bridge::AdapterEndpoint {
+                        requests,
+                        cancellations: None,
+                        terminate: tokio::sync::watch::channel(false).0,
+                    },
+                    &[crate::share_reference::FEATURE.into()],
+                )
+                .await
+                .unwrap();
+            let adapter = a.adapters.clone();
+            let reference = reference.clone();
+            let observations = observations.clone();
+            Some(tokio::spawn(async move {
+                while let Some(request) = receiver.recv().await {
+                    let payload: serde_json::Value = serde_json::from_str(&request.json).unwrap();
+                    assert_eq!(request.operation, crate::share_reference::OPERATION);
+                    assert!(request.grant.is_none() && request.application_target.is_none());
+                    assert!(matches!(
+                        payload["source"].as_str(),
+                        Some("foreground" | "file" | "https_link")
+                    ));
+                    assert_eq!(payload.as_object().unwrap().len(), 1);
+                    observations.fetch_add(1, Ordering::SeqCst);
+                    let json = reference.lock().unwrap().to_string();
+                    adapter
+                        .complete(
+                            &session,
+                            wire::AdapterResult {
+                                request_id: request.request_id,
+                                success: true,
+                                json,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+            }))
+        } else {
+            None
+        };
+        let (ap, bp) = paired(&a, &b).await;
+        let peer = hex(ap.outcome.trusted_peer.peer_id().as_bytes());
+        let owner_a = Uuid::new_v4();
+        let owner_b = Uuid::new_v4();
+        let (at, mut ae) = mpsc::channel(64);
+        let (bt, mut be) = mpsc::channel(64);
+        let aid = a
+            .companion_sessions
+            .attach(&a, owner_a, ap, at, Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap();
+        let bid = b
+            .companion_sessions
+            .attach(&b, owner_b, bp, bt, Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap();
+        state(&mut ae, "ready").await;
+        state(&mut be, "ready").await;
+
+        let mut profile = DeviceProfileInput {
+            id: None,
+            name: "Pocket recipient fixture".into(),
+            device_kind: DeviceKind::Iphone,
+            route: ShareRoute::Companion {
+                peer_id: peer.clone(),
+            },
+            default_for_sharing: !scenarios.contains(&"no_default"),
+        };
+        let save = |revision, profile| wire::DeviceDirectoryCommand {
+            operation: Some(wire::device_directory_command::Operation::Save(
+                wire::SaveDeviceProfile {
+                    expected_revision: revision,
+                    profile_json: serde_json::to_vec(&profile).unwrap(),
+                },
+            )),
+        };
+        let mut directory = a
+            .device_directory_command(save(0, profile.clone()))
+            .await
+            .unwrap();
+        profile.id = Some(directory.devices[0].id);
+        let link = "https://example.com/reviewed-companion-task";
+        let recipient = CompanionRecipient::Default {
+            device_kind: DeviceKind::Iphone,
+        };
+        let scopes = vec![ResourceScope {
+            root: selected.path().canonicalize().unwrap(),
+            effects: [Effect::Read].into(),
+        }];
+
+        for &scenario in scenarios {
+            let using_current = scenario.starts_with("current_");
+            let is_file = matches!(
+                scenario,
+                "no_scope" | "file" | "changed_file" | "current_file" | "current_no_scope"
+            );
+            let observations_before = observations.load(Ordering::SeqCst);
+            if scenario == "no_scope" || scenario == "decline" {
+                profile.default_for_sharing = true;
+                directory = a
+                    .device_directory_command(save(directory.revision, profile.clone()))
+                    .await
+                    .unwrap();
+            }
+            let content = if is_file {
+                CompanionContent::File {
+                    path: fixture.clone(),
+                }
+            } else {
+                CompanionContent::HttpsLink { url: link.into() }
+            };
+            let content = if using_current {
+                *reference.lock().unwrap() = json!({"application_id":"com.example.share-fixture",
+                    "process_id":23456,"content":content});
+                CompanionContent::CurrentItem {
+                    source: ShareReferenceKind::Foreground,
+                }
+            } else {
+                content
+            };
+            let action = if matches!(scenario, "link" | "current_link") {
+                Action::ShareWithDevice {
+                    method: ShareMethod::SavedRoute,
+                    recipient: Some(recipient.clone()),
+                    content,
+                }
+            } else {
+                Action::ShareWithCompanion {
+                    recipient: recipient.clone(),
+                    content,
+                }
+            };
+            if let Some(scripted) = scripted {
+                *scripted.0.lock().unwrap() = Some(action);
+            }
+            let mut events = a.events().subscribe();
+            let task = a.submit_scoped(
+                if scenario == "current_unrequested" { "Share the supplied link with my iPhone".into() }
+                else if using_current { "Share this to my iPhone.".into() }
+                else if scripted.is_some() { "Share the requested item with my iPhone".into() }
+                else { format!("Share {link} with my iPhone using Sage Companion. Use my saved iPhone default.") },
+                None, false, None,
+                if matches!(scenario, "no_scope" | "current_no_scope") { Vec::new() } else { scopes.clone() },
+            ).await.unwrap();
+            if matches!(
+                scenario,
+                "no_default" | "no_scope" | "current_no_scope" | "current_unrequested"
+            ) {
+                let ended = settle_task(&a, task).await;
+                assert_ne!(ended.status, TaskStatus::Succeeded);
+                assert_eq!(ended.completed_count(), 0);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), be.recv())
+                        .await
+                        .is_err()
+                );
+                if scenario == "current_unrequested" {
+                    assert_eq!(observations.load(Ordering::SeqCst), observations_before);
+                }
+                continue;
+            }
+            let approval_wait = if scripted.is_some() { 5 } else { 120 };
+            let (approval_id, action_id, digest, explanation) =
+                tokio::time::timeout(Duration::from_secs(approval_wait), async {
+                    loop {
+                        if let CoreEventKind::ApprovalRequested {
+                            approval_id,
+                            action_id,
+                            digest,
+                            explanation,
+                            ..
+                        } = events.recv().await.unwrap().kind
+                        {
+                            break (approval_id, action_id, digest, explanation);
+                        }
+                        let current = a.get_task(task).await.unwrap();
+                        assert!(
+                            current.status.is_active()
+                                && current.status != TaskStatus::WaitingForUser,
+                            "Share planning did not reach the expected review: {:?}, {:?}, {:?}",
+                            current.status,
+                            current.final_outcome,
+                            current
+                                .actions
+                                .values()
+                                .map(|action| (&action.proposal.action, &action.error))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                })
+                .await
+                .unwrap();
+            let content_bytes = if is_file {
+                original.as_slice()
+            } else {
+                link.as_bytes()
+            };
+            use sha2::{Digest, Sha256};
+            let wanted_sha = format!("{:x}", Sha256::digest(content_bytes));
+            assert!(explanation.contains(&peer) && explanation.contains(&wanted_sha));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), be.recv())
+                    .await
+                    .is_err()
+            );
+            if scenario == "changed_file" {
+                std::fs::write(&fixture, vec![b'x'; original.len()]).unwrap();
+            }
+            if scenario == "changed_default" {
+                profile.default_for_sharing = false;
+                directory = a
+                    .device_directory_command(save(directory.revision, profile.clone()))
+                    .await
+                    .unwrap();
+            }
+            if scenario == "current_changed" {
+                reference.lock().unwrap()["content"]["url"] =
+                    json!("https://example.com/new-foreground-item");
+            }
+            a.resolve_approval(
+                approval_id,
+                task,
+                action_id,
+                &digest,
+                ApprovalResolution::Approved {
+                    native_authentication_satisfied: false,
+                },
+            )
+            .await
+            .unwrap();
+            if matches!(
+                scenario,
+                "changed_file" | "changed_default" | "current_changed"
+            ) {
+                assert_ne!(settle_task(&a, task).await.status, TaskStatus::Succeeded);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), be.recv())
+                        .await
+                        .is_err()
+                );
+                continue;
+            }
+            let incoming = state(&mut be, "incoming_review").await;
+            let offer = &incoming["offer"];
+            assert_eq!(offer["sha256"], wanted_sha);
+            assert_eq!(offer["bytes"], content_bytes.len());
+            assert!(a.get_task(task).await.unwrap().status.is_active());
+            if scenario == "stop" {
+                a.control_task(task, TaskStatus::Cancelled).await.unwrap();
+                assert_ne!(settle_task(&a, task).await.status, TaskStatus::Succeeded);
+                let page = command(&b, owner_b, json!({"operation":"list_received"}))
+                    .await
+                    .unwrap();
+                assert_eq!(page["total_items"], 2);
+                break;
+            }
+            // A separate sharing-window command cannot cancel the chat-owned transfer.
+            command(
+                &a,
+                owner_a,
+                json!({"operation":"cancel","session_id":aid,"transfer_id":offer["id"]}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                state(&mut ae, "command_failed").await["session_id"],
+                json!(aid)
+            );
+            command(&b, owner_b, json!({"operation":"review_receive","session_id":bid,
+                "transfer_id":offer["id"],"review_digest":offer["review_digest"],"approved":scenario!="decline"})).await.unwrap();
+            if scenario == "decline" {
+                state(&mut be, "rejected").await;
+                assert_ne!(settle_task(&a, task).await.status, TaskStatus::Succeeded);
+                continue;
+            }
+            assert_eq!(state(&mut be, "received_verified").await["offer"], *offer);
+            if !is_file {
+                let stored = command(
+                    &b,
+                    owner_b,
+                    json!({"operation":"read_link",
+                    "transfer_id":offer["id"],"sha256":offer["sha256"],"bytes":offer["bytes"]}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stored["link"], link);
+            }
+            let ended = settle_task(&a, task).await;
+            let result = ended
+                .tool_results
+                .iter()
+                .find(|result| {
+                    matches!(
+                        result.tool.as_str(),
+                        "share_with_companion" | "share_with_device"
+                    )
+                })
+                .unwrap();
+            assert_eq!(result.verdict, Verdict::Confirmed);
+            assert_eq!(result.output["transfer_id"], offer["id"]);
+            assert_eq!(result.output["sha256"], wanted_sha);
+            assert_eq!(result.output["receiver_reported_stored"], true);
+            assert_eq!(ended.actions.len(), 1);
+            assert_eq!(ended.completed_count(), 1);
+            if using_current {
+                // Initial observation, pre-review check, and both dispatch fences.
+                assert!(observations.load(Ordering::SeqCst) >= observations_before + 4);
+            }
+            assert_eq!(
+                ended.status,
+                TaskStatus::Succeeded,
+                "{:?}",
+                ended.final_outcome
+            );
+        }
+        if let Some(worker) = native_worker {
+            worker.abort();
+            let _ = worker.await;
+        }
     }
 
     #[tokio::test]

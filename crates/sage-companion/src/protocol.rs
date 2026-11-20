@@ -580,7 +580,7 @@ pub(crate) fn valid_display_name(name: &str) -> bool {
             .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
 }
 
-pub(crate) fn validate_https_link(bytes: &[u8]) -> CompanionResult<()> {
+pub fn validate_https_link(bytes: &[u8]) -> CompanionResult<()> {
     if bytes.is_empty() || bytes.len() > MAX_LINK_BYTES {
         return Err(CompanionError::InvalidMessage);
     }

@@ -3,13 +3,21 @@ import SwiftUI
 struct CompanionSharingView: View {
     @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
-    @State private var selectedSession = ""
+    @State private var explicitSession: String?
     @State private var link = ""
     @State private var showReceived = false
     @State private var purgeCandidate: SageCompanionReceivedItem?
 
     private var sharing: SageCompanionSharingState { model.companionSharing }
-    private var selected: SageCompanionSession? { sharing.sessions[selectedSession] }
+    private var selected: SageCompanionSession? {
+        if let explicitSession {
+            return sharing.liveSessions.first { $0.id == explicitSession }
+        }
+        let defaults = model.deviceDirectory?.devices.filter(\.defaultForSharing) ?? []
+        guard defaults.count == 1, let device = defaults.first,
+              device.route.kind == "companion", let peerID = device.route.peerID else { return nil }
+        return sharing.liveSessions.first { $0.peerID == peerID }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -23,6 +31,16 @@ struct CompanionSharingView: View {
                     if showReceived { model.loadReceivedCompanionInbox() }
                 }.disabled(!model.companionSharingAvailable || sharing.inboxBusy)
             }
+            if model.companionReconnectAvailable {
+                HStack {
+                    Button(model.companionAvailability.enabled ? "Stop accepting connections" : "Allow paired connections",
+                           action: model.toggleCompanionAvailability)
+                    if !model.companionAvailability.status.isEmpty {
+                        Text(model.companionAvailability.status).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.callout)
+            }
             Picker("Sharing view", selection: $showReceived) {
                 Text("Transfers").tag(false)
                 Text("Received items").tag(true)
@@ -34,7 +52,7 @@ struct CompanionSharingView: View {
                 ContentUnavailableView("No paired connection", systemImage: "antenna.radiowaves.left.and.right.slash",
                     description: Text("Pair and compare the code on both Sage devices to connect. Your saved device defaults are kept separately."))
             } else {
-                Picker("Device", selection: $selectedSession) {
+                Picker("Device", selection: Binding(get: { selected?.id ?? "" }, set: { explicitSession = $0 })) {
                     Text("Choose a connected device").tag("")
                     ForEach(sharing.liveSessions) { session in Text(deviceName(session.peerID)).tag(session.id) }
                 }
@@ -75,8 +93,6 @@ struct CompanionSharingView: View {
         .frame(minWidth: 600, minHeight: 460)
         .preferredColorScheme(.dark)
         .disabled(model.terminatingForQuit)
-        .onChange(of: sharing.liveSessions.map(\.id), initial: true) { _, _ in selectDefault() }
-        .onChange(of: model.deviceDirectory?.revision) { _, _ in if selectedSession.isEmpty { selectDefault() } }
         .onChange(of: showReceived) { _, showing in if showing && !sharing.inbox.loaded { model.loadReceivedCompanionInbox() } }
         .onChange(of: model.companionSharingAvailable, initial: true) { _, available in if available && showReceived { model.loadReceivedCompanionInbox() } }
         .alert(item: $purgeCandidate) { item in
@@ -214,11 +230,5 @@ struct CompanionSharingView: View {
     private func deviceName(_ peerID: String) -> String {
         model.deviceDirectory?.devices.first(where: { $0.route.kind == "companion" && $0.route.peerID == peerID })?.name
             ?? "Paired device \(peerID.prefix(12))…"
-    }
-    private func selectDefault() {
-        if sharing.sessions[selectedSession]?.live == true { return }
-        let defaults = model.deviceDirectory?.devices.filter { $0.defaultForSharing && $0.route.kind == "companion" } ?? []
-        let preferred = defaults.compactMap { device in sharing.liveSessions.first { $0.peerID == device.route.peerID } }
-        selectedSession = preferred.count == 1 ? preferred[0].id : (sharing.liveSessions.count == 1 ? sharing.liveSessions[0].id : "")
     }
 }

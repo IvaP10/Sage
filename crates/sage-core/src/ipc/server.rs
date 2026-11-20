@@ -33,6 +33,7 @@ const LAN_DEVICE_DISCOVERY_FEATURE: &str = "lan_device_discovery_v1";
 const LAN_RENDERER_OBSERVATION_FEATURE: &str = "lan_renderer_observation_v1";
 const SAGE_PEER_DISCOVERY_FEATURE: &str = "sage_peer_discovery_v1";
 const SAGE_PEER_PAIRING_FEATURE: &str = "sage_peer_pairing_v1";
+const DIRECT_COMPANION_PAIRING_FEATURE: &str = "companion_direct_pairing_v1";
 const MODEL_CONFIGURATION_FEATURE: &str = "model_configuration_v1";
 const DEVICE_DIRECTORY_FEATURE: &str = "device_directory_v1";
 const SETUP_CHECKS_FEATURE: &str = "setup_checks_v1";
@@ -88,6 +89,29 @@ fn requires_sage_peer_pairing_feature(command: &wire::UiCommand) -> bool {
     )
 }
 
+fn requires_direct_companion_pairing(command: &wire::UiCommand) -> bool {
+    match command.command.as_ref() {
+        Some(wire::ui_command::Command::PeerCommand(peer)) => match peer.command.as_ref() {
+            Some(wire::peer_command::Command::CreateInvitation(request)) => request.direct_companion,
+            Some(wire::peer_command::Command::JoinInvitation(request)) => {
+                request.qr_payload.starts_with(sage_peer::DIRECT_PAIRING_PREFIX)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn requires_companion_reconnect(command: &wire::UiCommand) -> bool {
+    matches!(
+        command.command.as_ref(),
+        Some(wire::ui_command::Command::PeerCommand(wire::PeerCommand {
+            command: Some(wire::peer_command::Command::StartReconnectListener(_)
+                | wire::peer_command::Command::StopReconnectListener(_)),
+        }))
+    )
+}
+
 fn negotiated_lan_renderer_observation(features: &[String]) -> bool {
     features
         .iter()
@@ -133,6 +157,12 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
     if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os="macos")
         && [crate::companion_sessions::FEATURE,SAGE_PEER_DISCOVERY_FEATURE,SAGE_PEER_PAIRING_FEATURE].iter().all(|required|client_features.iter().any(|feature|feature==required)) {
         negotiated.push(crate::companion_sessions::FEATURE.to_owned());
+        if client_features.iter().any(|feature|feature==DIRECT_COMPANION_PAIRING_FEATURE) {
+            negotiated.push(DIRECT_COMPANION_PAIRING_FEATURE.to_owned());
+        }
+        if client_features.iter().any(|feature| feature == crate::companion_sessions::RECONNECT_FEATURE) {
+            negotiated.push(crate::companion_sessions::RECONNECT_FEATURE.to_owned());
+        }
     }
     // The exact package identity participates in the authenticated feature
     // transcript, so a new UI cannot silently attach to an older daemon.
@@ -174,6 +204,15 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
             .any(|feature| feature == BROWSER_TAB_OPENING_FEATURE)
     {
         negotiated.push(BROWSER_TAB_OPENING_FEATURE.to_owned());
+        if client_features.iter().any(|feature| feature == crate::browser_download::FEATURE) {
+            negotiated.push(crate::browser_download::FEATURE.to_owned());
+            if client_features.iter().any(|feature| feature == crate::browser_download::HISTORY_FEATURE) {
+                negotiated.push(crate::browser_download::HISTORY_FEATURE.to_owned());
+            }
+            if client_features.iter().any(|feature| feature == crate::browser_download::FILTER_FEATURE) {
+                negotiated.push(crate::browser_download::FILTER_FEATURE.to_owned());
+            }
+        }
     }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
@@ -190,6 +229,40 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
             .any(|feature| feature == APPLICATION_INSPECTION_FEATURE)
     {
         negotiated.push(APPLICATION_INSPECTION_FEATURE.to_owned());
+    }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::conversation_navigation::FEATURE) {
+        negotiated.push(crate::conversation_navigation::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::share_reference::FEATURE)
+    {
+        negotiated.push(crate::share_reference::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::airdrop::FEATURE)
+    {
+        negotiated.push(crate::airdrop::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::local_item_open::FEATURE)
+    {
+        negotiated.push(crate::local_item_open::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::pdf_navigation::FEATURE)
+    {
+        negotiated.push(crate::pdf_navigation::FEATURE.into());
+        if client_features.iter().any(|feature| feature == crate::pdf_navigation::PASSAGE_FEATURE) {
+            negotiated.push(crate::pdf_navigation::PASSAGE_FEATURE.into());
+        }
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::finder_selection::FEATURE)
+    {
+        negotiated.push(crate::finder_selection::FEATURE.into());
     }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
@@ -463,14 +536,26 @@ where
                         LAN_RENDERER_OBSERVATION_FEATURE.into(),
                         SAGE_PEER_DISCOVERY_FEATURE.into(),
                         SAGE_PEER_PAIRING_FEATURE.into(),
+                        DIRECT_COMPANION_PAIRING_FEATURE.into(),
+                        crate::companion_sessions::RECONNECT_FEATURE.into(),
                         DEVICE_DIRECTORY_FEATURE.into(),
                         crate::companion_sessions::FEATURE.into(),
                         MODEL_CONFIGURATION_FEATURE.into(),
                         SETUP_CHECKS_FEATURE.into(),
                         SETUP_CANCELLATION_FEATURE.into(),
                         BROWSER_TAB_OPENING_FEATURE.into(),
+                        crate::browser_download::FEATURE.into(),
+                        crate::browser_download::HISTORY_FEATURE.into(),
+                        crate::browser_download::FILTER_FEATURE.into(),
                         NATIVE_READINESS_FEATURE.into(),
                         APPLICATION_INSPECTION_FEATURE.into(),
+                        crate::conversation_navigation::FEATURE.into(),
+                        crate::share_reference::FEATURE.into(),
+                        crate::airdrop::FEATURE.into(),
+                        crate::local_item_open::FEATURE.into(),
+                        crate::pdf_navigation::FEATURE.into(),
+                        crate::pdf_navigation::PASSAGE_FEATURE.into(),
+                        crate::finder_selection::FEATURE.into(),
                         runtime_build_feature(),
                     ],
                 }),
@@ -661,10 +746,35 @@ where
                         )?;
                         continue;
                     }
+                    if requires_direct_companion_pairing(&command)
+                        && !negotiated_features.iter().any(|feature|feature==DIRECT_COMPANION_PAIRING_FEATURE)
+                    {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol("Client did not negotiate companion_direct_pairing_v1".into()))),Lane::Control)?;
+                        continue;
+                    }
+                    if requires_companion_reconnect(&command)
+                        && !negotiated_features.iter().any(|feature| feature == crate::companion_sessions::RECONNECT_FEATURE)
+                    {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol("Client did not negotiate companion_reconnect_v1".into()))), Lane::Control)?;
+                        continue;
+                    }
                     if let Some(wire::ui_command::Command::PeerCommand(peer)) =
                         command.command.as_ref()
                     {
                         match peer.command.as_ref() {
+                            Some(wire::peer_command::Command::StopReconnectListener(stop)) => {
+                                let result = parse_uuid(&stop.listener_id, "companion listener_id")
+                                    .and_then(|id| dispatcher.stop_companion_listener(id));
+                                if let Err(error) = result {
+                                    outbound.enqueue(
+                                        wire::frame::Payload::CoreEvent(error_event(request_id, error)),
+                                        Lane::Control,
+                                    )?;
+                                }
+                                continue;
+                            }
                             Some(wire::peer_command::Command::Confirmation(confirmation)) => {
                                 let challenge_id = parse_uuid(
                                     &confirmation.challenge_id,
@@ -991,9 +1101,16 @@ pub(super) async fn prepare_preview(
         preview.routine_suggestion_detail = suggestion.detail;
     }
     match applications {
-        Ok(Ok(0)) if preview.routine_suggestions.is_empty() => return None,
-        Ok(Ok(0)) => {}
-        Ok(Ok(count)) => {
+        Ok(Ok(None)) => {
+            preview.steps.clear();
+            preview.compiled_locally = false;
+            preview.streamed_prefix.clear();
+            preview.status = "listening".into();
+            preview.detail.clear();
+        }
+        Ok(Ok(Some(0))) if preview.routine_suggestions.is_empty() => return None,
+        Ok(Ok(Some(0))) => {}
+        Ok(Ok(Some(count))) => {
             let located = if count == 1 {
                 "The app is located.".into()
             } else {
@@ -1088,6 +1205,13 @@ pub(super) async fn handle_dispatch_command(
     };
     let request_id = command.request_id.clone();
     match peer.command.as_mut() {
+        Some(wire::peer_command::Command::StartReconnectListener(request)) => {
+            let interface = parse_peer_interface(&request.interface_ipv4)?;
+            core.companion_sessions.start_listener(
+                core, peer_session.companion_owner(), request_id, interface
+            ).await?;
+            Ok(None)
+        }
         Some(wire::peer_command::Command::CreateInvitation(request)) => {
             create_peer_invitation(core, request, peer_session, request_id).await?;
             Ok(None)
@@ -1148,12 +1272,14 @@ async fn create_peer_invitation(
     request_id: String,
 ) -> CoreResult<()> {
     let interface = parse_peer_interface(&request.interface_ipv4)?;
-    // A short explicit scan binds the retained listener to this device's
-    // selected private interface before Sage creates or displays the QR.
-    core.discover_peer_candidates(interface, Duration::from_millis(150))
-        .await?;
-    core.announce_peer_pairing_endpoint().await?;
-    let invitation = core.create_peer_pairing_invitation().await?;
+    let (invitation, direct_listener) = if request.direct_companion {
+        let (invitation, listener) = core.create_direct_peer_pairing_invitation(interface).await?;
+        (invitation, Some(listener))
+    } else {
+        core.discover_peer_candidates(interface, Duration::from_millis(150)).await?;
+        core.announce_peer_pairing_endpoint().await?;
+        (core.create_peer_pairing_invitation().await?, None)
+    };
     let operation_id = Uuid::new_v4();
     let mut cancellation = match peer_session.begin_operation(operation_id, Some(invitation.id)) {
         Ok(cancellation) => cancellation,
@@ -1168,7 +1294,9 @@ async fn create_peer_invitation(
         phase: "invitation".into(),
         invitation_id: invitation.id.to_string(),
         qr_payload: payload.clone(),
-        peer_id: Vec::new(),
+        // During the invitation phase this is the local signing identity.
+        // The two review phases instead show the other device's identity.
+        peer_id: invitation.inviter.as_bytes().to_vec(),
         authentication_code: String::new(),
         expires_at_unix_ms: i64::try_from(
             invitation.expires_at_unix_seconds.saturating_mul(1_000),
@@ -1190,24 +1318,31 @@ async fn create_peer_invitation(
     tokio::spawn(async move {
         let confirm_session = Arc::clone(&peer_session);
         let confirm_cancellation = cancellation.clone();
-        let accept = core.accept_discovered_peer_pairing(
-            Duration::from_secs(60),
-            move |identity, authentication_code| {
-                let session = Arc::clone(&confirm_session);
-                let cancellation = confirm_cancellation.clone();
-                async move {
-                    session
-                        .request_confirmation(
-                            operation_id,
-                            peer_identity_bytes(identity),
-                            "confirm_code",
-                            authentication_code,
-                            cancellation,
-                        )
-                        .await
-                }
-            },
-        );
+        let confirm = move |identity, authentication_code| {
+            let session = Arc::clone(&confirm_session);
+            let cancellation = confirm_cancellation.clone();
+            async move {
+                session
+                    .request_confirmation(
+                        operation_id,
+                        peer_identity_bytes(identity),
+                        "confirm_code",
+                        authentication_code,
+                        cancellation,
+                    )
+                    .await
+            }
+        };
+        let accept = async {
+            match direct_listener.as_ref() {
+                Some(listener) => core.accept_direct_peer_pairing(
+                    listener, invitation.id, Duration::from_secs(60), confirm,
+                ).await,
+                None => core.accept_discovered_peer_pairing(
+                    Duration::from_secs(60), confirm,
+                ).await,
+            }
+        };
         tokio::pin!(accept);
         let result = tokio::select! {
             result = &mut accept => Some(result),
@@ -1252,20 +1387,22 @@ async fn join_peer_invitation(
     peer_session: &Arc<PeerIpcSession>,
     request_id: String,
 ) -> CoreResult<()> {
-    if request.peer_id.len() != 32
+    enum Invitation {
+        Direct(sage_peer::DirectPairingQr),
+        Discovery(sage_peer::PairingQr),
+    }
+    let direct = request
+        .qr_payload
+        .starts_with(sage_peer::DIRECT_PAIRING_PREFIX);
+    if ((!direct && request.peer_id.len() != 32) || (direct && !request.peer_id.is_empty()))
         || request.qr_payload.is_empty()
         || request.qr_payload.len() > 512
     {
         return Err(CoreError::InvalidAction(
-            "Peer pairing requires a current 32-byte discovery identity and a bounded QR payload"
+            "Use a signed direct QR or a bounded invitation with its selected discovery identity"
                 .into(),
         ));
     }
-    let peer_id: [u8; 32] = request
-        .peer_id
-        .as_slice()
-        .try_into()
-        .map_err(|_| CoreError::InvalidAction("Peer identity has an invalid width".into()))?;
     let operation_id = Uuid::new_v4();
     let mut cancellation = peer_session.begin_operation(operation_id, None)?;
     let mut qr_payload = request.qr_payload.clone();
@@ -1273,68 +1410,93 @@ async fn join_peer_invitation(
         let identity_cancel = cancellation.clone();
         let code_cancel = cancellation.clone();
         let pairing = async {
-            let qr = sage_peer::PairingQr::from_payload(&qr_payload)
-                .map_err(|error| CoreError::Protocol(format!("Peer QR is invalid: {error}")))?;
             let now = u64::try_from(Utc::now().timestamp())
                 .map_err(|_| CoreError::Protocol("System clock is before the Unix epoch".into()))?;
-            let inviter = qr.verified_inviter(now).map_err(|error| {
-                CoreError::Protocol(format!("Peer QR is invalid or expired: {error}"))
-            })?;
-            if inviter.peer_id().as_bytes() != &peer_id {
+            let (invitation, inviter) = if direct {
+                let signed = sage_peer::DirectPairingQr::from_payload(&qr_payload, now).map_err(
+                    |error| CoreError::Protocol(format!("Direct peer QR is invalid: {error}")),
+                )?;
+                let issuer = signed.inviter();
+                (Invitation::Direct(signed), issuer)
+            } else {
+                let qr = sage_peer::PairingQr::from_payload(&qr_payload)
+                    .map_err(|error| CoreError::Protocol(format!("Peer QR is invalid: {error}")))?;
+                let issuer = qr.verified_inviter(now).map_err(|error| {
+                    CoreError::Protocol(format!("Peer QR is invalid or expired: {error}"))
+                })?;
+                (Invitation::Discovery(qr), issuer)
+            };
+            let peer_id = peer_identity_bytes(inviter);
+            if !direct && request.peer_id.as_slice() != peer_id {
                 return Err(CoreError::AuthenticationFailed);
             }
             let mut state = peer_pairing_state(
                 operation_id,
                 "connecting",
-                "The scanned invitation matches the selected signed peer candidate. No trust is stored until both local confirmations succeed.",
+                "Checking the signed invitation. Both devices must confirm the same code.",
             );
             state.peer_id = peer_id.to_vec();
             state.request_id = request_id.clone();
             peer_session.emit(state).await?;
 
-            let stream = core
-                .connect_discovered_peer_candidate(peer_id, Duration::from_secs(10))
-                .await?;
             let identity_session = Arc::clone(peer_session);
             let identity_cancel = identity_cancel.clone();
             let code_session = Arc::clone(peer_session);
             let code_cancel = code_cancel.clone();
-            core.complete_peer_pairing_from_qr(
-                stream,
-                &qr_payload,
-                Duration::from_secs(45),
-                move |identity| {
-                    let session = Arc::clone(&identity_session);
-                    let cancellation = identity_cancel.clone();
-                    async move {
-                        session
-                            .request_confirmation(
-                                operation_id,
-                                peer_identity_bytes(identity),
-                                "confirm_inviter",
-                                String::new(),
-                                cancellation,
-                            )
-                            .await
-                    }
-                },
-                move |identity, authentication_code| {
-                    let session = Arc::clone(&code_session);
-                    let cancellation = code_cancel.clone();
-                    async move {
-                        session
-                            .request_confirmation(
-                                operation_id,
-                                peer_identity_bytes(identity),
-                                "confirm_code",
-                                authentication_code,
-                                cancellation,
-                            )
-                            .await
-                    }
-                },
-            )
-            .await
+            let confirm_inviter = move |identity| {
+                let session = Arc::clone(&identity_session);
+                let cancellation = identity_cancel.clone();
+                async move {
+                    session
+                        .request_confirmation(
+                            operation_id,
+                            peer_identity_bytes(identity),
+                            "confirm_inviter",
+                            String::new(),
+                            cancellation,
+                        )
+                        .await
+                }
+            };
+            let confirm_code = move |identity, authentication_code| {
+                let session = Arc::clone(&code_session);
+                let cancellation = code_cancel.clone();
+                async move {
+                    session
+                        .request_confirmation(
+                            operation_id,
+                            peer_identity_bytes(identity),
+                            "confirm_code",
+                            authentication_code,
+                            cancellation,
+                        )
+                        .await
+                }
+            };
+            match invitation {
+                Invitation::Direct(qr) => {
+                    core.complete_direct_peer_pairing(
+                        qr,
+                        Duration::from_secs(45),
+                        confirm_inviter,
+                        confirm_code,
+                    )
+                    .await
+                }
+                Invitation::Discovery(qr) => {
+                    let stream = core
+                        .connect_discovered_peer_candidate(peer_id, Duration::from_secs(10))
+                        .await?;
+                    core.complete_peer_pairing_with_qr(
+                        stream,
+                        qr,
+                        Duration::from_secs(45),
+                        confirm_inviter,
+                        confirm_code,
+                    )
+                    .await
+                }
+            }
         };
         tokio::pin!(pairing);
         tokio::select! {
@@ -1348,7 +1510,7 @@ async fn join_peer_invitation(
     qr_payload.zeroize();
     match result {
         Ok(paired) => {
-            let identity=paired.outcome.trusted_peer;
+            let identity = paired.outcome.trusted_peer;
             let mut state = peer_pairing_state(
                 operation_id,
                 "paired",
@@ -1357,8 +1519,16 @@ async fn join_peer_invitation(
             state.peer_id = peer_identity_bytes(identity).to_vec();
             state.request_id = request_id.clone();
             peer_session.emit(state).await?;
-            if let Err(error)=peer_session.retain_companion(core,paired).await {
-                peer_session.emit(peer_pairing_state(operation_id,"paired",&format!("Trust was saved; the companion connection was not retained: {error}"))).await?;
+            if let Err(error) = peer_session.retain_companion(core, paired).await {
+                peer_session
+                    .emit(peer_pairing_state(
+                        operation_id,
+                        "paired",
+                        &format!(
+                            "Trust was saved; the companion connection was not retained: {error}"
+                        ),
+                    ))
+                    .await?;
             }
         }
         Err(error) => {
@@ -1379,6 +1549,7 @@ async fn join_peer_invitation(
     peer_session.finish_operation(operation_id);
     Ok(())
 }
+
 
 pub(super) async fn handle_command(
     core: &Arc<SageCore>,
@@ -1460,6 +1631,7 @@ pub(super) async fn handle_command(
                     matches!(
                         step.action,
                         crate::domain::Action::OpenApplication { .. }
+                            | crate::domain::Action::CloseApplication { .. }
                             | crate::domain::Action::OpenUserFolder { .. }
                     )
                 })
@@ -1620,12 +1792,14 @@ pub(super) async fn handle_command(
             }))
         }
         Command::KnowledgeCommand(command) => {
+            let conversation_id=command.conversation_id.clone();
             let snapshot = core.knowledge_command(command).await?;
             Ok(Some(wire::CoreEvent {
                 event_id: Uuid::new_v4().to_string(),
                 occurred_at_unix_ms: Utc::now().timestamp_millis(),
                 event: Some(wire::core_event::Event::KnowledgeState(
                     wire::KnowledgeState {
+                        request_id, conversation_id,
                         json: serde_json::to_string(&snapshot)?,
                     },
                 )),
@@ -1983,7 +2157,7 @@ fn snapshot_event(snapshot: crate::events::StateSnapshot) -> wire::CoreEvent {
                 knowledge: snapshot
                     .knowledge
                     .and_then(|knowledge| serde_json::to_string(&knowledge).ok())
-                    .map(|json| wire::KnowledgeState { json }),
+                    .map(|json| wire::KnowledgeState { json, ..Default::default() }),
                 provider_settings: Vec::new(),
             },
         )),
@@ -2446,12 +2620,58 @@ mod protocol_v2_tests {
     use crate::{model::UnconfiguredModelProvider, secrets::SecretBytes};
 
     #[test]
+    fn conversation_navigation_is_negotiated_only_with_the_native_client() {
+        let feature = vec![crate::conversation_navigation::FEATURE.into()];
+        for kind in [wire::ClientKind::Browser, wire::ClientKind::Diagnostic] {
+            assert!(negotiate_features(kind as i32, &feature).is_empty());
+        }
+        assert_eq!(negotiate_features(wire::ClientKind::Macos as i32, &feature),
+            if cfg!(target_os="macos") { feature } else { vec![] });
+        assert!(negotiate_features(wire::ClientKind::Macos as i32, &[]).is_empty());
+    }
+
+    #[test]
+    fn current_share_reference_is_negotiated_only_with_the_native_client() {
+        let feature = vec![crate::share_reference::FEATURE.into()];
+        for kind in [wire::ClientKind::Browser, wire::ClientKind::Diagnostic] {
+            assert!(negotiate_features(kind as i32, &feature).is_empty());
+        }
+        let expected = if cfg!(target_os = "macos") { feature } else { vec![] };
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Macos as i32, &expected),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_conversation_history_replies_keep_request_and_conversation_identity() {
+        let data = tempfile::tempdir().unwrap();
+        let core = SageCore::new(crate::config::CoreConfig::for_test(data.path()), Arc::new(UnconfiguredModelProvider)).unwrap();
+        let conversation_id = Uuid::new_v4().to_string();
+        for _ in 0..2 {
+            let request_id = Uuid::new_v4().to_string();
+            let event = handle_command(&core, wire::UiCommand {
+                request_id: request_id.clone(), command: Some(wire::ui_command::Command::KnowledgeCommand(wire::KnowledgeCommand {
+                    operation: "list".into(), conversation_id: conversation_id.clone(), ..Default::default()
+                })),
+            }).await.unwrap().unwrap();
+            let Some(wire::core_event::Event::KnowledgeState(state)) = event.event else { panic!("history reply expected") };
+            assert_eq!(state.request_id, request_id);
+            assert_eq!(state.conversation_id, conversation_id);
+            let value: serde_json::Value = serde_json::from_str(&state.json).unwrap();
+            assert_eq!(value["messages"], serde_json::json!([]));
+        }
+    }
+
+    #[test]
     fn read_only_presentation_is_derived_from_the_graph_not_model_answer_text() {
         use crate::model::{ModelTurn, parse_turn};
         use serde_json::json;
         for (actions, read_only) in [
             (json!([{"kind":"inspect_model_connections","payload":{},"depends_on":[]}]),true),
             (json!([{"kind":"read_file","payload":{"path":"/tmp/fixture.txt","max_bytes":128},"depends_on":[]}]),true),
+            (json!([{"kind":"organize_folder","payload":{"organization":{"root":"/tmp/fixture","rules":[],"preview":true}},"depends_on":[]}]),true),
+            (json!([{"kind":"organize_folder","payload":{"organization":{"root":"/tmp/fixture","rules":[],"preview":false}},"depends_on":[]}]),false),
             (json!([{"kind":"read_file","payload":{"path":"/tmp/fixture.txt","max_bytes":128},"depends_on":[]},{"kind":"write_file","payload":{"path":"/tmp/result.txt","content":"fixture","overwrite":false},"depends_on":[0]}]),false),
         ] {
             let mut task = Task::new("Inspect the requested data");
@@ -2509,6 +2729,43 @@ mod protocol_v2_tests {
             unavailable_intent_detail(&intent, true),
             "A required action is unavailable on this device or its native connection is offline."
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn missing_literal_app_clears_typed_and_streamed_preview_without_dispatch() {
+        let (_data, core) = crate::preparation::tests::core();
+        let (mut requests, _cancelled) = crate::preparation::tests::native(&core, "routing-preview").await;
+        for (voice_input, text) in [
+            (false, "Open the archived planning discussion."),
+            (true, "Open the archived planning discussion and then"),
+        ] {
+            let input = wire::UpdateIntent {
+                stream_id: Uuid::new_v4().to_string(), revision: 1, text: text.into(), voice_input,
+                ..Default::default()
+            };
+            let initial = handle_command(&core, wire::UiCommand {
+                request_id: Uuid::new_v4().to_string(),
+                command: Some(wire::ui_command::Command::UpdateIntent(input.clone())),
+            }).await.unwrap().unwrap();
+            let running = core.clone();
+            let pending = tokio::spawn(async move { prepare_preview(&running, &input, initial).await });
+            let request = timeout(Duration::from_secs(2), requests.recv()).await.unwrap().unwrap();
+            assert_eq!(request.operation, "application_identity");
+            assert!(request.grant.is_none());
+            core.adapters.complete("routing-preview", wire::AdapterResult {
+                request_id: request.request_id, success: true,
+                json: serde_json::json!({"resolution":"not_found"}).to_string(), ..Default::default()
+            }).await.unwrap();
+            let event = pending.await.unwrap().unwrap();
+            let Some(wire::core_event::Event::IntentPreview(preview)) = event.event else { panic!("expected preview") };
+            assert!(!preview.compiled_locally);
+            assert!(preview.steps.is_empty());
+            assert!(preview.streamed_prefix.is_empty());
+            assert_ne!(preview.status, "unavailable");
+            assert!(core.snapshot(true).await.tasks.is_empty());
+            assert!(requests.try_recv().is_err());
+        }
     }
 
     async fn browser_preview_for_accessibility(accessibility_allowed: bool) -> wire::IntentPreview {
@@ -2951,6 +3208,18 @@ mod protocol_v2_tests {
             } else {
                 Vec::new()
             }
+        );
+    }
+
+    #[test]
+    fn chrome_download_observation_requires_a_browser_connection_with_both_features() {
+        let watch = crate::browser_download::FEATURE.to_owned();
+        let both = vec![watch.clone(), BROWSER_TAB_OPENING_FEATURE.to_owned()];
+        assert!(negotiate_features(wire::ClientKind::Macos as i32, &both).is_empty());
+        assert!(negotiate_features(wire::ClientKind::Browser as i32, &[watch]).is_empty());
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Browser as i32, &both),
+            if cfg!(target_os = "macos") { both } else { vec![] },
         );
     }
 
@@ -3647,6 +3916,483 @@ mod protocol_v2_tests {
         }
         assert!(!negotiate_features(wire::ClientKind::Macos as i32,&features[..1]).iter().any(|feature|feature==crate::companion_sessions::FEATURE));
         assert_eq!(negotiate_features(wire::ClientKind::Macos as i32,&features).iter().any(|feature|feature==crate::companion_sessions::FEATURE),cfg!(target_os="macos"));
+    }
+
+    #[test]
+    fn direct_companion_pairing_requires_its_native_feature_and_detects_both_routes() {
+        let features = [
+            crate::companion_sessions::FEATURE,
+            crate::companion_sessions::RECONNECT_FEATURE,
+            SAGE_PEER_DISCOVERY_FEATURE,
+            SAGE_PEER_PAIRING_FEATURE,
+            DIRECT_COMPANION_PAIRING_FEATURE,
+        ]
+        .map(str::to_owned);
+        let direct = |client, offered: &[String]| {
+            negotiate_features(client as i32, offered)
+                .iter()
+                .any(|name| name == DIRECT_COMPANION_PAIRING_FEATURE)
+        };
+        assert_eq!(
+            direct(wire::ClientKind::Macos, &features),
+            cfg!(target_os = "macos")
+        );
+        assert!(!direct(wire::ClientKind::Macos, &features[..3]));
+        assert!(!direct(wire::ClientKind::Macos, &features[3..]));
+        assert!(!direct(wire::ClientKind::Browser, &features));
+        assert!(!direct(wire::ClientKind::Diagnostic, &features));
+        let reconnect = |client, offered: &[String]| {
+            negotiate_features(client as i32, offered)
+                .iter()
+                .any(|name| name == crate::companion_sessions::RECONNECT_FEATURE)
+        };
+        assert_eq!(reconnect(wire::ClientKind::Macos, &features), cfg!(target_os = "macos"));
+        assert!(!reconnect(wire::ClientKind::Macos, &features[..3]));
+        assert!(!reconnect(wire::ClientKind::Browser, &features));
+        let command = |command| wire::UiCommand {
+            command: Some(wire::ui_command::Command::PeerCommand(wire::PeerCommand {
+                command: Some(command),
+            })),
+            ..Default::default()
+        };
+        use wire::peer_command::Command::{CreateInvitation, JoinInvitation};
+        assert!(requires_direct_companion_pairing(&command(
+            CreateInvitation(wire::PeerPairingInvitationRequest {
+                direct_companion: true,
+                ..Default::default()
+            })
+        )));
+        assert!(!requires_direct_companion_pairing(&command(
+            CreateInvitation(wire::PeerPairingInvitationRequest::default())
+        )));
+        assert!(requires_direct_companion_pairing(&command(JoinInvitation(
+            wire::PeerPairingJoinRequest {
+                qr_payload: format!("{}fixture", sage_peer::DIRECT_PAIRING_PREFIX),
+                ..Default::default()
+            }
+        ))));
+        assert!(!requires_direct_companion_pairing(&command(
+            JoinInvitation(wire::PeerPairingJoinRequest {
+                qr_payload: "legacy-fixture".into(),
+                ..Default::default()
+            })
+        )));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real private IPv4 interface on this host"]
+    async fn direct_companion_native_ipc_pairs_and_transfers_on_private_interface() {
+        use serde_json::{Value, json};
+        use wire::core_event::Event;
+        use wire::peer_command::Command as Peer;
+        use wire::ui_command::Command as Ui;
+
+        struct Client {
+            stream: tokio::io::DuplexStream,
+            sequence: u64,
+        }
+        impl Client {
+            async fn send(&mut self, command: Ui) -> String {
+                let request_id = Uuid::new_v4().to_string();
+                write_frame(
+                    &mut self.stream,
+                    &frame(
+                        self.sequence,
+                        wire::frame::Payload::UiCommand(wire::UiCommand {
+                            request_id: request_id.clone(),
+                            command: Some(command),
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                self.sequence += 1;
+                request_id
+            }
+            async fn peer(&mut self, command: Peer) -> String {
+                self.send(Ui::PeerCommand(wire::PeerCommand {
+                    command: Some(command),
+                }))
+                .await
+            }
+            async fn transfer(&mut self, command: Value) -> String {
+                self.send(Ui::CompanionCommand(wire::CompanionCommand {
+                    json: serde_json::to_vec(&command).unwrap(),
+                }))
+                .await
+            }
+            async fn next<T>(&mut self, mut select: impl FnMut(Event) -> Option<T>) -> T {
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        let response = read_frame(&mut self.stream).await.unwrap();
+                        if let Some(wire::frame::Payload::CoreEvent(event)) = response.payload
+                            && let Some(event) = event.event
+                        {
+                            if let Event::Error(error) = &event {
+                                panic!("native IPC request failed: {}", error.message);
+                            }
+                            if let Some(value) = select(event) {
+                                return value;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("native exchange did not reach its expected state")
+            }
+            async fn pairing(&mut self, phase: &str) -> wire::PeerPairingState {
+                self.next(|event| {
+                    let Event::PeerPairingState(state) = event else {
+                        return None;
+                    };
+                    assert_ne!(state.phase, "failed", "{}", state.detail);
+                    (state.phase == phase).then_some(state)
+                })
+                .await
+            }
+            async fn confirmed(&mut self, challenge: &wire::PeerPairingState) {
+                self.peer(Peer::Confirmation(wire::PeerPairingConfirmationResponse {
+                    challenge_id: challenge.challenge_id.clone(),
+                    approved: true,
+                }))
+                .await;
+            }
+            async fn sharing(&mut self, phase: &str, request: Option<&str>) -> Value {
+                self.next(|event| {
+                    let Event::CompanionState(state) = event else {
+                        return None;
+                    };
+                    let value: Value = serde_json::from_str(&state.json).unwrap();
+                    assert_ne!(value["phase"], "command_failed", "{value}");
+                    (value["phase"] == phase && request.is_none_or(|id| id == state.request_id))
+                        .then_some(value)
+                })
+                .await
+            }
+        }
+
+        let interface = std::env::var("SAGE_DIRECT_PAIRING_TEST_IPV4")
+            .expect("supply this Mac's private IPv4 interface");
+        let features = [
+            crate::companion_sessions::FEATURE,
+            crate::companion_sessions::RECONNECT_FEATURE,
+            SAGE_PEER_DISCOVERY_FEATURE,
+            SAGE_PEER_PAIRING_FEATURE,
+            DIRECT_COMPANION_PAIRING_FEATURE,
+        ]
+        .map(str::to_owned);
+        let mut features = features;
+        features.sort();
+        let mut pairs = Vec::new();
+        for key in [17_u8, 19] {
+            let (data, core) = crate::preparation::tests::core();
+            let (mut stream, server) = tokio::io::duplex(64 * 1024);
+            let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![key; 32])));
+            let server = tokio::spawn(handle_connection(server, core.clone(), auth));
+            let result = handshake_with_features(
+                &mut stream,
+                wire::ClientKind::Macos,
+                &[key; 32],
+                &features,
+            )
+            .await;
+            assert!(
+                result
+                    .negotiated_features
+                    .contains(&DIRECT_COMPANION_PAIRING_FEATURE.to_string())
+            );
+            pairs.push((
+                data,
+                core,
+                Client {
+                    stream,
+                    sequence: 2,
+                },
+                server,
+            ));
+        }
+        let mut peers = pairs.into_iter();
+        let (_a, core_a, mut a, server_a) = peers.next().unwrap();
+        let (_b, core_b, mut b, server_b) = peers.next().unwrap();
+        let id = a
+            .peer(Peer::CreateInvitation(wire::PeerPairingInvitationRequest {
+                interface_ipv4: interface.clone(),
+                direct_companion: true,
+            }))
+            .await;
+        let mut invitation = a.pairing("invitation").await;
+        assert_eq!(invitation.request_id, id);
+        let signed = sage_peer::DirectPairingQr::from_payload(
+            &invitation.qr_payload,
+            Utc::now().timestamp() as u64,
+        )
+        .unwrap();
+        assert_eq!(signed.address().ip().to_string(), interface);
+        assert_eq!(invitation.peer_id, signed.inviter().peer_id().as_bytes());
+        let id = b
+            .peer(Peer::JoinInvitation(wire::PeerPairingJoinRequest {
+                peer_id: Vec::new(),
+                qr_payload: std::mem::take(&mut invitation.qr_payload),
+            }))
+            .await;
+        assert_eq!(b.pairing("connecting").await.request_id, id);
+        let inviter = b.pairing("confirm_inviter").await;
+        assert_eq!(inviter.peer_id, signed.inviter().peer_id().as_bytes());
+        b.confirmed(&inviter).await;
+        let (a_code, b_code) = tokio::join!(a.pairing("confirm_code"), b.pairing("confirm_code"));
+        assert_eq!(a_code.authentication_code, b_code.authentication_code);
+        assert!(!a_code.authentication_code.is_empty());
+        a.confirmed(&a_code).await;
+        b.confirmed(&b_code).await;
+        let (a_peer, b_peer) = tokio::join!(a.pairing("paired"), b.pairing("paired"));
+        assert_eq!(
+            a_peer.peer_id,
+            core_b
+                .local_peer_identity()
+                .await
+                .unwrap()
+                .peer_id()
+                .as_bytes()
+        );
+        assert_eq!(b_peer.peer_id, inviter.peer_id);
+        let (sender, receiver) = tokio::join!(a.sharing("ready", None), b.sharing("ready", None));
+        assert!(sender["accepts_files"] == true && sender["accepts_https_links"] == true);
+        let a_session = &sender["session_id"];
+        let b_session = &receiver["session_id"];
+
+        let artifacts = tempfile::tempdir().unwrap();
+        let selected = artifacts
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Selected fixture.txt");
+        let file_bytes = b"Sage paired companion acceptance file\n".repeat(2000);
+        std::fs::write(&selected, &file_bytes).unwrap();
+        let link = "https://example.com/sage-companion-acceptance";
+        for is_file in [false, true] {
+            let command = if is_file {
+                json!({"operation":"prepare_file","session_id":a_session,"path":selected})
+            } else {
+                json!({"operation":"prepare_link","session_id":a_session,"link":link})
+            };
+            let request = a.transfer(command).await;
+            let prepared = a.sharing("prepared", Some(&request)).await;
+            let offer = &prepared["offer"];
+            a.transfer(json!({"operation":"approve_send","session_id":a_session,"transfer_id":offer["id"],"review_digest":offer["review_digest"]})).await;
+            assert_eq!(b.sharing("incoming_review", None).await["offer"], *offer);
+            b.transfer(json!({"operation":"review_receive","session_id":b_session,"transfer_id":offer["id"],"review_digest":offer["review_digest"],"approved":true})).await;
+            let (receipt, received) = tokio::join!(
+                a.sharing("receiver_reported_stored", None),
+                b.sharing("received_verified", None)
+            );
+            assert_eq!(received["offer"], *offer);
+            for key in ["sha256", "bytes"] {
+                assert_eq!(receipt[key], offer[key]);
+            }
+            assert_eq!(receipt["transfer_id"], offer["id"]);
+            let mut access = json!({"operation":"read_link","transfer_id":offer["id"],"sha256":offer["sha256"],"bytes":offer["bytes"]});
+            let destination = selected.with_file_name("Received fixture.txt");
+            if is_file {
+                access["operation"] = json!("export_file");
+                access["destination"] = json!(destination);
+            }
+            let request = b.transfer(access).await;
+            let result = b
+                .sharing(
+                    if is_file {
+                        "exported_verified"
+                    } else {
+                        "link_ready"
+                    },
+                    Some(&request),
+                )
+                .await;
+            if is_file {
+                assert_eq!(std::fs::read(&destination).unwrap(), file_bytes);
+            } else {
+                assert_eq!(result["link"], link);
+            }
+        }
+        let request = b.transfer(json!({"operation":"list_received"})).await;
+        assert_eq!(
+            b.sharing("received_inbox", Some(&request)).await["total_items"],
+            2
+        );
+
+        // Exercise a fresh native session using the two persisted trust records.
+        a.transfer(json!({"operation":"disconnect","session_id":a_session}))
+            .await;
+        let _ = tokio::join!(a.sharing("closed", None), b.sharing("closed", None));
+        let listener_request = Peer::StartReconnectListener(wire::PeerReconnectListenerRequest {
+            interface_ipv4: interface.clone(),
+        });
+        let request = a.peer(listener_request.clone()).await;
+        let listening = a.sharing("listener_started", Some(&request)).await;
+        assert_eq!(listening["ipv4"], interface);
+        let host_peer = signed.inviter().peer_id();
+        assert_eq!(
+            listening["service_name"],
+            sage_companion::companion_service_name(host_peer)
+        );
+        assert_eq!(
+            listening["service_type"],
+            sage_companion::BONJOUR_SERVICE_TYPE
+        );
+        let listener_id = Uuid::parse_str(listening["listener_id"].as_str().unwrap()).unwrap();
+        assert!(
+            core_a
+                .companion_sessions
+                .stop_listener(Uuid::new_v4(), listener_id)
+                .is_err()
+        );
+        let address = std::net::SocketAddrV4::new(
+            interface.parse().unwrap(),
+            listening["port"].as_u64().unwrap() as u16,
+        );
+        let responder = core_b.local_peer_identity().await.unwrap();
+        let trust = core_b.paired_peer_trust(host_peer).await.unwrap().unwrap();
+        let reconnected = sage_peer::reconnect_as_client(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+            &responder,
+            trust,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let new_session = a.sharing("attached", None).await["session_id"].clone();
+        assert_ne!(&new_session, a_session);
+
+        let remote_dir = tempfile::Builder::new()
+            .permissions(
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+            )
+            .tempdir()
+            .unwrap();
+        let remote_inbox = sage_companion::SharedInbox::new(
+            sage_companion::CompanionInbox::open(
+                cap_std::fs::Dir::open_ambient_dir(remote_dir.path(), cap_std::ambient_authority())
+                    .unwrap(),
+                responder.peer_id(),
+                sage_companion::InboxPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let (remote, mut network) =
+            sage_companion::spawn_session(reconnected.authenticated, remote_inbox.clone()).unwrap();
+        a.sharing("ready", None).await;
+        let link = "https://example.com/sage-after-reconnect";
+        let request = a
+            .transfer(json!({"operation":"prepare_link","session_id":new_session,"link":link}))
+            .await;
+        let prepared = a.sharing("prepared", Some(&request)).await;
+        let offer = &prepared["offer"];
+        a.transfer(json!({"operation":"approve_send","session_id":new_session,"transfer_id":offer["id"],"review_digest":offer["review_digest"]})).await;
+        let incoming = timeout(Duration::from_secs(5), async {
+            loop {
+                if let sage_companion::SessionEvent::IncomingOffer { offer } =
+                    network.recv().await.unwrap()
+                {
+                    break offer;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            offer["id"],
+            json!(Uuid::from_bytes(*incoming.id().as_bytes()))
+        );
+        remote
+            .review_receive(incoming.id(), incoming.review_digest(), true)
+            .unwrap();
+        let receipt = a.sharing("receiver_reported_stored", None).await;
+        assert_eq!(receipt["sha256"], offer["sha256"]);
+        assert_eq!(
+            remote_inbox
+                .open_received(incoming.id())
+                .await
+                .unwrap()
+                .https_link()
+                .unwrap()
+                .as_str(),
+            link
+        );
+
+        core_a
+            .forget_paired_peer(responder.peer_id())
+            .await
+            .unwrap();
+        a.sharing("closed", None).await;
+        timeout(Duration::from_secs(5), remote.closed())
+            .await
+            .unwrap();
+        assert!(
+            sage_peer::reconnect_as_client(
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+                &responder,
+                core_b.paired_peer_trust(host_peer).await.unwrap().unwrap(),
+                Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        a.peer(Peer::StopReconnectListener(
+            wire::PeerReconnectListenerStop {
+                listener_id: listener_id.to_string(),
+            },
+        ))
+        .await;
+        assert_eq!(
+            a.sharing("listener_stopped", None).await["listener_id"],
+            json!(listener_id)
+        );
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+
+        let request = a.peer(listener_request).await;
+        let second = a.sharing("listener_started", Some(&request)).await;
+        let mut waiting = tokio::net::TcpStream::connect((
+            interface.parse::<std::net::Ipv4Addr>().unwrap(),
+            second["port"].as_u64().unwrap() as u16,
+        ))
+        .await
+        .unwrap();
+        core_a.stop_all_tasks().await.unwrap();
+        assert_eq!(
+            a.sharing("listener_stopped", None).await["listener_id"],
+            second["listener_id"]
+        );
+        let mut closed = [0_u8; 1];
+        let result = timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read(&mut waiting, &mut closed),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err() || result.unwrap() == 0);
+        for core in [core_a, core_b] {
+            let directory = core
+                .device_directory_command(wire::DeviceDirectoryCommand {
+                    operation: Some(wire::device_directory_command::Operation::List(true)),
+                })
+                .await
+                .unwrap();
+            assert!(
+                directory
+                    .default_for(crate::companion_devices::DeviceKind::Iphone)
+                    .is_none()
+            );
+        }
+        drop(a);
+        drop(b);
+        for server in [server_a, server_b] {
+            assert!(
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

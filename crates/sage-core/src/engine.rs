@@ -68,11 +68,13 @@ struct PendingQuestion {
 struct PendingPeerPairing {
     pending: sage_peer::PendingInitiator,
     expires_at_unix_seconds: u64,
+    direct: bool,
 }
 
 /// A short-lived QR payload for an explicitly confirmed pairing flow.
 pub struct PeerPairingInvitation {
     pub id: Uuid,
+    pub inviter: sage_peer::PeerId,
     qr_payload: Zeroizing<String>,
     pub expires_at_unix_seconds: u64,
 }
@@ -2890,6 +2892,7 @@ enum RunAuthority {
     },
     Scheduled {
         expires_at: chrono::DateTime<Utc>,
+        organization_schedule_id: Option<Uuid>,
     },
     Continued {
         previous: Box<Task>,
@@ -2948,7 +2951,9 @@ pub struct SageCore {
     procedure_streams: std::sync::Mutex<HashMap<Uuid, ProcedureStreamRun>>,
     procedure_dispatch_waves: ProcedureDispatchWaveRegistry,
     peer_identity: crate::peer_identity::PeerIdentityVault,
+    pub(crate) peer_trust_changes: Arc<tokio::sync::Mutex<()>>,
     pub(crate) companion_sessions: crate::companion_sessions::CompanionSessions,
+    companion_share: Arc<crate::companion_share::DeviceShare>,
     peer_discovery: crate::peer_discovery::PeerDiscoveryRuntime,
     peer_pairing_accept: tokio::sync::Mutex<()>,
     peer_dispatch_journal: tokio::sync::Mutex<Option<Arc<Mutex<sage_peer::PeerDispatchJournal>>>>,
@@ -3143,6 +3148,11 @@ impl SageCore {
         let mut resolver = ResourceResolver::platform_default(config.data_dir.clone())?;
         resolver.protect_paths(&config.protected_paths)?;
         let peer_identity = crate::peer_identity::PeerIdentityVault::new(secret_store.clone());
+        let companion_sessions = crate::companion_sessions::CompanionSessions::new(config.data_dir.clone());
+        let companion_share = Arc::new(crate::companion_share::DeviceShare::new(
+            store.clone(), peer_identity.clone(), companion_sessions.clone(), adapters.clone(), resolver.clone(),
+            config.data_dir.clone(), runtime.clone(),
+        ));
         broker.register(Arc::new(
             NativeExecutor::new(
                 config.recovery_dir.clone(),
@@ -3153,7 +3163,9 @@ impl SageCore {
             .with_document_cache(documents.clone())
             .with_audio(audio.clone())
             .with_models(model.clone())
+            .with_browser(adapters.clone())
             .with_peer_identity(peer_identity.clone())
+            .with_companion_share(companion_share.clone())
             .with_schedule_resolver(resolver.clone()),
         ));
         broker.register(Arc::new(BrowserExecutor(adapters.clone())));
@@ -3169,7 +3181,6 @@ impl SageCore {
         let mut execution_timings = crate::scheduling::Timings::default();
         execution_timings.restore(store.load_execution_timings()?);
         let timing_persistence = crate::scheduling::TimingPersistence::new(store.clone());
-        let companion_sessions = crate::companion_sessions::CompanionSessions::new(config.data_dir.clone());
         Ok(Arc::new(Self {
             config,
             model: model.clone(),
@@ -3191,19 +3202,22 @@ impl SageCore {
             resolver,
             files,
             documents,
-            observer: Arc::new(crate::memory_control::MemoryObserver {
-                store: store.clone(),
-                inner: Arc::new(crate::device_control::DevicePreferencesObserver {
+            observer: Arc::new(crate::companion_share::ShareObserver {
+                share: companion_share.clone(),
+                inner: Arc::new(crate::memory_control::MemoryObserver {
                     store: store.clone(),
-                    inner: Arc::new(crate::schedule_control::ScheduleObserver {
+                    inner: Arc::new(crate::device_control::DevicePreferencesObserver {
                         store: store.clone(),
-                        inner: Arc::new(crate::model_control::ModelSettingsObserver {
-                            models: model.clone(),
-                            inner: Arc::new(crate::conversation_control::ConversationObserver {
-                                store: store.clone(),
-                                inner: Arc::new(crate::system_audio::AudioObserver {
-                                    audio: audio.clone(),
-                                    inner: Arc::new(PlatformObserver(adapters.clone())),
+                        inner: Arc::new(crate::schedule_control::ScheduleObserver {
+                            store: store.clone(),
+                            inner: Arc::new(crate::model_control::ModelSettingsObserver {
+                                models: model.clone(),
+                                inner: Arc::new(crate::conversation_control::ConversationObserver {
+                                    store: store.clone(),
+                                    inner: Arc::new(crate::system_audio::AudioObserver {
+                                        audio: audio.clone(),
+                                        inner: Arc::new(PlatformObserver(adapters.clone())),
+                                    }),
                                 }),
                             }),
                         }),
@@ -3225,7 +3239,9 @@ impl SageCore {
             procedure_streams: Default::default(),
             procedure_dispatch_waves: Arc::new(Default::default()),
             peer_identity,
+            peer_trust_changes: Arc::new(tokio::sync::Mutex::new(())),
             companion_sessions,
+            companion_share,
             peer_discovery: crate::peer_discovery::PeerDiscoveryRuntime::default(),
             peer_pairing_accept: tokio::sync::Mutex::new(()),
             peer_dispatch_journal: tokio::sync::Mutex::new(None),
@@ -3281,7 +3297,7 @@ impl SageCore {
             .try_lock()
             .map_err(|_| CoreError::Busy("A Sage peer pairing accept is already active".into()))?;
         let listener = self.peer_discovery.pairing_listener().await?;
-        self.accept_peer_pairing_inner(&listener, io_timeout, confirm_peer)
+        self.accept_peer_pairing_inner(&listener, None, io_timeout, confirm_peer)
             .await
     }
 
@@ -3334,6 +3350,40 @@ impl SageCore {
     /// Create a bounded, expiring QR invitation. The pending ephemeral state
     /// remains in Core memory and cannot be replayed after completion or expiry.
     pub async fn create_peer_pairing_invitation(&self) -> CoreResult<PeerPairingInvitation> {
+        self.create_peer_pairing_invitation_for(None).await
+    }
+
+    /// Bind a private IPv4 address on this Mac. The dedicated listener is
+    /// owned by the authenticated native pairing operation and its one QR.
+    pub(crate) async fn create_direct_peer_pairing_invitation(
+        &self,
+        interface: Option<std::net::Ipv4Addr>,
+    ) -> CoreResult<(PeerPairingInvitation, tokio::net::TcpListener)> {
+        let interface = match interface {
+            Some(interface) => interface,
+            None => crate::peer_discovery::select_lan_interface()?,
+        };
+        if !(interface.is_private() || interface.is_link_local()) {
+            return Err(CoreError::PermissionRequired(
+                "Direct pairing requires a private IPv4 address on this Mac".into(),
+            ));
+        }
+        let listener = tokio::net::TcpListener::bind(std::net::SocketAddrV4::new(interface, 0))
+            .await
+            .map_err(|error| CoreError::ExecutorUnavailable(format!(
+                "Could not listen on this Mac's pairing address ({})", error.kind()
+            )))?;
+        let std::net::SocketAddr::V4(address) = listener.local_addr()? else {
+            return Err(CoreError::Protocol("Direct pairing requires IPv4".into()));
+        };
+        let invitation = self.create_peer_pairing_invitation_for(Some(address)).await?;
+        Ok((invitation, listener))
+    }
+
+    async fn create_peer_pairing_invitation_for(
+        &self,
+        direct_address: Option<std::net::SocketAddrV4>,
+    ) -> CoreResult<PeerPairingInvitation> {
         let now = peer_unix_time_seconds()?;
         {
             let mut pending = self.pending_peer_pairings.lock().await;
@@ -3346,12 +3396,21 @@ impl SageCore {
         }
 
         let identity = self.local_peer_identity().await?;
+        let lifetime = if direct_address.is_some() {
+            Duration::from_secs(60)
+        } else {
+            PEER_PAIRING_INVITATION_LIFETIME
+        };
         let (qr, pending_state) =
-            sage_peer::create_pairing_invitation(&identity, now, PEER_PAIRING_INVITATION_LIFETIME)
+            sage_peer::create_pairing_invitation(&identity, now, lifetime)
                 .map_err(|error| CoreError::Protocol(format!("Peer invitation failed: {error}")))?;
         let id = Uuid::from_bytes(qr.pairing_id());
         let expires_at_unix_seconds = qr.expires_at_unix_seconds();
-        let qr_payload = qr.to_payload();
+        let qr_payload = match direct_address {
+            Some(address) => sage_peer::encode_direct_invitation(&qr, &identity, address, now)
+                .map_err(|error| CoreError::Protocol(format!("Direct peer invitation failed: {error}")))?,
+            None => Zeroizing::new(qr.to_payload()),
+        };
 
         let mut pending = self.pending_peer_pairings.lock().await;
         pending.retain(|_, entry| entry.expires_at_unix_seconds > now);
@@ -3365,11 +3424,13 @@ impl SageCore {
             PendingPeerPairing {
                 pending: pending_state,
                 expires_at_unix_seconds,
+                direct: direct_address.is_some(),
             },
         );
         Ok(PeerPairingInvitation {
             id,
-            qr_payload: Zeroizing::new(qr_payload),
+            inviter: identity.peer_id(),
+            qr_payload,
             expires_at_unix_seconds,
         })
     }
@@ -3404,6 +3465,7 @@ impl SageCore {
             stream,
             io_timeout,
             None,
+            false,
             confirm_peer,
         )
         .await
@@ -3415,6 +3477,7 @@ impl SageCore {
         stream: S,
         io_timeout: Duration,
         selected_pairing_id: Option<[u8; 16]>,
+        direct: bool,
         confirm_peer: F,
     ) -> CoreResult<sage_peer::PairedPeerStream<S>>
     where
@@ -3429,6 +3492,9 @@ impl SageCore {
         }
         let pending_state = {
             let mut pending = self.pending_peer_pairings.lock().await;
+            if pending.get(&invitation_id).is_some_and(|entry| entry.direct != direct) {
+                return Err(CoreError::AuthenticationFailed);
+            }
             pending.remove(&invitation_id).ok_or_else(|| {
                 CoreError::InvalidAction("Peer invitation is missing or already used".into())
             })?
@@ -3483,13 +3549,31 @@ impl SageCore {
             .peer_pairing_accept
             .try_lock()
             .map_err(|_| CoreError::Busy("A Sage peer pairing accept is already active".into()))?;
-        self.accept_peer_pairing_inner(listener, io_timeout, confirm_peer)
+        self.accept_peer_pairing_inner(listener, None, io_timeout, confirm_peer)
+            .await
+    }
+
+    pub(crate) async fn accept_direct_peer_pairing<F, Fut>(
+        &self,
+        listener: &tokio::net::TcpListener,
+        invitation_id: Uuid,
+        io_timeout: Duration,
+        confirm_peer: F,
+    ) -> CoreResult<sage_peer::PairedPeerStream<tokio::net::TcpStream>>
+    where
+        F: FnOnce(sage_peer::PublicPeerIdentity, String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        // The dedicated TCP listener is private to this invitation. It never
+        // routes another invitation's selector to the shared discovery owner.
+        self.accept_peer_pairing_inner(listener, Some(invitation_id), io_timeout, confirm_peer)
             .await
     }
 
     async fn accept_peer_pairing_inner<F, Fut>(
         &self,
         listener: &tokio::net::TcpListener,
+        expected_invitation: Option<Uuid>,
         io_timeout: Duration,
         confirm_peer: F,
     ) -> CoreResult<sage_peer::PairedPeerStream<tokio::net::TcpStream>>
@@ -3518,11 +3602,16 @@ impl SageCore {
         let pairing_id = sage_peer::pairing_id_from_selector(&selector).map_err(|error| {
             CoreError::Protocol(format!("Peer-pairing selector is invalid: {error}"))
         })?;
+        let invitation_id = Uuid::from_bytes(pairing_id);
+        if expected_invitation.is_some_and(|expected| expected != invitation_id) {
+            return Err(CoreError::AuthenticationFailed);
+        }
         self.complete_peer_pairing_with_selector(
-            Uuid::from_bytes(pairing_id),
+            invitation_id,
             stream,
             io_timeout,
             Some(pairing_id),
+            expected_invitation.is_some(),
             confirm_peer,
         )
         .await
@@ -3547,6 +3636,24 @@ impl SageCore {
     {
         let qr = sage_peer::PairingQr::from_payload(qr_payload)
             .map_err(|error| CoreError::Protocol(format!("Peer QR is invalid: {error}")))?;
+        self.complete_peer_pairing_with_qr(stream, qr, io_timeout, confirm_inviter, confirm_code).await
+    }
+
+    pub(crate) async fn complete_peer_pairing_with_qr<S, F, Fut, G, FutG>(
+        &self,
+        stream: S,
+        qr: sage_peer::PairingQr,
+        io_timeout: Duration,
+        confirm_inviter: F,
+        confirm_code: G,
+    ) -> CoreResult<sage_peer::PairedPeerStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        F: FnOnce(sage_peer::PublicPeerIdentity) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+        G: FnOnce(sage_peer::PublicPeerIdentity, String) -> FutG,
+        FutG: std::future::Future<Output = bool>,
+    {
         let identity = self.local_peer_identity().await?;
         let paired = sage_peer::pair_as_responder(
             stream,
@@ -3562,6 +3669,27 @@ impl SageCore {
         Ok(paired)
     }
 
+    pub(crate) async fn complete_direct_peer_pairing<F, Fut, G, FutG>(
+        &self,
+        invitation: sage_peer::DirectPairingQr,
+        io_timeout: Duration,
+        confirm_inviter: F,
+        confirm_code: G,
+    ) -> CoreResult<sage_peer::PairedPeerStream<tokio::net::TcpStream>>
+    where
+        F: FnOnce(sage_peer::PublicPeerIdentity) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+        G: FnOnce(sage_peer::PublicPeerIdentity, String) -> FutG,
+        FutG: std::future::Future<Output = bool>,
+    {
+        let identity = self.local_peer_identity().await?;
+        let paired = sage_peer::connect_direct_as_responder(
+            invitation, &identity, io_timeout, confirm_inviter, confirm_code,
+        ).await.map_err(peer_pairing_error)?;
+        self.persist_peer_trust(&paired.outcome).await?;
+        Ok(paired)
+    }
+
     async fn persist_peer_trust(&self, outcome: &sage_peer::PairingOutcome) -> CoreResult<()> {
         if outcome.local_peer_id == outcome.trusted_peer.peer_id() {
             return Err(CoreError::AuthenticationFailed);
@@ -3569,7 +3697,15 @@ impl SageCore {
         let vault = self.peer_identity.clone();
         let identity = outcome.trusted_peer;
         let root_key = outcome.trust_material.copy_for_key_store();
-        tokio::task::spawn_blocking(move || vault.store_peer_trust(identity, root_key))
+        let fence = self.peer_trust_changes.clone().lock_owned().await;
+        let sessions = self.companion_sessions.clone();
+        tokio::task::spawn_blocking(move || {
+            let _fence = fence;
+            if vault.load_peer_identity(identity.peer_id())?.is_some() {
+                sessions.stop_peer(identity.peer_id());
+            }
+            vault.store_peer_trust(identity, root_key)
+        })
             .await
             .map_err(|_| CoreError::SecretStore("peer trust worker exited".into()))?
     }
@@ -3580,6 +3716,16 @@ impl SageCore {
     ) -> CoreResult<Option<sage_peer::PublicPeerIdentity>> {
         let vault = self.peer_identity.clone();
         tokio::task::spawn_blocking(move || vault.load_peer_identity(peer_id))
+            .await
+            .map_err(|_| CoreError::SecretStore("paired-peer lookup worker exited".into()))?
+    }
+
+    pub(crate) async fn paired_peer_trust(
+        &self,
+        peer_id: sage_peer::PeerId,
+    ) -> CoreResult<Option<sage_peer::StoredPeerTrust>> {
+        let vault = self.peer_identity.clone();
+        tokio::task::spawn_blocking(move || vault.load_peer_trust(peer_id))
             .await
             .map_err(|_| CoreError::SecretStore("paired-peer lookup worker exited".into()))?
     }
@@ -3610,9 +3756,13 @@ impl SageCore {
     /// Existing network sessions are owned by their caller and must be closed
     /// separately; this method prevents future lookups from recovering trust.
     pub async fn forget_paired_peer(&self, peer_id: sage_peer::PeerId) -> CoreResult<()> {
+        let fence = self.peer_trust_changes.clone().lock_owned().await;
         self.companion_sessions.stop_peer(peer_id);
         let vault = self.peer_identity.clone();
-        tokio::task::spawn_blocking(move || vault.delete_peer_trust(peer_id))
+        tokio::task::spawn_blocking(move || {
+            let _fence = fence;
+            vault.delete_peer_trust(peer_id)
+        })
             .await
             .map_err(|_| CoreError::SecretStore("paired-peer removal worker exited".into()))?
     }
@@ -3625,15 +3775,14 @@ impl SageCore {
         self.check_global_stop(generation)
     }
 
-    pub(crate) async fn native_companion_file(&self, path: std::path::PathBuf) -> CoreResult<std::fs::File> {
+    pub(crate) async fn native_companion_file(&self, path: std::path::PathBuf, control: sage_companion::TransferControl) -> CoreResult<std::fs::File> {
         if path.as_os_str().len() > 4096 || path.to_str().is_none_or(|text| text.chars().any(char::is_control)) {
             return Err(CoreError::InvalidAction("Selected sharing path exceeds its bound".into()));
         }
-        let resolver = self.resolver.clone();
-        tokio::task::spawn_blocking(move || {
-            resolver.prepare_native_selected_read(&path)?;
-            crate::execution::files::PinnedPath::open(&path)?.native_transfer_handle(sage_companion::MAX_FILE_BYTES)
-        }).await.map_err(|_| CoreError::ExecutionFailed("Sharing file preparation worker exited".into()))?
+        let (file, _, _) = crate::companion_share::snapshot_file(
+            self.resolver.clone(), self.config.data_dir.clone(), path, Some(control)
+        ).await?;
+        Ok(file)
     }
 
     pub(crate) async fn native_companion_export(&self, source:std::fs::File, destination:std::path::PathBuf, bytes:u64, sha256:String, control:sage_companion::TransferControl)->CoreResult<()> {
@@ -4095,7 +4244,7 @@ impl SageCore {
         command: crate::commands::SubmissionKey,
         stream_id: Uuid,
     ) -> CoreResult<Uuid> {
-        let intent = crate::intent::compile(&request, &resources).ok_or_else(|| {
+        let intent = self.compile_local_intent(&request, &resources).await?.ok_or_else(|| {
             CoreError::InvalidAction("A streamed prefix must be one complete local action".into())
         })?;
         if intent.steps.len() != 1 {
@@ -4168,7 +4317,14 @@ impl SageCore {
             .ok_or_else(|| {
                 CoreError::InvalidAction("The prepared voice run is no longer active".into())
             })?;
-        let Some(intent) = crate::intent::compile(&request, &resources) else {
+        let intent = match self.compile_local_intent(&request, &resources).await {
+            Ok(intent) => intent,
+            Err(error) => {
+                self.signal_stream_control(stream_id, TaskStatus::Paused);
+                return Err(error);
+            }
+        };
+        let Some(intent) = intent else {
             self.signal_stream_control(stream_id, TaskStatus::Paused);
             return Err(CoreError::InvalidAction(
                 "The completed voice request is outside the local streaming grammar. The prepared app step may already have run and is held for review. Stop this run before sending a changed request.".into(),
@@ -4389,7 +4545,7 @@ impl SageCore {
         resources: &[crate::contracts::ResourceScope],
         key: &crate::commands::SubmissionKey,
     ) -> CoreResult<bool> {
-        let Some(intent) = crate::intent::compile(request, resources) else {
+        let Some(intent) = self.compile_local_intent(request, resources).await? else {
             return Ok(false);
         };
         let _submission = self.submission_lock.lock().await;
@@ -4666,9 +4822,13 @@ impl SageCore {
             model_check_revision,
             folder_check,
         } = submission;
+        let organization_schedule_id = match &authority {
+            RunAuthority::Scheduled { organization_schedule_id, .. } => *organization_schedule_id,
+            _ => None,
+        };
         let (background_expiry, continuation, command) = match authority {
             RunAuthority::Interactive { command } => (None, None, command),
-            RunAuthority::Scheduled { expires_at } => (Some(expires_at), None, None),
+            RunAuthority::Scheduled { expires_at, .. } => (Some(expires_at), None, None),
             RunAuthority::Continued { previous, owner } => (None, Some((*previous, owner)), None),
         };
         self.unlock_storage().await?;
@@ -4781,6 +4941,22 @@ impl SageCore {
                 "task request exceeds the 64-kilobyte limit".into(),
             ));
         }
+        let apply_organization_preview = crate::folder_organization_request::applies_preview(&request);
+        if apply_organization_preview
+            && (conversation_id.is_none()
+                || graph.is_some()
+                || procedure.is_some()
+                || continuation.is_some()
+                || background_expiry.is_some()
+                || streamed_prefix.is_some()
+                || folder_check
+                || model_check.is_some())
+        {
+            return Err(CoreError::InvalidAction(
+                "Apply a folder organization preview from the conversation where you reviewed it."
+                    .into(),
+            ));
+        }
         if let Some(id) = conversation_id
             && self
                 .tasks
@@ -4829,6 +5005,7 @@ impl SageCore {
         task.conversation_id = Some(conversation.id);
         task.message_id = Some(Uuid::new_v4());
         task.background = background_expiry.is_some();
+        task.organization_schedule_id = organization_schedule_id;
         if let Some((previous, _)) = &continuation {
             task.reviewed_skill_bindings = previous.reviewed_skill_bindings.clone();
             self.store.validate_skill_bindings(&task.reviewed_skill_bindings)?;
@@ -4881,6 +5058,7 @@ impl SageCore {
             })
             .map_err(CoreError::InvalidAction)?;
         } else if let Some(graph) = graph {
+            crate::folder_organization::validate_admission(&graph, &task)?;
             task.reviewed_skill_bindings = crate::skills::graph_bindings(&graph)?;
             self.store.validate_skill_bindings(&task.reviewed_skill_bindings)?;
             let graph = if procedure.is_some() {
@@ -4893,13 +5071,16 @@ impl SageCore {
                 crate::workflows::instantiate(&graph, task.id)?
             };
             task.install_plan(graph).map_err(CoreError::InvalidAction)?;
+        } else if apply_organization_preview {
+            let graph = crate::folder_organization::apply_preview(&self.store, &task)?;
+            task.install_plan(graph).map_err(CoreError::InvalidAction)?;
         } else if task.model_connection_check.is_none()
             && continuation.is_none()
             && background_expiry.is_none()
-            && let Some(intent) = crate::intent::compile(
+            && let Some(intent) = self.compile_local_intent(
                 &request,
                 &task.contract.as_ref().expect("new contract").resources,
-            )
+            ).await?
         {
             // A local grammar removes the model round trip, not the broker's
             // policy, scoped file checks, prepared-target checks or verification.
@@ -4916,11 +5097,17 @@ impl SageCore {
             }
             task.install_plan(graph).map_err(CoreError::InvalidAction)?;
             task.intent = Some(binding);
+        } else if streamed_prefix.is_some() {
+            return Err(CoreError::InvalidAction(
+                "The streamed action no longer has a resolved local target".into(),
+            ));
         } else if task.model_connection_check.is_none()
             && continuation.is_none()
             && background_expiry.is_none()
             && streamed_prefix.is_none()
-            && let Some(intent) = crate::intent::native_playback_request(&request)
+            && let Some(intent) = self.ground_local_intent(
+                crate::intent::native_playback_request(&request)
+            ).await?
         {
             // Open the requested native app, but retain the missing playback
             // capability as an explicit incomplete outcome. Never ask a model
@@ -5496,6 +5683,12 @@ impl SageCore {
         if self.runtime.is_stopped(task_id) {
             finish = crate::finalization::Finish::Stop;
         }
+        if matches!(finish, crate::finalization::Finish::Answer(_)) && task.tool_results.iter().any(|result| {
+            result.verdict == crate::contracts::Verdict::Confirmed && task.action_is_current(result.action_id)
+                && task.actions.get(&result.action_id).is_some_and(|state| matches!(state.proposal.expected_outcome, crate::domain::ExpectedOutcome::AirDropReported { .. }))
+        }) {
+            finish = crate::finalization::Finish::Incomplete(crate::airdrop::OS_REPORTED.into());
+        }
         let stopping = matches!(&finish, crate::finalization::Finish::Stop);
         if stopping {
             self.store.stop_control_scope(task.control_scope())?;
@@ -5630,8 +5823,76 @@ impl SageCore {
     ) -> CoreResult<()> {
         self.wait_until_runnable(task_id).await?;
         let initial = self.get_task(task_id).await?;
+        let conversation_request = crate::conversation_request::Request::for_task(&initial);
+        let requested_schedule = crate::schedule_request::for_task(&initial);
+        let requested_organization = crate::folder_organization_request::for_task(&initial);
+        let requested_table_export = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
+            .then(|| crate::pdf_tables_request::for_task(&initial)).flatten();
+        let recent_open = if !initial.workflow_run && !initial.is_setup_check()
+            && initial.model_connection_check.is_none()
+            && self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide
+        {
+            crate::browser_download::recent_open_selector(&initial.request)
+        } else {
+            None
+        };
+        let document_inputs = if self.model.descriptor().id != "unconfigured"
+            && let Some(request) = crate::document_set::Request::fresh(&initial)
+        {
+            if matches!(request, crate::document_set::Request::Finder(_)) {
+                self.update_task(task_id, |task| {
+                    if task.status.is_terminal() || self.runtime.is_stopped(task_id) {
+                        return Err(CoreError::Cancelled);
+                    }
+                    if task.reference_captured {
+                        return Err(CoreError::PermissionRequired(
+                            "Submit a fresh request for the current Finder documents".into(),
+                        ));
+                    }
+                    task.reference_captured = true;
+                    task.touch();
+                    Ok(())
+                }).await?;
+            }
+            Some(request.capture(&self.adapters).await?)
+        } else {
+            None
+        };
+        let mut corrected_document_citations = false;
+        let finder_images = if self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide
+            && self.model.descriptor().id != "unconfigured"
+            && let Some(request) = crate::finder_image_pdf::Request::for_task(&initial)
+        {
+            self.update_task(task_id, |task| {
+                if task.status.is_terminal() || self.runtime.is_stopped(task_id) {
+                    return Err(CoreError::Cancelled);
+                }
+                if task.reference_captured {
+                    return Err(CoreError::PermissionRequired(
+                        "Submit a fresh request for the current Finder selection".into(),
+                    ));
+                }
+                task.reference_captured = true;
+                task.touch();
+                Ok(())
+            }).await?;
+            Some(request.capture(&self.adapters, &self.resolver).await?)
+        } else {
+            None
+        };
+        let share_reference = if self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide
+            && let Some(source) = crate::share_reference::requested_source(&initial)
+        {
+            Some(crate::share_reference::capture(&self.adapters, source).await)
+        } else {
+            None
+        };
         let workflow = initial.workflow_run;
-        let reference_requested = !initial.is_setup_check()
+        let standalone_pdf_subject = crate::pdf_navigation_request::RequestedPdf::standalone_subject(&initial.request);
+        let reference_requested = document_inputs.is_none() && finder_images.is_none()
+            && conversation_request.is_none() && requested_schedule.is_none()
+            && requested_organization.is_none() && recent_open.is_none() && requested_table_export.is_none()
+            && !standalone_pdf_subject && !initial.is_setup_check()
             && crate::context::should_capture_live_reference(
                 &initial.request,
                 workflow,
@@ -5702,6 +5963,24 @@ impl SageCore {
                 CoreError::PermissionRequired("This pre-v2 task needs a new authorized run".into())
             })?;
             contract.validate(task_id)?;
+            if let Some(next) = crate::folder_organization::next(&self.store, &task)? {
+                match next {
+                    crate::folder_organization::Next::Append(graph) => {
+                        let count = graph.nodes.len();
+                        self.update_task(task_id, |task| {
+                            if !task.status.is_active() || self.runtime.is_stopped(task_id) {
+                                return Err(CoreError::Cancelled);
+                            }
+                            task.append_plan_with_exact_dependencies(graph).map_err(CoreError::InvalidAction)
+                        }).await?;
+                        self.publish(CoreEvent::new(Some(task_id), CoreEventKind::PlanGenerated { action_count: count }))?;
+                        continue;
+                    }
+                    crate::folder_organization::Next::Finish(finish) => {
+                        return self.finalize_task(task_id, finish).await.map(|_| ());
+                    }
+                }
+            }
             if !task.ready_actions().is_empty() {
                 let mut needs_repair = false;
                 for (action_id, outcome) in self.execute_ready_actions(task_id).await? {
@@ -5792,8 +6071,24 @@ impl SageCore {
                     continue;
                 }
                 if current.is_complete()
+                    && let Some(summary) = crate::image_pdf_request::completion(&current)
+                {
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(summary))
+                        .await.map(|_| ());
+                }
+                let requested_open = (current.actions.len() == 1
+                    && (crate::local_item_open::RequestedOpen::parse(&current.request).is_some()
+                        || current.current_actions().any(|(_, state)| state.proposal.metadata.contains_key(crate::directory_relocation::REVIEW))))
+                    || crate::browser_download::requested_open_verified(&current);
+                let requested_pdf_match = current.actions.len() == 1
+                    && (standalone_pdf_subject
+                        || crate::pdf_navigation_request::RequestedPdf::single_highlight_occurrence(&current.request).is_some());
+                if current.is_complete()
                     && let Some(selection) = current.tool_results.iter().rev().find(|result| {
-                        matches!(result.tool.as_str(),"select_model_connection"|"create_schedule")
+                        (matches!(result.tool.as_str(),"select_model_connection"|"create_schedule")
+                            || (requested_open && result.tool == "open_local_item")
+                            || (requested_pdf_match && result.tool == "show_pdf_match")
+                            || (current.actions.len() == 1 && requested_table_export.is_some() && result.tool == "export_pdf_tables"))
                             && result.verdict == crate::contracts::Verdict::Confirmed
                     })
                 {
@@ -5809,6 +6104,30 @@ impl SageCore {
             self.set_task_status(task_id, TaskStatus::Planning, "Preparing the next response")
                 .await?;
             let task = self.get_task(task_id).await?;
+            let conversation_action = match conversation_request.as_ref().map(|request| request.next(&task)).transpose()? {
+                Some(crate::conversation_request::Next::Plan(action)) => Some(action),
+                Some(crate::conversation_request::Next::Finish(finish)) => {
+                    return self.finalize_task(task_id, finish).await.map(|_| ());
+                }
+                None => None,
+            };
+            let download_action = crate::browser_download::next_open(&task, recent_open.as_ref())?;
+            let bound_action = conversation_action.as_ref()
+                .map(|action| (action, crate::conversation_request::argument_description(action)))
+                .or_else(|| requested_schedule.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::schedule_request::DESCRIPTION)))
+                .or_else(|| requested_organization.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::folder_organization_request::DESCRIPTION)))
+                .or_else(|| requested_table_export.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::pdf_tables_request::DESCRIPTION)))
+                .or_else(|| download_action.as_ref().map(|action| {
+                    let description = if matches!(action, Action::WatchBrowserDownload { .. }) {
+                        "Verify the most recent completed Chrome download in the requested file types."
+                    } else {
+                        "Open the independently verified download using its default application."
+                    };
+                    (action, description)
+                }));
             let observations = if reference_requested {
                 if !reference_loaded {
                     reference_loaded = true;
@@ -5953,6 +6272,46 @@ impl SageCore {
                     observations,
                 )?
             };
+            let requested_share_recipient: Option<crate::companion_share::RequestedRecipient> =
+                serde_json::from_value(planning.current_state["requested_share_recipient"].clone()).ok();
+            if let Some(capture) = share_reference.as_ref() {
+                crate::share_reference::describe_capture(&mut planning, capture, requested_share_recipient.as_ref(), &task);
+            }
+            let requested_file_metadata = crate::file_metadata_request::describe(&task, &mut planning);
+            let requested_local_open = crate::local_item_open::RequestedOpen::describe(&task, &mut planning);
+            let requested_download = crate::browser_download::describe_selector(&task, &mut planning);
+            let requested_download_open = crate::browser_download::describe_followup(&task, &mut planning);
+            let requested_pdf = crate::pdf_navigation_request::RequestedPdf::describe(&task, &mut planning);
+            let requested_image_pdf = crate::image_pdf_request::OrderedImages::describe(&task, &mut planning);
+            if let Some(selection) = &finder_images {
+                selection.describe(&task, &mut planning);
+            }
+            let document_evidence = crate::document_set::evidence(&task)?;
+            if let Some(evidence) = &document_evidence {
+                evidence.describe(&mut planning);
+                if corrected_document_citations {
+                    planning.trusted_constraints.push("The previous answer omitted or invented source markers. Use every exact supplied marker once or more.".into());
+                }
+            } else if let Some(inputs) = &document_inputs {
+                inputs.describe(&mut planning);
+            }
+            let requested_image_pdf_open = crate::image_pdf_request::describe_open(&task, &mut planning);
+            let literal_application_target_absent = if task.model_connection_check.is_none()
+                && let Some(candidate) = crate::intent::compile(&task.request, &[])
+            {
+                self.ground_local_intent(Some(candidate)).await?.is_none()
+            } else {
+                false
+            };
+            // Keep provider-side and broker-side semantic checks consistent.
+            // This is a fresh native routing observation, never model-supplied
+            // a persistent authorization to skip application validation.
+            if literal_application_target_absent {
+                planning.current_state["literal_application_target_absent"] = json!(true);
+            }
+            if let Some((action, description)) = bound_action {
+                crate::model_arguments::offer_bound_action(action, &mut planning, description)?;
+            }
             let pending_model = self.model.pin();
             tokio::pin!(pending_model);
             let model = loop {
@@ -5971,7 +6330,8 @@ impl SageCore {
             let destination = model.provider.data_destination()?;
             let tool_catalog = if task.model_connection_check.is_none() {
                 crate::tool_discovery::apply(&mut planning,task.tool_selection.as_ref(),
-                    task.tool_selection_rounds,task.tool_results.len()>task.tool_selection_result_count,
+                    task.tool_selection_rounds, requested_download_open.is_none() && requested_image_pdf_open.is_none()
+                        && task.tool_results.len()>task.tool_selection_result_count,
                     model.provider.tool_schema_limit())?
             } else { None };
             if let Some(feedback)=&task.planner_argument_feedback {
@@ -5991,10 +6351,20 @@ impl SageCore {
                     return Err(crate::model_configuration::model_changed());
                 }
             }
+            let user_clarifications = self.store.user_clarifications(&task)?;
+            let share_clarifications = if share_reference.is_some() || offered_tools.contains("share_with_device") {
+                user_clarifications.clone()
+            } else {
+                Vec::new()
+            };
+            let questions = user_clarifications.iter()
+                .map(|reply| crate::decisions::question_key(&reply.question))
+                .collect::<BTreeSet<_>>();
             let context = TurnContext {
                 planning,
                 previous_calls: crate::model::previous_tool_calls(&task)?,
-                results: task
+                user_clarifications,
+                results: document_evidence.as_ref().map(|evidence| evidence.results.clone()).unwrap_or_else(|| task
                     .tool_results
                     .iter()
                     .rev()
@@ -6003,7 +6373,7 @@ impl SageCore {
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
-                    .collect(),
+                    .collect()),
                 destination: destination.clone(),
             };
             let release_payload = model.provider.data_release_payload(&context)?;
@@ -6036,6 +6406,40 @@ impl SageCore {
             };
             self.wait_until_runnable(task_id).await?;
             model.ensure_current()?;
+            let turn = turn.and_then(|mut turn| {
+                if let Some((action, _)) = bound_action {
+                    crate::model_arguments::require_bound_action(action, &turn)?;
+                }
+                if let ModelTurn::Actions(graph) = &mut turn {
+                    if matches!(bound_action, Some((Action::CreateSchedule { .. }, _))) {
+                        graph.nodes[0].proposal.metadata.insert(crate::schedule_request::FILE_PLAN_MARKER.into(), "1".into());
+                    }
+                    crate::share_reference::bind_graph(graph, share_reference.as_ref(), &task, &share_clarifications, requested_share_recipient.as_ref())?;
+                    crate::finder_image_pdf::bind_graph(graph, finder_images.as_ref())?;
+                    if let Some(filter) = &requested_file_metadata {
+                        crate::file_metadata_request::validate_proposals(graph, filter)?;
+                    }
+                    if let Some(requested) = &requested_local_open {
+                        requested.validate_proposals(graph)?;
+                    }
+                    if let Some(selector) = &requested_download {
+                        crate::browser_download::validate_proposals(graph, selector)?;
+                    }
+                    if let Some(source) = &requested_download_open {
+                        crate::browser_download::validate_followup(graph, source)?;
+                    }
+                    if let Some(requested) = &requested_pdf {
+                        requested.validate_proposals(graph)?;
+                    }
+                    if let Some(requested) = &requested_image_pdf {
+                        requested.validate_proposals(graph)?;
+                    }
+                    if let Some(source) = &requested_image_pdf_open {
+                        crate::image_pdf_request::validate_open(graph, source)?;
+                    }
+                }
+                Ok(turn)
+            });
             let turn=match turn {
                 Ok(turn)=>turn,
                 Err(CoreError::ModelArguments(feedback)) if task.model_connection_check.is_none()
@@ -6076,6 +6480,20 @@ impl SageCore {
                     != check.provider_sha256
                 {
                     return Err(crate::model_configuration::model_changed());
+                }
+            }
+            if let ModelTurn::Actions(graph) = &turn
+                && let Some(Action::AskUser { question }) = graph.nodes.iter()
+                    .map(|node| &node.proposal.action)
+                    .find(|action| matches!(action, Action::AskUser { .. }))
+            {
+                if graph.nodes.len() > 1 {
+                    return Err(CoreError::Model(crate::model::QUESTION_TURN_REQUIRED.into()));
+                }
+                if questions.contains(&crate::decisions::question_key(question)) {
+                    return Err(CoreError::Model(
+                        "Sage asked the same question more than once and could not continue.".into(),
+                    ));
                 }
             }
             let turn = match turn {
@@ -6151,7 +6569,9 @@ impl SageCore {
                 }
                 turn => turn,
             };
-            let turn = crate::model::guard_named_application_plan(&task.request, turn);
+            let turn = crate::model::guard_named_application_plan_with_resolution(
+                &task.request, turn, literal_application_target_absent,
+            );
             match turn {
                 ModelTurn::Answer(answer) if task.model_connection_check.is_some() => {
                     return self
@@ -6161,9 +6581,38 @@ impl SageCore {
                 ModelTurn::Actions(_) if task.model_connection_check.is_some() => {
                     return Err(CoreError::Model("The connection check returned tool actions instead of the requested answer. No tool was executed.".into()));
                 }
-                ModelTurn::Answer(answer) => return self.finish_answer(task_id, answer).await,
+                ModelTurn::Answer(answer) => {
+                    if let Some(evidence) = &document_evidence {
+                        match evidence.answer(&answer) {
+                            Ok(answer) => return self.finish_answer(task_id, answer).await,
+                            Err(_) if !corrected_document_citations => {
+                                corrected_document_citations = true;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if document_inputs.is_some() {
+                        return Err(CoreError::VerificationFailed(
+                            "The selected documents were not read and verified.".into(),
+                        ));
+                    }
+                    return self.finish_answer(task_id, answer).await;
+                }
                 ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) | ModelTurn::ToolSelection(_) => unreachable!("planning metadata turns were handled above"),
-                ModelTurn::Actions(graph) => {
+                ModelTurn::Actions(mut graph) => {
+                    if document_evidence.is_some() {
+                        return Err(CoreError::Model(
+                            "The verified document set is ready for an answer.".into(),
+                        ));
+                    }
+                    crate::document_set::expand(&mut graph, &task, document_inputs.as_ref(), &self.adapters).await?;
+                    crate::folder_organization::validate_admission(&graph, &task)?;
+                    let download_open_step = match graph.nodes.as_slice() {
+                        [node] if requested_download_open.is_some()
+                            && matches!(node.proposal.action, Action::OpenLocalItem { .. }) => Some(node.proposal.id),
+                        _ => None,
+                    };
                     let count = graph.nodes.len();
                     if task.actions.len().saturating_add(count) > contract.max_steps as usize {
                         self.finalize_task(task_id, crate::finalization::Finish::Interrupted {
@@ -6178,7 +6627,11 @@ impl SageCore {
                                 return Err(CoreError::ApprovalRejected("A skill changed during this task".into()));
                             }
                         }
-                        task.append_plan(graph).map_err(CoreError::InvalidAction)
+                        task.append_plan(graph).map_err(CoreError::InvalidAction)?;
+                        if let Some(open_step) = download_open_step {
+                            crate::browser_download::bind_open_followup(task, open_step)?;
+                        }
+                        Ok(())
                     })
                     .await?;
                     self.publish(CoreEvent::new(
@@ -6263,6 +6716,12 @@ impl SageCore {
     async fn finish_answer(&self, task_id: Uuid, answer: String) -> CoreResult<()> {
         self.wait_until_runnable(task_id).await?;
         let task = self.get_task(task_id).await?;
+        if let Some(explanation) = crate::image_pdf_request::unfulfilled(&task) {
+            return self.finalize_task(
+                task_id,
+                crate::finalization::Finish::Incomplete(explanation.into()),
+            ).await.map(|_| ());
+        }
         let repeated_request =
             crate::model::reject_action_request_echo(&task.request, &answer).is_err();
         let safe_deferral = crate::model::normalize_safe_action_deferral(&answer);
@@ -6553,6 +7012,13 @@ impl SageCore {
         if !task.action_is_current(action_id) {
             return Ok(());
         }
+        let no_automatic_retry = task.actions.get(&action_id).is_some_and(|state| {
+            crate::airdrop::prepared(&state.proposal) || matches!(state.proposal.action, Action::OpenLocalItem { .. } | Action::WatchBrowserDownload { .. } | Action::ShowPdfMatch { .. } | Action::ComposeImagePdf { .. })
+                || crate::folder_organization::is_member(&state.proposal)
+                || matches!(state.proposal.action, Action::OrganizeFolder { .. })
+                || (matches!(state.proposal.action, Action::OpenConversation { .. })
+                    && crate::conversation_request::Request::for_task(&task).is_some())
+        });
         let confirmed = task
             .actions
             .get(&action_id)
@@ -6591,6 +7057,7 @@ impl SageCore {
         };
         Err(StepFailure {
             recoverable: !may_have_executed
+                && !no_automatic_retry
                 && !matches!(
                     error,
                     CoreError::ApprovalRejected(_)
@@ -6632,17 +7099,21 @@ impl SageCore {
         let raw = if crate::plan_bindings::has_input(&raw) {
             let store = self.store.clone();
             let binding_task = task.clone();
-            crate::execution::io::bounded_read(move |_| {
-                crate::plan_bindings::materialize(&binding_task, &raw, &store)
+            crate::execution::io::bounded_read(move |cancelled| {
+                crate::plan_bindings::materialize(&binding_task, &raw, &store, cancelled)
             })
             .await?
         } else {
             raw
         };
-        let resolver = self.resolver.clone();
-        let mut proposal =
-            crate::execution::io::bounded_read(move |_| resolver.prepare_proposal(&raw)).await?;
-        self.enforce_interaction_mode(&proposal.action)?;
+        self.enforce_interaction_mode(&raw.action)?;
+        crate::share_reference::require_fresh_task(&raw, &task)?;
+        let mut proposal = if matches!(raw.action, Action::OpenLocalItem { .. }) {
+            crate::directory_relocation::prepare_open(&self.store, &self.resolver, &task, raw).await?
+        } else {
+            let resolver = self.resolver.clone();
+            crate::execution::io::bounded_read(move |_| resolver.prepare_proposal(&raw)).await?
+        };
         if let Action::OpenBrowserTab { application, .. } = &proposal.action
             && task.dependencies.get(&action_id).is_some_and(|dependencies| {
                 dependencies.iter().any(|id| {
@@ -6677,8 +7148,71 @@ impl SageCore {
         }
         let availability = self.current_availability().await;
         self.compiler.compile(proposal.clone(), &availability)?;
+        if matches!(proposal.action, Action::ComposeImagePdf { .. }) {
+            crate::finder_image_pdf::prepare(&self.adapters, &self.resolver, &mut proposal).await?;
+        }
+        if matches!(proposal.action, Action::ExportPdfTables { .. }) {
+            if matches!(proposal.action, Action::ExportPdfTables { source: None, .. })
+                && (task.background || task.workflow_run || task.recovery_attempt
+                    || task.continuation_of.is_some()
+                    || !crate::pdf_tables_request::explicit_current_pdf(&task.request))
+            {
+                return Err(CoreError::PermissionRequired(
+                    "Name an exact PDF or make a fresh request about the current PDF.".into(),
+                ));
+            }
+            crate::pdf_tables::prepare(&self.adapters, &self.resolver, &mut proposal).await?;
+        }
+        if matches!(proposal.action, Action::ShowPdfMatch { .. }) {
+            if matches!(proposal.action, Action::ShowPdfMatch { path: None, .. })
+                && (task.background || task.workflow_run || task.recovery_attempt
+                    || task.continuation_of.is_some()
+                    || !crate::pdf_navigation_request::explicit_current_reference(&task.request))
+            {
+                return Err(CoreError::PermissionRequired(
+                    "Name an exact PDF or make a fresh request referring to the current PDF.".into(),
+                ));
+            }
+            crate::pdf_navigation::prepare(&self.adapters, &self.resolver, &mut proposal).await?;
+        }
+        if matches!(proposal.action, Action::OpenLocalItem { .. }) {
+            self.wait_until_runnable(task_id).await?;
+            crate::local_item_open::bind(&self.adapters, &mut proposal).await?;
+            crate::directory_relocation::refresh(&self.store, &self.resolver, &task, &proposal).await?;
+            if let Some((source, _)) = crate::image_pdf_request::verified_source(&task) {
+                let review = crate::local_item_open::Review::from_proposal(&proposal)?;
+                if review.path == source.path
+                    && (review.stamp.regular_file_bytes() != Some(source.bytes)
+                        || review.stamp.stamp_digest()? != source.stamp_sha256)
+                {
+                    return Err(CoreError::VerificationFailed(
+                        "The PDF changed after its page order was verified".into(),
+                    ));
+                }
+            }
+            if !proposal.metadata.contains_key(crate::plan_bindings::PATH_RECIPE_KEY)
+                && let Some(source) = crate::browser_download::followup_source(&task)
+            {
+                let review = crate::local_item_open::Review::from_proposal(&proposal)?;
+                if review.path == source.path {
+                    crate::execution::io::bounded_read(move |cancelled| {
+                        source.require_stamp(&review.stamp, cancelled)
+                    }).await?;
+                }
+            }
+        }
+        if matches!(proposal.action, Action::WatchBrowserDownload { .. }) {
+            crate::browser_download::prepare(&self.adapters, &self.resolver, &mut proposal).await?;
+        }
         if matches!(proposal.action, Action::CreateSchedule { .. }) {
             proposal = crate::schedule_control::prepare_async(self.resolver.clone(), proposal, task.created_at).await?;
+        }
+        let organization_budget = task.contract.as_ref()
+            .map_or(0, |contract| (contract.max_steps as usize).saturating_sub(task.actions.len()));
+        if matches!(proposal.action, Action::OrganizeFolder { .. }) {
+            proposal = crate::folder_organization::prepare(
+                &self.store, &self.adapters, &task, proposal, organization_budget,
+            ).await?;
         }
         if crate::model_control::is_control(&proposal.action) {
             crate::model_control::prepare(&self.model, &mut proposal)?;
@@ -6689,6 +7223,15 @@ impl SageCore {
         if crate::device_control::is_control(&proposal.action) {
             proposal = crate::device_control::prepare(self.store.clone(), self.peer_identity.clone(), proposal).await?;
         }
+        if proposal.action.sharing_request().is_some() {
+            let contract = task.contract.as_ref()
+                .ok_or_else(|| CoreError::PermissionRequired("Missing task scope".into()))?;
+            self.companion_share.prepare(&mut proposal, contract, &task).await?;
+        }
+        if matches!(proposal.action,Action::OpenConversation { .. }) {
+            crate::conversation_request::require_current_search(&self.store, &task, &proposal)?;
+            crate::conversation_navigation::prepare(&self.store,&self.adapters,&mut proposal).await?;
+        }
         if crate::conversation_control::is_control(&proposal.action) {
             self.store.prepare_conversation_control(&mut proposal)?;
         }
@@ -6696,7 +7239,7 @@ impl SageCore {
             self.audio.prepare(&mut proposal).await?;
         }
         if proposal.action.domain() == crate::domain::ExecutionDomain::Browser
-            && !matches!(proposal.action, Action::OpenBrowserTab { .. })
+            && !matches!(proposal.action, Action::OpenBrowserTab { .. } | Action::WatchBrowserDownload { .. })
         {
             let target: crate::browser_target::BrowserTarget = serde_json::from_value(
                 self.adapters
@@ -6986,10 +7529,15 @@ impl SageCore {
             self.prepare_application_interaction(&mut proposal, None)
                 .await?;
         }
-        if !matches!(proposal.action, Action::SearchFiles { .. }) {
+        if !matches!(proposal.action, Action::SearchFiles { .. } | Action::MoveFile { .. })
+            && crate::document_set::member(&proposal)?.is_none()
+        {
             crate::verification::bind_required_outcome(&mut proposal)?;
         }
         self.files.prepare(&mut proposal).await?;
+        let organization_member = crate::folder_organization::authorize_member(&self.store, &task, &proposal).await?;
+        let scheduled_organization = matches!(proposal.action, Action::OrganizeFolder { .. })
+            && crate::folder_organization::scheduled_authority(&self.store, &task, &proposal)?;
         let prepared = crate::contracts::PreparedAction::new(
             &proposal,
             task.tool_results
@@ -7022,7 +7570,7 @@ impl SageCore {
                 .contract
                 .as_ref()
                 .is_some_and(|scope| scope.covers(&proposal.action));
-        let mut approved = false;
+        let mut approved = organization_member || scheduled_organization;
         match decision {
             PolicyDecision::Deny { reason, .. } => {
                 self.publish(CoreEvent::new(
@@ -7039,7 +7587,7 @@ impl SageCore {
                 explanation,
                 digest,
             } => {
-                if crate::policy::requires_explicit_user_approval(&proposal.action, scoped, risk) {
+                if !approved && crate::policy::requires_explicit_user_approval(&proposal.action, scoped, risk) {
                     let explanation = format!("{explanation}\n\n{}", prepared.preview);
                     self.await_approval(&proposal, risk, explanation, digest)
                         .await?;
@@ -7087,8 +7635,8 @@ impl SageCore {
             let binding_task = self.get_task(task_id).await?;
             let bound = proposal.clone();
             let store = self.store.clone();
-            let rebound = crate::execution::io::bounded_read(move |_| {
-                crate::plan_bindings::materialize(&binding_task, &bound, &store)
+            let rebound = crate::execution::io::bounded_read(move |cancelled| {
+                crate::plan_bindings::materialize(&binding_task, &bound, &store, cancelled)
             })
             .await?;
             if rebound != proposal {
@@ -7136,6 +7684,9 @@ impl SageCore {
                     proposal.metadata["browser_open_session"].clone(),
                 );
             }
+        } else if matches!(refreshed.action, Action::WatchBrowserDownload { .. }) {
+            refreshed.target_resource = proposal.target_resource.clone();
+            crate::browser_download::refresh(&self.adapters, &self.resolver, &refreshed).await?;
         } else if refreshed.action.domain() == crate::domain::ExecutionDomain::Browser {
             let expected: crate::browser_target::BrowserTarget =
                 serde_json::from_str(proposal.metadata.get("browser_target").ok_or_else(
@@ -7161,12 +7712,32 @@ impl SageCore {
             }
         } else if matches!(refreshed.action, Action::CreateSchedule { .. }) {
             refreshed = crate::schedule_control::prepare_async(self.resolver.clone(), refreshed, task.created_at).await?;
+        } else if matches!(refreshed.action, Action::OrganizeFolder { .. }) {
+            refreshed = crate::folder_organization::prepare(
+                &self.store, &self.adapters, &task, refreshed, organization_budget,
+            ).await?;
         } else if crate::model_control::is_control(&refreshed.action) {
             crate::model_control::prepare(&self.model, &mut refreshed)?;
         } else if crate::memory_control::is_control(&refreshed.action) {
             refreshed = crate::memory_control::prepare(self.store.clone(), task.clone(), refreshed).await?;
         } else if crate::device_control::is_control(&refreshed.action) {
             refreshed = crate::device_control::prepare(self.store.clone(), self.peer_identity.clone(), refreshed).await?;
+        } else if refreshed.action.sharing_request().is_some() {
+            self.companion_share.refresh(&refreshed).await?;
+        } else if matches!(refreshed.action,Action::OpenConversation { .. }) {
+            crate::conversation_navigation::refresh(&self.store,&self.adapters,&refreshed).await?;
+            let current = self.get_task(task_id).await?;
+            crate::conversation_request::require_current_search(&self.store, &current, &refreshed)?;
+        } else if matches!(refreshed.action, Action::OpenLocalItem { .. }) {
+            crate::local_item_open::refresh(&self.adapters, &refreshed).await?;
+            crate::directory_relocation::refresh(&self.store, &self.resolver, &task, &refreshed).await?;
+        } else if matches!(refreshed.action, Action::ShowPdfMatch { .. }) {
+            refreshed.target_resource = proposal.target_resource.clone();
+            crate::pdf_navigation::refresh(&self.adapters, &self.resolver, &refreshed).await?;
+        } else if matches!(refreshed.action, Action::ComposeImagePdf { .. }) {
+            crate::image_pdf::refresh(&self.resolver, &refreshed).await?;
+        } else if matches!(refreshed.action, Action::ExportPdfTables { .. }) {
+            crate::pdf_tables::refresh(&self.adapters, &self.resolver, &refreshed).await?;
         } else if crate::conversation_control::is_control(&refreshed.action) {
             self.store.prepare_conversation_control(&mut refreshed)?;
         } else if matches!(refreshed.action, Action::ChangeSetting { .. }) {
@@ -7194,6 +7765,14 @@ impl SageCore {
             return Err(CoreError::ApprovalRejected(
                 "Resource changed while awaiting approval.".into(),
             ));
+        }
+        if organization_member {
+            let current = self.get_task(task_id).await?;
+            crate::folder_organization::authorize_member(&self.store, &current, &refreshed).await?;
+        }
+        if scheduled_organization {
+            let current = self.get_task(task_id).await?;
+            crate::folder_organization::scheduled_authority(&self.store, &current, &refreshed)?;
         }
         self.enforce_interaction_mode(&refreshed.action)?;
         let availability = self.current_availability().await;
@@ -7231,19 +7810,46 @@ impl SageCore {
         } else {
             "native"
         };
-        let grant = if let Some(session) = self.adapters.session_id(domain).await {
+        let worker = if let Some(session) = crate::folder_organization::history_session(&proposal)? {
+            if self.adapters.session_id("browser").await.as_ref() != Some(&session) {
+                return Err(crate::download_rename::changed());
+            }
+            Some(session)
+        } else {
+            self.adapters.session_id(domain).await
+        };
+        let grant = if let Some(session) = worker {
             self.capabilities.bind_worker(grant.id, session).await?
         } else {
             grant
+        };
+        let pdf_passage = if matches!(proposal.action, Action::ShowPdfMatch { semantic: true, .. }) {
+            if stream_endpoints.is_some() {
+                return Err(CoreError::InvalidAction("PDF passage search does not use procedure streams.".into()));
+            }
+            // A local search can end without a highlight. Keep the journal in
+            // preparation until the broker has a passage ready for the viewer.
+            let run = self.runtime.current(task_id)?;
+            Some(tokio::select! {
+                biased;
+                _ = run.cancelled() => return Err(CoreError::Cancelled),
+                prepared = self.broker.prepare_pdf_passage(&compiled, &implementation, &grant, &self.model) => prepared?,
+            })
+        } else {
+            None
         };
         self.commit_dispatch(task_id, &prepared, Some(&grant), &implementation.operation)
             .await?;
         self.store
             .update_working_memory(&self.get_task(task_id).await?)?;
         self.checkpoint_audit().await?;
-        let execution =
-            self.broker
-                .execute_with_streams(&compiled, &implementation, &grant, stream_endpoints);
+        let execution = async {
+            if let Some(passage) = pdf_passage {
+                passage.execute(&self.adapters, &compiled).await
+            } else {
+                self.broker.execute_with_streams(&compiled, &implementation, &grant, stream_endpoints).await
+            }
+        };
         tokio::pin!(execution);
         let executor_started = std::time::Instant::now();
         let execution_result = loop {
@@ -8222,7 +8828,7 @@ impl SageCore {
         ))
     }
 
-    async fn get_task(&self, task_id: Uuid) -> CoreResult<Task> {
+    pub(crate) async fn get_task(&self, task_id: Uuid) -> CoreResult<Task> {
         let mut task = self
             .tasks
             .read()
@@ -11080,7 +11686,9 @@ impl SageCore {
                 crate::skills::validate_template(&skill)?;
                 for node in &skill.graph.nodes {
                     let mut proposal = self.resolver.prepare_proposal(&node.proposal)?;
-                    crate::verification::bind_required_outcome(&mut proposal)?;
+                    if !matches!(proposal.action, Action::OrganizeFolder { .. }) {
+                        crate::verification::bind_required_outcome(&mut proposal)?;
+                    }
                     self.enforce_interaction_mode(&proposal.action)?;
                     self.compiler
                         .validate_template(proposal, &self.current_availability().await)?;
@@ -11114,6 +11722,8 @@ impl SageCore {
             }
             "save_schedule" => {
                 let mut schedule: crate::workflows::Schedule = serde_json::from_str(&command.json)?;
+                schedule.file_plan = None;
+                schedule.organization_scope = None;
                 schedule.resources = command
                     .background_resources
                     .iter()
@@ -11246,6 +11856,11 @@ impl SageCore {
             .supports_feature("native", "application_window_control_v1")
             .await
             && permission;
+        availability.local_item_opening = permission
+            && self.adapters.supports_feature("native", crate::local_item_open::FEATURE).await;
+        availability.pdf_navigation = self.adapters.supports_feature("native", crate::pdf_navigation::FEATURE).await;
+        availability.image_pdf = crate::document_worker_process::image_pdf::is_available();
+        availability.pdf_tables = crate::document_worker_process::pdf_tables::is_available();
         availability.native_activation = self
             .adapters
             .supports_feature("native", "application_activation_v1")
@@ -11261,11 +11876,13 @@ impl SageCore {
                 .adapters
                 .supports_feature("browser", "browser_tab_opening_v2")
                 .await;
+        availability.browser_download_watch = crate::browser_download::ready(&self.adapters).await;
         availability.native_inspection = permission
             && self
                 .adapters
                 .supports_feature("native", "application_inspection_v1")
                 .await;
+        availability.conversation_navigation = self.adapters.supports_feature("native",crate::conversation_navigation::FEATURE).await;
         availability.browser_dom = self.adapters.available("browser").await;
         availability
     }
@@ -11277,11 +11894,20 @@ impl SageCore {
         let interaction_mode = self.interaction_mode();
         default_tools()
             .into_iter()
+            // The unified tool resolves saved routes. The paired-only action
+            // remains executable for plans recorded before this tool existed.
+            .filter(|tool| tool.name != "share_with_companion")
             .filter(|tool| interaction_mode.permits_tool(&tool.name))
             .filter(|tool| match tool.executor.as_str() {
                 "browser" if tool.name == "open_browser_tab" => availability.browser_tab_opening,
+                "browser" if tool.name == "watch_browser_download" => availability.browser_download_watch,
                 "browser" => availability.browser_dom,
+                "native" if tool.name == "open_conversation" => availability.conversation_navigation,
                 "native" if tool.name == "open_application" => availability.accessibility,
+                "native" if tool.name == "open_local_item" => availability.local_item_opening,
+                "native" if tool.name == "show_pdf_match" => availability.pdf_navigation,
+                "native" if tool.name == "compose_image_pdf" => availability.image_pdf,
+                "native" if tool.name == "export_pdf_tables" => availability.pdf_tables,
                 "native" if tool.name == "close_application" => close_available,
                 "native" if tool.name == "inspect_application" => availability.native_inspection,
                 "native" if tool.name == "set_application_control" => {
@@ -11466,6 +12092,42 @@ impl SageCore {
         let task = self.get_task(task_id).await?;
         let availability = self.current_availability().await;
         for state in task.actions.values() {
+            if state.status == ActionStatus::Succeeded
+                && matches!(state.proposal.action, Action::ComposeImagePdf { .. })
+            {
+                let result = task.tool_results.iter().find(|result| {
+                    task.action_is_current(state.proposal.id)
+                        && result.action_id == state.proposal.id
+                        && result.tool == "compose_image_pdf"
+                        && result.verdict == crate::contracts::Verdict::Confirmed
+                        && result.label.scope_id == task.id
+                }).ok_or_else(|| CoreError::VerificationFailed(
+                    "The earlier PDF creation has no current verified file result.".into(),
+                ))?;
+                let produced = crate::image_pdf::VerifiedImagePdf::from_verified(&state.proposal, &result.output)?;
+                crate::execution::io::bounded_read(move |_| produced.fresh_stamp()).await?;
+                continue;
+            }
+            if state.status == ActionStatus::Succeeded
+                && matches!(state.proposal.action, Action::WatchBrowserDownload { .. })
+            {
+                let result = task.tool_results.iter().find(|result| {
+                    task.action_is_current(state.proposal.id)
+                        && result.action_id == state.proposal.id
+                        && result.tool == "watch_browser_download"
+                        && result.verdict == crate::contracts::Verdict::Confirmed
+                        && result.label.scope_id == task.id
+                }).ok_or_else(|| CoreError::VerificationFailed(
+                    "The earlier download watch has no current verified file result.".into(),
+                ))?;
+                let completed = crate::browser_download::CompletedDownload::from_verified(
+                    &state.proposal, &result.output,
+                )?;
+                crate::execution::io::bounded_read(move |cancelled| completed.fresh_stamp(cancelled)).await?;
+                // The browser lease is retired. Preserve its earlier verified
+                // result without issuing a new watch or duplicating evidence.
+                continue;
+            }
             // A running action may already have changed the outside world.
             // Only repeat it if its declared outcome can be independently observed.
             if matches!(
@@ -11514,6 +12176,7 @@ impl SageCore {
                     root,
                     query,
                     max_results,
+                    filter,
                 } = &state.proposal.action
                 {
                     if let Some(output) = confirmed_output {
@@ -11524,6 +12187,7 @@ impl SageCore {
                             root.clone(),
                             query.clone(),
                             *max_results,
+                            filter.clone(),
                         )
                         .await?;
                         serde_json::to_value(report)?
@@ -11549,7 +12213,13 @@ impl SageCore {
                 )
                 .await?;
             } else if state.status != ActionStatus::Skipped {
-                let proposal = self.resolver.prepare_proposal(&state.proposal)?;
+                let proposal = if state.proposal.metadata.contains_key(crate::plan_bindings::PATH_RECIPE_KEY) {
+                    // A deferred path is checked before its first approval,
+                    // once the producing action has a verified result.
+                    state.proposal.clone()
+                } else {
+                    self.resolver.prepare_proposal(&state.proposal)?
+                };
                 if let PolicyDecision::Deny { reason, .. } = self.policy.evaluate(
                     &proposal,
                     &PolicyContext {
@@ -11589,6 +12259,19 @@ impl SageCore {
 
     fn validate_trigger(&self, schedule: &crate::workflows::Schedule) -> CoreResult<()> {
         use crate::domain::{ActionProposal, Condition, ExpectedOutcome};
+        if let Some(file_plan) = &schedule.file_plan
+            && (schedule.workflow_id.is_some()
+                || crate::schedule_request::file_plan(&schedule.request).as_ref() != Some(file_plan))
+        {
+            return Err(CoreError::ApprovalRejected(
+                "The saved scheduled file steps changed. Review the schedule again.".into(),
+            ));
+        }
+        if crate::folder_organization::schedule_scope(&self.resolver, schedule.file_plan.as_ref(), &schedule.resources)?
+            != schedule.organization_scope
+        {
+            return Err(CoreError::ApprovalRejected("The organization folder changed. Review the schedule again.".into()));
+        }
         let condition = match &schedule.trigger {
             crate::workflows::Trigger::FolderChanged { path } => {
                 Some(Condition::FileExists { path: path.clone() })
@@ -11865,10 +12548,13 @@ impl SageCore {
                     continue;
                 };
                 let result = async {
-                    let graph = schedule
-                        .workflow_id
-                        .map(|id| self.store.workflow_graph(id, Uuid::new_v4()))
-                        .transpose()?;
+                    let graph = if let Some(plan) = &schedule.file_plan {
+                        Some(plan.graph(Uuid::new_v4(), schedule.request.clone()))
+                    } else {
+                        schedule.workflow_id
+                            .map(|id| self.store.workflow_graph(id, Uuid::new_v4()))
+                            .transpose()?
+                    };
                     let skill_lineages = schedule
                         .workflow_id
                         .map(|id| self.store.workflow_skill_lineages(id))
@@ -11887,6 +12573,7 @@ impl SageCore {
                                     "A background run requires an authorization expiry".into(),
                                 )
                             })?,
+                            organization_schedule_id: schedule.organization_scope.as_ref().map(|_| schedule.id),
                         },
                         skill_lineages,
                         streamed_prefix: None,
@@ -12697,6 +13384,33 @@ mod tests {
                 .await,
             Err(CoreError::Busy(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn dedicated_pairing_listener_only_accepts_its_exact_invitation() {
+        let (_data, core) = crate::preparation::tests::core();
+        let address = "192.168.7.22:46823".parse().unwrap();
+        let direct = core.create_peer_pairing_invitation_for(Some(address)).await.unwrap();
+        let unrelated = core.create_peer_pairing_invitation().await.unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut selector = b"SGS1".to_vec();
+        selector.extend_from_slice(unrelated.id.as_bytes());
+        tokio::io::AsyncWriteExt::write_all(&mut peer, &selector).await.unwrap();
+        let result = core.accept_direct_peer_pairing(&listener, direct.id, Duration::from_secs(1), |_, _| async {
+            panic!("another invitation must never reach confirmation")
+        }).await;
+        assert!(matches!(result, Err(CoreError::AuthenticationFailed)));
+
+        // A discovery listener or direct test transport must not consume the
+        // signed direct invitation from its dedicated listener's operation.
+        let (wrong_route, _peer) = tokio::io::duplex(256);
+        let result = core.complete_peer_pairing(direct.id, wrong_route, Duration::from_secs(1), |_, _| async {
+            panic!("a different pairing route must never request confirmation")
+        }).await;
+        assert!(matches!(result, Err(CoreError::AuthenticationFailed)));
+        assert!(core.cancel_peer_pairing_invitation(direct.id).await);
+        assert!(core.cancel_peer_pairing_invitation(unrelated.id).await);
     }
 
     #[tokio::test]
@@ -19917,6 +20631,160 @@ mod tests {
             }],
         })
     }
+    struct FileMetadataSearchProvider(Action);
+
+    #[async_trait]
+    impl ModelProvider for FileMetadataSearchProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            if context.results.is_empty() {
+                return Ok(proposal_turn(context.planning.task_id, self.0.clone()));
+            }
+            let [result] = context.results.as_slice() else {
+                panic!("Expected one verified search result");
+            };
+            assert_eq!(result.verdict, crate::contracts::Verdict::Confirmed);
+            assert_eq!(result.output["bytes_examined"], 0);
+            assert_eq!(result.output["results"][0]["path"], "recent.txt");
+            Ok(ModelTurn::Answer("Found recent.txt.".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn file_metadata_search_uses_the_selected_scope_and_independently_verifies_the_filter() {
+        exercise_file_metadata_search(None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the selected local 2B model running on Ollama"]
+    async fn local_2b_can_request_a_filtered_file_metadata_search() {
+        let model = std::env::var("SAGE_COMPANION_TEST_MODEL").unwrap();
+        let provider = crate::openai_provider::OpenAIResponsesProvider::configured(
+            crate::secrets::SecretBytes::new(Vec::new()),
+            model,
+            "http://127.0.0.1:11434/api/chat",
+        )
+        .unwrap();
+        exercise_file_metadata_search(Some(Arc::new(provider))).await;
+    }
+
+    async fn exercise_file_metadata_search(provider: Option<Arc<dyn ModelProvider>>) {
+        use crate::execution::search::{
+            FileSearchFilter, FileTimestamp, TimestampWindow, query_digest,
+        };
+        let data = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let from: chrono::DateTime<Utc> = "2026-01-15T08:00:00Z".parse().unwrap();
+        let before = from + chrono::Duration::hours(1);
+        let window = TimestampWindow {
+            field: FileTimestamp::Modified,
+            from,
+            before,
+        };
+        let inside = from + chrono::Duration::minutes(30);
+        for (name, time) in [
+            ("recent.txt", inside),
+            ("older.txt", from - chrono::Duration::hours(1)),
+            ("different.pdf", inside),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, [0xff, 0x00]).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(time.into())
+                .unwrap();
+        }
+        let filter = FileSearchFilter {
+            extensions: vec!["txt".into()],
+            timestamp: Some(window),
+        };
+        let expected_filter = filter.clone();
+        let real = provider.is_some();
+        let provider = provider.unwrap_or_else(|| {
+            Arc::new(FileMetadataSearchProvider(Action::SearchFiles {
+                root: root.clone(),
+                query: String::new(),
+                max_results: 5,
+                filter: Some(filter),
+            }))
+        });
+        let core = SageCore::new(CoreConfig::for_test(data.path()), provider).unwrap();
+        let request = format!(
+            "Find .txt files in {} modified from {} inclusive to {} exclusive. Use metadata only, and return the matching file names.",
+            root.display(),
+            from.to_rfc3339(),
+            before.to_rfc3339(),
+        );
+        let id = core
+            .submit_scoped(
+                request,
+                None,
+                false,
+                None,
+                vec![crate::contracts::ResourceScope {
+                    root,
+                    effects: [crate::contracts::Effect::Read].into(),
+                }],
+            )
+            .await
+            .unwrap();
+        let task = timeout(Duration::from_secs(if real { 120 } else { 15 }), async {
+            loop {
+                let task = core.get_task(id).await.unwrap();
+                if !task.status.is_active()
+                    || matches!(
+                        task.status,
+                        TaskStatus::WaitingForUser | TaskStatus::WaitingForApproval
+                    )
+                {
+                    return task;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            task.status,
+            TaskStatus::Succeeded,
+            "{:?}, actions {:?}",
+            task.final_outcome,
+            task.actions.values().map(|state| (&state.proposal.action, state.status, &state.error))
+                .collect::<Vec<_>>()
+        );
+        let [result] = task.tool_results.as_slice() else {
+            panic!("Expected one completed search");
+        };
+        let action = &task.actions[&result.action_id].proposal;
+        let Action::SearchFiles { query, filter: Some(actual), .. } = &action.action else {
+            panic!("Expected a filtered file search, got {:?}", action.action);
+        };
+        assert!(query.is_empty());
+        assert_eq!(actual.timestamp, expected_filter.timestamp);
+        let [extension] = actual.extensions.as_slice() else {
+            panic!("Expected one extension filter");
+        };
+        assert!(extension.trim_start_matches('.').eq_ignore_ascii_case("txt"));
+        let expected = query_digest(query, Some(actual)).unwrap();
+        assert_eq!(result.output["query_sha256"], expected);
+        assert_eq!(result.output["bytes_examined"], 0);
+        assert_eq!(result.output["results"][0]["path"], "recent.txt");
+        assert_eq!(result.output["results"].as_array().unwrap().len(), 1);
+        assert_eq!(result.output["results"][0]["kind"], "metadata");
+        assert_eq!(result.output["complete"], true);
+        assert!(
+            matches!(&action.expected_outcome, ExpectedOutcome::FilesSearched {query_sha256, ..} if *query_sha256 == expected)
+        );
+    }
     #[async_trait]
     impl ModelProvider for ResultLoopProvider {
         fn descriptor(&self) -> ProviderDescriptor {
@@ -20058,6 +20926,331 @@ mod tests {
             result.tool_results[0].label.sensitivity,
             crate::contracts::Sensitivity::Private
         );
+    }
+
+    struct ConversationOpeningProvider;
+
+    #[async_trait]
+    impl ModelProvider for ConversationOpeningProvider {
+        fn descriptor(&self) -> ProviderDescriptor { UnconfiguredModelProvider.descriptor() }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> { unreachable!() }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> { unreachable!() }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            assert!(!serde_json::to_string(&context).unwrap().contains("PRIVATE_HISTORY_NATIVE_ONLY"));
+            if let [tool] = context.planning.available_tools.as_slice() {
+                assert_eq!(context.planning.current_state["planning_phase"], crate::tool_discovery::ARGUMENT_PHASE);
+                let arguments = tool.input_schema["properties"].as_object().unwrap()
+                    .iter().map(|(name, field)| (name.clone(), field.get("const").unwrap().clone()))
+                    .collect::<serde_json::Map<_,_>>();
+                return crate::model::parse_turn(&json!({
+                    "goal":"Resolve the requested local conversation", "answer":"",
+                    "actions":[{"kind":tool.name, "payload":arguments, "depends_on":[]}]
+                }).to_string(), context.planning.task_id);
+            }
+            assert!(context.planning.available_tools.iter().any(|tool| tool.name == "open_conversation"));
+            match context.results.last() {
+                None => Ok(proposal_turn(context.planning.task_id, Action::SearchConversations {
+                    query: "application notes".into(), include_messages: true, archived: None, max_results: 10, cursor: None,
+                })),
+                Some(result) if result.tool == "search_conversations" => {
+                    let page: crate::conversation_control::SearchPage = serde_json::from_value(result.output.clone())?;
+                    assert_eq!(page.matches.len(), 1);
+                    let found = &page.matches[0];
+                    Ok(proposal_turn(context.planning.task_id, Action::OpenConversation {
+                        id: found.conversation.id, expected_digest: found.digest.clone(),
+                    }))
+                }
+                Some(result) if result.tool == "execution_interrupted" =>
+                    Ok(ModelTurn::Answer("The conversation opening was not completed.".into())),
+                Some(result) => {
+                    assert_eq!(result.tool, "open_conversation");
+                    assert_eq!(result.verdict, crate::contracts::Verdict::Confirmed);
+                    Ok(ModelTurn::Answer("Opened the matching conversation.".into()))
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn conversation_search_opens_only_an_exact_independently_observed_native_view() {
+        use ConversationCase::*;
+        for case in [ArchivedTitle, ChangedAnchor, FalseRender, DifferentView] {
+            exercise_conversation_opening(case, Arc::new(ConversationOpeningProvider)).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn conversation_open_requires_a_complete_unique_current_lookup() {
+        use ConversationCase::*;
+        for case in [Topic, AmbiguousTopic, ChangedSearch, ExactTitleList] {
+            exercise_conversation_opening(case, Arc::new(ConversationOpeningProvider)).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires the selected Ollama 2B model; native view is simulated"]
+    async fn local_2b_finds_and_opens_previous_conversations() {
+        let model = std::env::var("SAGE_CONVERSATION_TEST_MODEL").unwrap();
+        assert_eq!(model, "qwen3.5:2b-q4_K_M");
+        let provider = Arc::new(crate::openai_provider::OpenAIResponsesProvider::configured(
+            crate::secrets::SecretBytes::new(Vec::new()),
+            model,
+            "http://127.0.0.1:11434/api/chat",
+        ).unwrap());
+        for case in [ConversationCase::Topic, ConversationCase::ArchivedTitle] {
+            exercise_conversation_opening(case, provider.clone()).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ConversationCase {
+        ArchivedTitle,
+        Topic,
+        AmbiguousTopic,
+        ChangedSearch,
+        ExactTitleList,
+        ChangedAnchor,
+        FalseRender,
+        DifferentView,
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exercise_conversation_opening(case: ConversationCase, provider: Arc<dyn ModelProvider>) {
+        use ConversationCase::*;
+        use sage_protocol::sage::ipc::v2 as wire;
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (request, title, query, archive, messages) = match case {
+            ArchivedTitle => ("Open the archived planning discussion.", "Admissions planning", "planning", Some(true), false),
+            Topic | AmbiguousTopic | ChangedSearch => ("Find our conversation where we discussed my pipeline review.",
+                "Observatory inventory", "pipeline review", None, true),
+            ExactTitleList => ("Find archived chats titled “Layout metrics”.", "Layout metrics", "Layout metrics", Some(true), false),
+            ChangedAnchor | FalseRender | DifferentView => ("Find and open our previous discussion of my applications",
+                "Admissions planning", "application notes", None, true),
+        };
+        let data = tempdir().unwrap();
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()), provider, Arc::new(MemorySecretStore::default()),
+        ).unwrap();
+        let target = core.store.ensure_conversation(None, title).unwrap();
+        core.store.update_conversation(target.id, title, false, true).unwrap();
+        core.store.append_message(&crate::knowledge::Message {
+            id: Uuid::new_v4(), conversation_id: target.id, task_id: None, role: "user".into(),
+            content: format!("{query}: PRIVATE_HISTORY_NATIVE_ONLY"),
+            provenance: crate::domain::Provenance::user(), created_at: Utc::now(),
+        }).unwrap();
+        if case == AmbiguousTopic {
+            core.store.ensure_conversation(None, "Second pipeline review").unwrap();
+        }
+        if case == ArchivedTitle {
+            core.store.ensure_conversation(None, "Unarchived planning decoy").unwrap();
+        }
+        if case == ExactTitleList {
+            let decoy = core.store.ensure_conversation(None, "Layout metrics draft").unwrap();
+            core.store.update_conversation(decoy.id, &decoy.title, false, true).unwrap();
+        }
+        let session = Uuid::new_v4().to_string();
+        let (requests, mut rx) = tokio::sync::mpsc::channel(8);
+        core.adapters.register("native", &session, wire::ClientKind::Macos as i32,
+            crate::execution::bridge::AdapterEndpoint { requests, cancellations: None, terminate: tokio::sync::watch::channel(false).0 },
+            &[crate::conversation_navigation::FEATURE.into()]).await.unwrap();
+        let preparations = Arc::new(AtomicUsize::new(0));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let observations = Arc::new(AtomicUsize::new(0));
+        let (worker_core, worker_preparations, worker_executions, worker_observations) = (
+            Arc::clone(&core), Arc::clone(&preparations), Arc::clone(&executions), Arc::clone(&observations),
+        );
+        let worker = tokio::spawn(async move {
+            let mut prepared = None;
+            let mut readback = None;
+            while let Some(request) = rx.recv().await {
+                let payload: serde_json::Value = serde_json::from_str(&request.json).unwrap();
+                let result = match request.operation.as_str() {
+                    "reference" if matches!(case, ChangedAnchor | FalseRender | DifferentView) => json!({"available":false}),
+                    "application_identity" => {
+                        assert_eq!(case, ArchivedTitle);
+                        assert_eq!(payload["application"], "archived planning discussion");
+                        assert_eq!(payload["allow_missing"], true);
+                        assert!(request.grant.is_none());
+                        json!({"resolution":"not_found"})
+                    }
+                    "prepare_conversation_view" => {
+                        assert_eq!(worker_preparations.fetch_add(1, Ordering::SeqCst), 0);
+                        assert_eq!(payload["conversation_id"], target.id.to_string());
+                        let anchor = json!({"binding_id":Uuid::new_v4(),"conversation_id":target.id,
+                            "metadata_digest":payload["metadata_digest"],"view_revision":Uuid::new_v4(),
+                            "expires_at_unix_ms":Utc::now().timestamp_millis()+30_000});
+                        prepared = Some(anchor.clone());
+                        anchor
+                    }
+                    "check_conversation_view" => {
+                        assert_eq!(payload["anchor"], *prepared.as_ref().unwrap());
+                        if case == ChangedSearch {
+                            worker_core.store.ensure_conversation(None, "Another pipeline review").unwrap();
+                        }
+                        let mut anchor = payload["anchor"].clone();
+                        if case == ChangedAnchor { anchor["view_revision"] = json!(Uuid::new_v4()); }
+                        anchor
+                    }
+                    "execute" => {
+                        assert_eq!(worker_executions.fetch_add(1, Ordering::SeqCst), 0);
+                        let grant = request.grant.as_ref().unwrap();
+                        assert_eq!(grant.worker_session, session);
+                        assert_eq!(grant.resource, Some(wire::execution_grant::Resource::ConversationView(target.id.to_string())));
+                        assert!(request.application_target.is_none());
+                        let view = payload["view_json"].as_str().unwrap();
+                        assert!(view.contains("PRIVATE_HISTORY_NATIVE_ONLY"));
+                        assert_eq!(payload["anchor"], *prepared.as_ref().unwrap());
+                        let anchor = prepared.as_ref().unwrap();
+                        let result = json!({"binding_id":anchor["binding_id"],"conversation_id":target.id,
+                            "metadata_digest":anchor["metadata_digest"],"content_digest":format!("{:x}",Sha256::digest(view.as_bytes())),
+                            "view_revision":Uuid::new_v4(),"rendered":case!=FalseRender,"visible":true});
+                        readback = Some(result.clone());
+                        result
+                    }
+                    "observe_conversation_view" => {
+                        worker_observations.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(payload["anchor"], *prepared.as_ref().unwrap());
+                        let mut result = readback.clone().unwrap();
+                        if case == DifferentView { result["conversation_id"] = json!(Uuid::new_v4()); }
+                        result
+                    }
+                    unexpected => panic!("Unexpected operation: {unexpected}"),
+                };
+                worker_core.adapters.complete(&session, wire::AdapterResult {
+                    request_id: request.request_id, success: true, json: result.to_string(),
+                    effect_state: if request.operation == "execute" { wire::AdapterEffectState::Dispatched as i32 } else { 0 },
+                    ..Default::default()
+                }).await.unwrap();
+            }
+        });
+        let mut events = core.events().subscribe();
+        let task_id = core.submit_task(request).await.unwrap();
+        let mut approvals = 0;
+        timeout(Duration::from_secs(45), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let CoreEventKind::ApprovalRequested { approval_id, action_id, digest, .. } = event.kind {
+                    approvals += 1;
+                    assert_eq!(approvals, 1, "only the exact history search needs review");
+                    let task = core.get_task(task_id).await.unwrap();
+                    assert!(matches!(&task.actions[&action_id].proposal.action,
+                        Action::SearchConversations { query: actual, include_messages, archived, max_results: 10, cursor:None }
+                        if actual == query && *include_messages == messages && *archived == archive));
+                    core.resolve_approval(approval_id, task_id, action_id, &digest,
+                        ApprovalResolution::Approved { native_authentication_satisfied:false }).await.unwrap();
+                }
+                if !core.get_task(task_id).await.unwrap().status.is_active() { break; }
+            }
+        }).await.expect("conversation navigation run did not settle");
+        let task = completed(&core, task_id).await;
+        assert!(task.intent.is_none());
+        assert_eq!(task.request, request);
+        assert_eq!(approvals, 1, "{case:?}: {:?}", task.final_outcome);
+        assert_ne!(task.conversation_id, Some(target.id));
+        assert!(!serde_json::to_string(&task.tool_results).unwrap().contains("PRIVATE_HISTORY_NATIVE_ONLY"));
+        assert_eq!(preparations.load(Ordering::SeqCst), usize::from(!matches!(case, AmbiguousTopic | ExactTitleList)));
+        assert_eq!(executions.load(Ordering::SeqCst), usize::from(matches!(case, ArchivedTitle | Topic | FalseRender | DifferentView)));
+        assert_eq!(observations.load(Ordering::SeqCst), usize::from(matches!(case, ArchivedTitle | Topic | DifferentView)));
+        let outcome = task.final_outcome.as_ref().unwrap();
+        match case {
+            ArchivedTitle | Topic => {
+                assert_eq!(task.status, TaskStatus::Succeeded, "{outcome:?}");
+                assert_eq!(task.completed_count(), 2);
+                assert_eq!(task.tool_results.last().unwrap().verdict, crate::contracts::Verdict::Confirmed);
+                assert!(outcome.contains(title));
+            }
+            ExactTitleList => {
+                assert_eq!(task.status, TaskStatus::Succeeded, "{outcome:?}");
+                assert_eq!(task.completed_count(), 1);
+                assert!(outcome.contains(title));
+                assert!(!outcome.contains("draft"));
+            }
+            _ => {
+                assert_ne!(task.status, TaskStatus::Succeeded, "{outcome:?}");
+                if case == AmbiguousTopic {
+                    assert!(outcome.contains("Observatory inventory"));
+                    assert!(outcome.contains("Second pipeline review"));
+                }
+                if case == ChangedSearch {
+                    assert!(outcome.contains("The reviewed conversation search changed"));
+                }
+            }
+        }
+        println!("{case:?} {task_id} {:?}: {outcome:?}", task.status);
+        worker.abort();
+    }
+
+    struct RepeatedClarificationProvider;
+
+    #[async_trait]
+    impl ModelProvider for RepeatedClarificationProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            UnconfiguredModelProvider.descriptor()
+        }
+        async fn create_plan(&self, _: PlanningContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn replan(&self, _: ReplanContext) -> CoreResult<ActionGraph> {
+            unreachable!()
+        }
+        async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
+            let question = if context.results.is_empty() {
+                assert!(context.user_clarifications.is_empty());
+                "Which edition should I use?"
+            } else {
+                let [reply] = context.user_clarifications.as_slice() else {
+                    panic!("the verified native reply must reach the planner")
+                };
+                assert_eq!(reply.action_id, context.results[0].action_id);
+                assert_eq!(reply.answer, "The 2025 edition.");
+                assert_eq!(reply.question, "Which edition should I use?");
+                "WHICH  edition should I use!"
+            };
+            Ok(proposal_turn(context.planning.task_id, Action::AskUser { question: question.into() }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verified_clarification_cannot_be_reasked_or_substituted() {
+        let data = tempdir().unwrap();
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(RepeatedClarificationProvider),
+            Arc::new(MemorySecretStore::default()),
+        ).unwrap();
+        let mut events = core.events().subscribe();
+        let task_id = core.submit_task("Find the requested edition.").await.unwrap();
+        let mut questions = 0;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if let CoreEventKind::QuestionRequested { question_id, action_id, .. } = event.kind {
+                    questions += 1;
+                    assert_eq!(questions, 1, "the repeated question must never reach the UI");
+                    assert!(core.answer_question(question_id, Uuid::new_v4(), action_id, "Wrong task.".into()).await.is_err());
+                    core.answer_question(question_id, task_id, action_id, "The 2025 edition.".into()).await.unwrap();
+                }
+                if !core.get_task(task_id).await.unwrap().status.is_active() { break; }
+            }
+        }).await.unwrap();
+        assert_eq!(questions, 1);
+        let mut task = completed(&core, task_id).await;
+        assert_eq!(task.actions.len(), 1);
+        assert_eq!(task.status, TaskStatus::Partial);
+        assert!(task.final_outcome.as_ref().unwrap().contains("same question"));
+        assert_eq!(core.store.user_clarifications(&task).unwrap().len(), 1);
+        // The successful action and label are insufficient without matching
+        // the actual authenticated decision in the encrypted store.
+        task.tool_results[0].output["answer"] = json!("Result text pretends to be user input");
+        assert!(core.store.user_clarifications(&task).unwrap().is_empty());
+        task.tool_results[0].output["answer"] = json!("The 2025 edition.");
+        task.tool_results[0].label.scope_id = Uuid::new_v4();
+        assert!(core.store.user_clarifications(&task).unwrap().is_empty());
     }
 
     struct ConversationManagementProvider {
@@ -20252,8 +21445,7 @@ mod tests {
                 Action::ForgetDevicePreference { id: device.id, expected_revision: directory.revision, expected_digest: directory.digest()? }
             } else {
                 let name = self.supplied_name.clone().or_else(|| {
-                    context.results.iter().find(|result| result.tool == "ask_user")
-                        .and_then(|result| result.output["answer"].as_str()).map(str::to_owned)
+                    context.user_clarifications.last().map(|reply| reply.answer.clone())
                 });
                 let Some(name) = name else {
                     return Ok(proposal_turn(context.planning.task_id, Action::AskUser { question: "What AirDrop name should I remember for your iPhone?".into() }));
@@ -20822,6 +22014,340 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires the selected Ollama 2B model and uses an isolated schedule store"]
+    async fn local_2b_binds_weekly_and_file_condition_schedules() {
+        use chrono::{Datelike, Timelike};
+        use crate::{contracts::{Effect, ResourceScope, Verdict}, workflows::Trigger};
+        let model = std::env::var("SAGE_SCHEDULE_TEST_MODEL").unwrap();
+        assert_eq!(model, "qwen3.5:2b-q4_K_M");
+        let provider = Arc::new(crate::openai_provider::OpenAIResponsesProvider::configured(
+            crate::secrets::SecretBytes::new(Vec::new()),
+            model,
+            "http://127.0.0.1:11434/api/chat",
+        ).unwrap());
+        for weekly in [true, false] {
+            let data = tempdir().unwrap();
+            let files = tempdir().unwrap();
+            let folder = files.path().canonicalize().unwrap();
+            let source = folder.join("schedule-evidence.txt");
+            let request = if weekly {
+                format!("Every Sunday at 8 PM, list files in {folder:?}.")
+            } else {
+                format!("When the file {source:?} exists, read it.")
+            };
+            let secrets = Arc::new(MemorySecretStore::default());
+            let core = SageCore::new_with_secret_store(
+                CoreConfig::for_test(data.path()), provider.clone(), secrets.clone(),
+            ).unwrap();
+            let mut events = core.events().subscribe();
+            let task_id = core.submit_task(request).await.unwrap();
+            let (approval_id, action_id, digest) = timeout(Duration::from_secs(50), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if let CoreEventKind::ApprovalRequested { approval_id, action_id, digest, .. } = event.kind {
+                        break (approval_id, action_id, digest);
+                    }
+                    if !core.get_task(task_id).await.unwrap().status.is_active() {
+                        panic!("schedule did not reach its exact review: {:?}", core.get_task(task_id).await.unwrap().final_outcome);
+                    }
+                }
+            }).await.expect("the selected model did not reach schedule review");
+            let waiting = core.get_task(task_id).await.unwrap();
+            assert!(matches!(waiting.actions[&action_id].proposal.action, Action::CreateSchedule { .. }));
+            assert!(waiting.contract.unwrap().resources.is_empty());
+            assert!(core.store.schedules().unwrap().is_empty());
+            core.scheduler_tick(&mut Default::default()).await.unwrap();
+            core.resolve_approval(
+                approval_id, task_id, action_id, &digest,
+                ApprovalResolution::Approved { native_authentication_satisfied: false },
+            ).await.unwrap();
+            let creator = completed(&core, task_id).await;
+            assert_eq!(creator.status, TaskStatus::Succeeded, "{:?}", creator.final_outcome);
+            assert_eq!(creator.completed_count(), 1);
+            assert_eq!(creator.tool_results[0].output["future_task_pending"], true);
+            let saved = core.store.schedule(action_id).unwrap().unwrap();
+            assert!(saved.enabled && saved.last_task_id.is_none());
+            assert_eq!(saved.resources, [ResourceScope { root: folder.clone(), effects: BTreeSet::from([Effect::Read]) }]);
+            assert_eq!(saved.file_plan, crate::schedule_request::file_plan(&saved.request));
+            assert!(saved.file_plan.is_some());
+            core.scheduler_tick(&mut Default::default()).await.unwrap();
+            assert!(core.store.schedule(action_id).unwrap().unwrap().last_task_id.is_none());
+            if weekly {
+                assert!(matches!(saved.trigger, Trigger::Weekly { weekdays, hour: 20, minute: 0 } if weekdays == BTreeSet::from([6])));
+                let next = saved.next_run_at.with_timezone(&chrono::Local);
+                assert_eq!((next.weekday(), next.hour(), next.minute()), (chrono::Weekday::Sun, 20, 0));
+                assert_eq!(saved.request, format!("list files in {folder:?}."));
+                assert_eq!(saved.remaining_runs, 100);
+                println!("Weekly schedule verified with Sunday at 20:00 local time and a read scope.");
+                continue;
+            }
+            assert_eq!(saved.request, format!("Read {source:?}"));
+            assert_eq!(saved.remaining_runs, 1);
+            drop(core);
+            let core = SageCore::new_with_secret_store(
+                CoreConfig::for_test(data.path()), Arc::new(UnconfiguredModelProvider), secrets,
+            ).unwrap();
+            let reopened = core.store.schedule(action_id).unwrap().unwrap();
+            assert_eq!(reopened.file_plan, saved.file_plan);
+            std::fs::write(&source, "Verified fixture text after the trigger.").unwrap();
+            core.scheduler_tick(&mut Default::default()).await.unwrap();
+            let finished = core.store.schedule(action_id).unwrap().unwrap();
+            assert!(!finished.enabled);
+            assert_eq!(finished.remaining_runs, 0);
+            let run = finished.last_task_id.expect("the new file must trigger one run");
+            assert_ne!(run, task_id);
+            let settled = timeout(Duration::from_secs(50), async {
+                loop {
+                    let task = core.get_task(run).await.unwrap();
+                    if !task.status.is_active() {
+                        break task;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await;
+            let outcome = match settled {
+                Ok(task) => task,
+                Err(_) => {
+                    let task = core.get_task(run).await.unwrap();
+                    core.control_task(run, TaskStatus::Cancelled).await.unwrap();
+                    panic!("scheduled read did not settle: {:?}", task.status);
+                }
+            };
+            assert_eq!(outcome.status, TaskStatus::Succeeded, "{:?}", outcome.final_outcome);
+            assert!(outcome.background && outcome.workflow_run);
+            assert_eq!(outcome.contract.as_ref().unwrap().resources, saved.resources);
+            assert_eq!(outcome.completed_count(), 1);
+            assert!(outcome.tool_results.iter().any(|result| {
+                result.tool == "read_file" && result.verdict == Verdict::Confirmed
+                    && result.output["text"] == "Verified fixture text after the trigger."
+            }));
+            core.scheduler_tick(&mut Default::default()).await.unwrap();
+            assert_eq!(core.store.schedule(action_id).unwrap().unwrap().last_task_id, Some(run));
+            println!("File-condition schedule reopened, ran its reviewed steps once, and verified the fixture read.");
+        }
+    }
+
+    #[tokio::test]
+    async fn edited_instructions_cannot_dispatch_a_stale_reviewed_schedule_plan() {
+        use crate::{
+            contracts::{Effect, ResourceScope},
+            workflows::{Schedule, Trigger},
+        };
+        let data = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let folder = files.path().canonicalize().unwrap();
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            Arc::new(MemorySecretStore::default()),
+        ).unwrap();
+        let approved_request = format!("Read {:?}", folder.join("approved.txt"));
+        let now = Utc::now();
+        let schedule = Schedule {
+            id: Uuid::new_v4(),
+            name: "Scoped fixture".into(),
+            request: format!("Read {:?}", folder.join("different.txt")),
+            conversation_id: Uuid::new_v4(),
+            workflow_id: None,
+            file_plan: crate::schedule_request::file_plan(&approved_request),
+            organization_scope: None,
+            trigger: Trigger::Once { at: now },
+            resources: vec![ResourceScope { root: folder, effects: BTreeSet::from([Effect::Read]) }],
+            expires_at: Some(now + ChronoDuration::minutes(5)),
+            remaining_runs: 1,
+            enabled: true,
+            next_run_at: now,
+            last_task_id: None,
+            last_condition: false,
+            trigger_pending: false,
+            last_error: None,
+        };
+        assert!(schedule.file_plan.is_some());
+        core.store.save_schedule(&schedule).unwrap();
+        core.scheduler_tick(&mut Default::default()).await.unwrap();
+        let saved = core.store.schedule(schedule.id).unwrap().unwrap();
+        assert!(!saved.enabled && saved.last_task_id.is_none());
+        assert!(saved.last_error.unwrap().contains("scheduled file steps changed"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum OrganizationTriggerTest {
+        File { replace_folder: bool },
+        WeeklyReview,
+        WeeklyDue,
+    }
+
+    async fn exercise_scheduled_organization(
+        provider: Arc<dyn ModelProvider>,
+        scenario: OrganizationTriggerTest,
+    ) {
+        use chrono::{Datelike, Timelike};
+        let data = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let folder = files.path().canonicalize().unwrap().join("reviewed");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("outline.txt"), b"Approved schedule fixture").unwrap();
+        let trigger = folder.join(".ready");
+        let live_due = matches!(scenario, OrganizationTriggerTest::WeeklyDue).then(|| {
+            // Schedule a real local-calendar occurrence with enough time for
+            // the planner and review. No clock or saved definition is edited.
+            let minute = (Utc::now().timestamp() + 85).div_euclid(60) * 60;
+            chrono::DateTime::from_timestamp(minute, 0).unwrap()
+        });
+        let request = match scenario {
+            OrganizationTriggerTest::WeeklyReview => {
+                format!("Every Sunday at 8 PM, organize files in {folder:?} by extension.")
+            }
+            OrganizationTriggerTest::WeeklyDue => {
+                let due = live_due.unwrap().with_timezone(&chrono::Local);
+                format!("Every {} at {}, organize files in {folder:?} by extension.",
+                    due.weekday(), due.format("%H:%M"))
+            }
+            OrganizationTriggerTest::File { .. } => {
+                format!("When the file {trigger:?} exists, organize files in {folder:?} by extension.")
+            }
+        };
+        let secrets = Arc::new(MemorySecretStore::default());
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()), provider, secrets.clone(),
+        ).unwrap();
+        let mut events = core.events().subscribe();
+        let task_id = core.submit_task(request).await.unwrap();
+        let (approval_id, schedule_id, digest) = timeout(Duration::from_secs(45), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.task_id == Some(task_id)
+                    && let CoreEventKind::ApprovalRequested { approval_id, action_id, digest, explanation, .. } = event.kind
+                {
+                    assert!(explanation.contains("Group eligible files"));
+                    assert!(explanation.contains(folder.to_str().unwrap()));
+                    break (approval_id, action_id, digest);
+                }
+                let state = core.get_task(task_id).await.unwrap();
+                assert!(state.status.is_active(), "{:?}", state.final_outcome);
+            }
+        }).await.expect("organization schedule did not reach review");
+        assert!(core.store.schedules().unwrap().is_empty());
+        assert!(!folder.join("TXT").exists());
+        core.resolve_approval(approval_id, task_id, schedule_id, &digest,
+            ApprovalResolution::Approved { native_authentication_satisfied: false },
+        ).await.unwrap();
+        let created = completed(&core, task_id).await;
+        assert_eq!(created.status, TaskStatus::Succeeded, "{:?}", created.final_outcome);
+        assert_eq!(created.completed_count(), 1);
+        assert!(created.contract.unwrap().resources.is_empty());
+        let schedule = core.store.schedule(schedule_id).unwrap().unwrap();
+        assert!(schedule.organization_scope.is_some() && schedule.last_task_id.is_none());
+        assert!(!folder.join("TXT").exists());
+        if matches!(scenario, OrganizationTriggerTest::WeeklyReview) {
+            let due = schedule.next_run_at.with_timezone(&chrono::Local);
+            assert_eq!((due.weekday(), due.hour(), due.minute()), (chrono::Weekday::Sun, 20, 0));
+            println!("Weekly organization stored with the exact Sunday 20:00 local due time.");
+            return;
+        }
+        if let Some(due) = live_due {
+            assert_eq!(schedule.next_run_at, due);
+        }
+        core.scheduler_tick(&mut Default::default()).await.unwrap();
+        assert!(core.store.schedule(schedule_id).unwrap().unwrap().last_task_id.is_none());
+        drop(core);
+        let core = SageCore::new_with_secret_store(
+            CoreConfig::for_test(data.path()), Arc::new(UnconfiguredModelProvider), secrets,
+        ).unwrap();
+        let mut events = core.events().subscribe();
+        let replace_folder = matches!(scenario, OrganizationTriggerTest::File { replace_folder: true });
+        if replace_folder {
+            std::fs::rename(&folder, folder.with_file_name("previous")).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("outline.txt"), b"Replacement folder").unwrap();
+        }
+        let fired = if let Some(due) = live_due {
+            core.start_scheduler();
+            timeout(Duration::from_secs(115), async {
+                loop {
+                    let current = core.store.schedule(schedule_id).unwrap().unwrap();
+                    if current.last_task_id.is_some() || !current.enabled {
+                        assert!(Utc::now() >= due);
+                        break current;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("the real weekly scheduler did not dispatch")
+        } else {
+            std::fs::write(&trigger, b"ready").unwrap();
+            core.scheduler_tick(&mut Default::default()).await.unwrap();
+            core.store.schedule(schedule_id).unwrap().unwrap()
+        };
+        if replace_folder {
+            assert!(!fired.enabled);
+            assert!(fired.last_task_id.is_none());
+            assert!(fired.last_error.unwrap().contains("organization folder changed"));
+            assert!(!folder.join("TXT").exists());
+            assert!(folder.with_file_name("previous").join("outline.txt").is_file());
+            return;
+        }
+        if live_due.is_some() {
+            assert!(fired.enabled);
+            assert_eq!(fired.remaining_runs, 99);
+            assert!(fired.next_run_at > Utc::now() + ChronoDuration::days(6));
+        } else {
+            assert!(!fired.enabled);
+            assert_eq!(fired.remaining_runs, 0);
+        }
+        let run = fired.last_task_id.expect("the reviewed schedule should dispatch one organization run");
+        let outcome = completed(&core, run).await;
+        assert_eq!(outcome.status, TaskStatus::Succeeded, "{:?}", outcome.final_outcome);
+        assert!(outcome.workflow_run && outcome.background && outcome.rollback_available);
+        assert_eq!(outcome.organization_schedule_id, Some(schedule_id));
+        assert_eq!(outcome.completed_count(), 3);
+        assert!(outcome.final_outcome.unwrap().contains("Moved and verified 1 file"));
+        assert_eq!(std::fs::read(folder.join("TXT/outline.txt")).unwrap(), b"Approved schedule fixture");
+        assert!(!folder.join("outline.txt").exists());
+        assert_eq!(trigger.is_file(), live_due.is_none());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event.kind, CoreEventKind::ApprovalRequested { .. }));
+        }
+        core.scheduler_tick(&mut Default::default()).await.unwrap();
+        assert_eq!(core.store.schedule(schedule_id).unwrap().unwrap().last_task_id, Some(run));
+        if live_due.is_some() {
+            println!("The live weekly clock fired the reviewed organization once after profile reopen and verified its move.");
+        } else {
+            println!("Reviewed organization fired once after profile reopen and verified its move.");
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_organization_schedule_fires_once_and_rejects_a_replaced_folder() {
+        let provider = Arc::new(crate::folder_organization::tests::PlanProvider);
+        exercise_scheduled_organization(provider.clone(), OrganizationTriggerTest::File { replace_folder: false }).await;
+        exercise_scheduled_organization(provider, OrganizationTriggerTest::File { replace_folder: true }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the selected Ollama 2B model on loopback"]
+    async fn local_2b_binds_weekly_and_file_condition_organization() {
+        let model = std::env::var("SAGE_ORGANIZATION_TEST_MODEL").unwrap();
+        assert_eq!(model, "qwen3.5:2b-q4_K_M");
+        let provider = Arc::new(crate::openai_provider::OpenAIResponsesProvider::configured(
+            crate::secrets::SecretBytes::new(Vec::new()), model, "http://127.0.0.1:11434/api/chat",
+        ).unwrap());
+        exercise_scheduled_organization(provider.clone(), OrganizationTriggerTest::WeeklyReview).await;
+        exercise_scheduled_organization(provider, OrganizationTriggerTest::File { replace_folder: false }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the selected Ollama 2B model and waits for a real weekly firing"]
+    async fn local_2b_binds_organization_for_a_real_weekly_firing() {
+        let model = std::env::var("SAGE_ORGANIZATION_TEST_MODEL").unwrap();
+        assert_eq!(model, "qwen3.5:2b-q4_K_M");
+        let provider = Arc::new(crate::openai_provider::OpenAIResponsesProvider::configured(
+            crate::secrets::SecretBytes::new(Vec::new()), model, "http://127.0.0.1:11434/api/chat",
+        ).unwrap());
+        exercise_scheduled_organization(provider, OrganizationTriggerTest::WeeklyDue).await;
+    }
+
     #[tokio::test]
     async fn reviewed_schedule_fires_through_the_real_broker_with_its_own_finite_read_scope() {
         let data = tempdir().unwrap();
@@ -21172,9 +22698,18 @@ mod tests {
         async fn next_turn(&self, context:TurnContext) -> CoreResult<ModelTurn> {
             self.calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
             let loaded=context.planning.available_tools.iter().any(|tool|tool.name=="read_file");
-            if !loaded || self.repeat {
-                // Exercise the production codec before the broker's catalog,
-                // approval and repeated-selection checks, without inference.
+            if loaded && self.repeat {
+                // A provider can bypass the local wire codec. The coordinator
+                // must independently reject repeated metadata from any provider.
+                let tool=context.planning.available_tools.iter().find(|tool|tool.name==crate::tool_discovery::TOOL_NAME).unwrap();
+                return Ok(ModelTurn::ToolSelection(crate::tool_discovery::ToolSelection {
+                    catalog_digest:tool.input_schema["properties"]["catalog_digest"]["const"].as_str().unwrap().into(),
+                    names:vec!["read_file".into()],
+                }));
+            }
+            if !loaded {
+                // Exercise the production initial-selection codec before the
+                // broker's catalog and approval checks, without inference.
                 let message=serde_json::json!({"role":"assistant","content":serde_json::json!({"kind":"load_tools","names":["read_file"]}).to_string()});
                 let response=serde_json::to_vec(&serde_json::json!({"done":true,"done_reason":"stop","message":message}))?;
                 let codec=crate::openai_provider::OpenAIResponsesProvider::configured(crate::secrets::SecretBytes::new(Vec::new()),"fixture-small".into(),"http://127.0.0.1:11434/api/chat")?;

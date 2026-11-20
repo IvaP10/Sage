@@ -734,7 +734,19 @@ impl CompanionInbox {
     }
 
     pub fn open_received(&self, id: TransferId) -> CompanionResult<ReceivedItem> {
+        self.open_received_with_control(id, &self.control)
+    }
+
+    pub(crate) fn open_received_with_control(
+        &self,
+        id: TransferId,
+        control: &TransferControl,
+    ) -> CompanionResult<ReceivedItem> {
         self.ensure_usable()?;
+        if !control.descends_from(&self.control) {
+            return Err(CompanionError::InvalidState);
+        }
+        control.check()?;
         let (offer, _) = self
             .completed
             .get(&id)
@@ -744,7 +756,7 @@ impl CompanionInbox {
             .open_dir_nofollow(id.directory_name())
             .map_err(|_| CompanionError::InboxUnavailable)?;
         let mut file = open_regular(&dir, "content")?;
-        verify_file(&mut file, offer, &self.control)?;
+        verify_file(&mut file, offer, control)?;
         file.seek(SeekFrom::Start(0)).map_err(CompanionError::Io)?;
         Ok(ReceivedItem {
             offer: offer.clone(),

@@ -1,0 +1,4 @@
+module SageMobileNative {
+    header "sage_mobile.h"
+    export *
+}

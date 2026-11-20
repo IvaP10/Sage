@@ -49,6 +49,17 @@ struct ApplicationResolutionSmoke {
         _ = try fixture("Other Edition.app", name: "Sample Editor", identifier: "test.sage.other")
         do { _ = try InstalledApplicationResolver.resolveName("Sample Editor", roots: [root]); throw NSError(domain: "UnexpectedResolution", code: 1) }
         catch InstalledApplicationResolver.ResolutionError.ambiguous { }
+        // An incomplete scan must not be reported as a definitive absence:
+        // Core uses that distinction to select the literal application route.
+        let invalidRoot = root.appendingPathComponent("not-a-directory")
+        try Data().write(to: invalidRoot)
+        do { _ = try InstalledApplicationResolver.resolveName("Unlisted App", roots: [invalidRoot]); throw NSError(domain: "UnexpectedResolution", code: 1) }
+        catch InstalledApplicationResolver.ResolutionError.discoveryUnavailable { }
+        let oversized = root.appendingPathComponent("oversized")
+        try manager.createDirectory(at: oversized, withIntermediateDirectories: false)
+        for index in 0...4096 { try Data().write(to: oversized.appendingPathComponent("entry-\(index)")) }
+        do { _ = try InstalledApplicationResolver.resolveName("Unlisted App", roots: [oversized]); throw NSError(domain: "UnexpectedResolution", code: 1) }
+        catch InstalledApplicationResolver.ResolutionError.discoveryUnavailable { }
         // Discover test targets from this machine; no embedded app catalog.
         let roots = InstalledApplicationResolver.applicationRoots
         let candidates = try InstalledApplicationResolver.candidates(roots: roots)

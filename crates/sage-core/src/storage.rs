@@ -2523,6 +2523,21 @@ impl LocalStore {
         })
     }
 
+    pub(crate) fn rollback_for_action(
+        &self, task_id: Uuid, action_id: Uuid,
+    ) -> CoreResult<Option<crate::execution::RollbackPlan>> {
+        self.with_connection(|connection| {
+            let json: Option<String> = connection.query_row(
+                "SELECT plan_json FROM rollback_plans
+                  WHERE task_id=?1 AND action_id=?2 AND consumed_at IS NULL AND expires_at > ?3
+                    AND NOT EXISTS(SELECT 1 FROM undo_journal WHERE action_id=?2)",
+                params![task_id.to_string(), action_id.to_string(), Utc::now().to_rfc3339()],
+                |row| row.get(0),
+            ).optional()?;
+            json.map(|value| serde_json::from_str(&value)).transpose().map_err(Into::into)
+        })
+    }
+
     fn mark_incomplete_tasks_interrupted(&self) -> CoreResult<()> {
         self.with_connection(|connection| {
             let transaction = connection.transaction()?;

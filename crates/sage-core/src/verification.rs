@@ -15,9 +15,12 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
         Action::UpdateMemory { id, .. } => ExpectedOutcome::MemoryStored { id: *id, record_digest: crate::memory_control::expected_digest(proposal)? },
         Action::ForgetMemory { id, .. } => ExpectedOutcome::MemoryForgotten { id: *id },
         Action::InspectDevicePreferences {} => ExpectedOutcome::DevicePreferencesRead,
+        Action::ShareWithDevice { .. } if crate::airdrop::prepared(proposal) => ExpectedOutcome::AirDropReported { action_id: proposal.id, review_digest: crate::airdrop::prepare_digest(&proposal.metadata)? },
+        Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => ExpectedOutcome::CompanionItemStored { review: crate::companion_share::review(proposal)? },
         Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => ExpectedOutcome::DevicePreferencesChanged { state: crate::device_control::expected(proposal)? },
         Action::InspectModelConnections {} => ExpectedOutcome::ModelSettingsRead,
         Action::SelectModelConnection { .. } => ExpectedOutcome::ModelSettingsSelected { state:crate::model_control::expected(proposal)? },
+        Action::OpenConversation { .. } => ExpectedOutcome::ConversationOpened {anchor:crate::conversation_navigation::anchor(proposal)?},
         Action::SearchConversations { .. } => ExpectedOutcome::ConversationSearch {
             request_digest: crate::conversation_control::hash(&proposal.action)?,
         },
@@ -52,10 +55,14 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
             page_size: *page_size,
             cursor: cursor.clone(),
         },
+        Action::OrganizeFolder { .. } => ExpectedOutcome::FolderOrganization {
+            review_digest: crate::folder_organization::review_digest(proposal)?,
+        },
         Action::SearchFiles {
             root,
             query,
             max_results,
+            filter,
         } => {
             let root_identity = proposal
                 .metadata
@@ -71,7 +78,7 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
             ExpectedOutcome::FilesSearched {
                 root: root.clone(),
                 root_identity,
-                query_sha256: format!("{:x}", Sha256::digest(query.as_bytes())),
+                query_sha256: crate::execution::search::query_digest(query, filter.as_ref())?,
                 max_results: *max_results,
             }
         }
@@ -141,6 +148,13 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
                 consumer_node: consumer_node.clone(),
                 maximum_bytes,
             }
+        }
+        Action::ReadFile { path, max_bytes } if crate::document_set::member(proposal)?.is_some() => {
+            let identity = proposal.metadata.get("file_precondition")
+                .and_then(|raw| serde_json::from_str::<Option<crate::contracts::FileIdentity>>(raw).ok())
+                .flatten().filter(|identity| !identity.directory && identity.size <= *max_bytes)
+                .ok_or_else(|| CoreError::InvalidAction("The document read needs a bounded file identity".into()))?;
+            ExpectedOutcome::DocumentRead { path: path.clone(), identity, maximum_bytes: *max_bytes }
         }
         Action::ReadFile { path, .. } => ExpectedOutcome::Condition {
             condition: Condition::FileExists { path: path.clone() },
@@ -324,6 +338,26 @@ pub fn bind_required_outcome(proposal: &mut ActionProposal) -> CoreResult<()> {
         Action::OpenUserFolder { folder, .. } => ExpectedOutcome::OpenedUserFolder {
             target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
             folder: *folder,
+        },
+        Action::OpenLocalItem { .. } => ExpectedOutcome::OpenedLocalItem {
+            review_digest: crate::local_item_open::review_digest(&proposal.metadata)?,
+            path_sha256: crate::local_item_open::Review::from_proposal(proposal)?.path_digest(),
+        },
+        Action::WatchBrowserDownload { .. } => ExpectedOutcome::BrowserDownloadCompleted {
+            review_digest: crate::browser_download::review_digest(&proposal.metadata)?,
+        },
+        Action::ShowPdfMatch { .. } => ExpectedOutcome::PdfMatchShown {
+            review_digest: crate::pdf_navigation::review_digest(&proposal.metadata)?,
+        },
+        Action::ComposeImagePdf { images, .. } => ExpectedOutcome::ImagePdfCreated {
+            review_digest: crate::image_pdf::review_digest(&proposal.metadata)?,
+            page_count: u32::try_from(images.paths().ok_or_else(|| {
+                CoreError::InvalidAction("Resolve the exact image paths before verification".into())
+            })?.len())
+                .map_err(|_| CoreError::InvalidAction("Too many image PDF pages".into()))?,
+        },
+        Action::ExportPdfTables { .. } => ExpectedOutcome::PdfTablesExported {
+            review_digest: crate::pdf_tables::review_digest(&proposal.metadata)?,
         },
         Action::OpenApplication { .. } | Action::InspectApplication { .. } => ExpectedOutcome::SignedApplication {
             target: crate::application_target::ApplicationTarget::from_proposal(proposal)?,
@@ -633,10 +667,22 @@ impl Verifier {
             ExpectedOutcome::MemoryForgotten { id } => !id.is_nil() && observation.evidence.iter().any(|e| matches!(e, Evidence::MemoryState { id: observed, digest: None } if observed==id)),
             ExpectedOutcome::ScheduleCreated { definition } => observation.evidence.iter().any(|evidence|matches!(evidence,
                 Evidence::ScheduleCreated {id,definition_digest} if *id==definition.id && definition.digest().is_ok_and(|digest|digest==*definition_digest))),
+            ExpectedOutcome::FolderOrganization { review_digest } => observation.evidence.iter().any(|evidence| matches!(evidence,
+                Evidence::FolderOrganization { review_digest: observed, plan_digest }
+                    if observed == review_digest && crate::features::valid_lower_hex_digest(plan_digest))),
             ExpectedOutcome::DevicePreferencesRead => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::DevicePreferences { .. })),
             ExpectedOutcome::DevicePreferencesChanged { state } => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::DevicePreferences { state: observed } if observed == state)),
+            ExpectedOutcome::CompanionItemStored { review } => observation.evidence.iter().any(|evidence| matches!(
+                evidence, Evidence::CompanionStorageReceipt { review: observed, transfer_id }
+                    if observed == review && !transfer_id.is_nil()
+            )),
+            ExpectedOutcome::AirDropReported { action_id, review_digest } => !action_id.is_nil()
+                && crate::features::valid_lower_hex_digest(review_digest)
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::AirDropReport { action_id: observed, review_digest: digest } if observed == action_id && digest == review_digest)),
             ExpectedOutcome::ModelSettingsRead => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ModelSettings { .. })),
             ExpectedOutcome::ModelSettingsSelected { state } => observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ModelSettings { state:observed } if observed == state)),
+            ExpectedOutcome::ConversationOpened {anchor} => anchor.validate().is_ok() && observation.evidence.iter().any(|e| matches!(e,Evidence::ConversationView {readback} if readback.confirms(anchor))),
             ExpectedOutcome::ConversationSearch { request_digest } => crate::features::valid_lower_hex_digest(request_digest)
                 && observation.evidence.iter().any(|evidence| matches!(evidence, Evidence::ConversationSearch { request_digest: observed, result_digest }
                     if observed == request_digest && crate::features::valid_lower_hex_digest(result_digest))),
@@ -682,6 +728,40 @@ impl Verifier {
                     Evidence::OpenedUserFolder { target:observed,process_id,folder:observed_folder,folder_url_sha256 }
                         if observed == target && *process_id > 0 && observed_folder == folder
                             && crate::features::valid_lower_hex_digest(folder_url_sha256))),
+            ExpectedOutcome::OpenedLocalItem { review_digest, path_sha256 } =>
+                crate::features::valid_lower_hex_digest(review_digest)
+                && crate::features::valid_lower_hex_digest(path_sha256)
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::OpenedLocalItem { review_digest: reviewed, path_sha256: path, process_id }
+                    if reviewed == review_digest && path == path_sha256 && *process_id > 0)),
+            ExpectedOutcome::BrowserDownloadCompleted { review_digest } =>
+                crate::features::valid_lower_hex_digest(review_digest)
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::BrowserDownloadCompleted { review_digest: reviewed, stamp_sha256, finished_at_unix_ms, .. }
+                    if reviewed == review_digest && crate::features::valid_lower_hex_digest(stamp_sha256)
+                        && *finished_at_unix_ms > 0)),
+            ExpectedOutcome::PdfMatchShown { review_digest } =>
+                crate::features::valid_lower_hex_digest(review_digest)
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::PdfMatchShown { review_digest: reviewed, view_id, page, match_sha256 }
+                    if reviewed == review_digest && view_id.get_version_num() == 4 && (1..=1000).contains(page)
+                        && crate::features::valid_lower_hex_digest(match_sha256))),
+            ExpectedOutcome::ImagePdfCreated { review_digest, page_count } =>
+                crate::features::valid_lower_hex_digest(review_digest)
+                && (1..=crate::document_worker_process::image_pdf::MAX_IMAGES as u32).contains(page_count)
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::ImagePdfCreated { review_digest: reviewed, page_count: pages, sha256, stamp_sha256, bytes }
+                    if reviewed == review_digest && pages == page_count
+                        && crate::features::valid_lower_hex_digest(sha256)
+                        && crate::features::valid_lower_hex_digest(stamp_sha256)
+                        && (1..=crate::document_worker_process::image_pdf::MAX_PDF_BYTES as u64).contains(bytes))),
+            ExpectedOutcome::PdfTablesExported { review_digest } =>
+                crate::features::valid_lower_hex_digest(review_digest)
+                && observation.evidence.iter().any(|evidence| matches!(evidence,
+                    Evidence::PdfTablesExported { review_digest: reviewed, sha256, stamp_sha256, source_sha256, bytes, coverage }
+                    if reviewed == review_digest && coverage.is_valid() && coverage.table_count() > 0
+                        && [sha256, stamp_sha256, source_sha256].into_iter().all(|digest| crate::features::valid_lower_hex_digest(digest))
+                        && (1..=sage_protocol::pdf_tables::MAX_WORKBOOK_BYTES as u64).contains(bytes))),
             ExpectedOutcome::ClosedApplication { target, anchor } => target.validate().is_ok()
                 && anchor.process_id > 0 && anchor.binding_id.get_version_num() == 4
                 && observation.evidence.iter().any(|evidence| matches!(evidence,
@@ -841,6 +921,12 @@ impl Verifier {
             ExpectedOutcome::FileContains { path, sha256 } => observation.evidence.iter().any(
                 |evidence| matches!(evidence, Evidence::FileHash { path: observed_path, sha256: observed_hash } if observed_path == &path.to_string_lossy() && observed_hash.eq_ignore_ascii_case(sha256)),
             ),
+            ExpectedOutcome::DocumentRead { path, identity, maximum_bytes } =>
+                matches!(observation.evidence.as_slice(), [Evidence::DocumentRead {
+                    path: observed_path, identity: observed_identity, sha256, bytes,
+                }] if observed_path == path && observed_identity == identity
+                    && *bytes == identity.size && *bytes <= *maximum_bytes
+                    && crate::features::valid_lower_hex_digest(sha256)),
             ExpectedOutcome::FilesCompared {
                 first,
                 second,

@@ -82,6 +82,8 @@ impl PreparedUndo {
             RollbackOperation::MoveFile { destination, .. } => destination,
             RollbackOperation::RemoveCreatedFile { path, .. }
             | RollbackOperation::RemoveCopiedFile { path, .. }
+            | RollbackOperation::RemoveGeneratedPdf { path, .. }
+            | RollbackOperation::RemoveGeneratedWorkbook { path, .. }
             | RollbackOperation::RemoveCreatedFolder { path, .. } => path,
             _ => {
                 return Err(CoreError::PermissionRequired(
@@ -157,6 +159,30 @@ impl PreparedUndo {
                     ));
                 }
                 check_digest(&path, expected_sha256)?;
+                None
+            }
+            RollbackOperation::RemoveGeneratedPdf {
+                expected_sha256,
+                expected_identity,
+                parent_identity,
+                ..
+            }
+            | RollbackOperation::RemoveGeneratedWorkbook {
+                expected_sha256, expected_identity, parent_identity, ..
+            } => {
+                let maximum = match operation {
+                    RollbackOperation::RemoveGeneratedPdf { .. } =>
+                        crate::document_worker_process::image_pdf::MAX_PDF_BYTES as u64,
+                    _ => sage_protocol::pdf_tables::MAX_WORKBOOK_BYTES as u64,
+                };
+                if before.as_ref() != Some(expected_identity)
+                    || path.parent_identity()? != *parent_identity
+                    || path.digest(maximum)? != *expected_sha256
+                {
+                    return Err(CoreError::ApprovalRejected(
+                        "Undo refused: the generated file or its parent directory changed".into(),
+                    ));
+                }
                 None
             }
             RollbackOperation::RemoveCreatedFolder { identity, .. } => {
@@ -258,6 +284,12 @@ impl PreparedUndo {
             | RollbackOperation::RemoveCopiedFile {
                 expected_sha256, ..
             } => self.path.remove_verified(expected_sha256),
+            RollbackOperation::RemoveGeneratedPdf { expected_sha256, .. } => self.path.remove_verified_bounded(
+                expected_sha256, crate::document_worker_process::image_pdf::MAX_PDF_BYTES as u64,
+            ),
+            RollbackOperation::RemoveGeneratedWorkbook { expected_sha256, .. } => self.path.remove_verified_bounded(
+                expected_sha256, sage_protocol::pdf_tables::MAX_WORKBOOK_BYTES as u64,
+            ),
             RollbackOperation::RemoveCreatedFolder { identity, .. } => {
                 self.path.remove_empty_verified(identity)
             }
@@ -453,6 +485,45 @@ fn validate_inverse(task: &Task, plan: &RollbackPlan) -> CoreResult<()> {
         .ok_or_else(|| {
             CoreError::PermissionRequired("Undo does not belong to a recorded action".into())
         })?;
+    if let Action::ComposeImagePdf { destination, .. } = &proposal.action {
+        let review = crate::image_pdf::Review::from_proposal(proposal)?;
+        if let [RollbackOperation::RemoveGeneratedPdf {
+            path, expected_sha256, expected_identity, parent_identity,
+        }] = plan.operations.as_slice()
+            && proposal.task_id == task.id
+            && Path::new(path) == destination
+            && &review.parent_identity == parent_identity
+            && !expected_identity.directory
+            && expected_identity.size > 0
+            && expected_identity.size <= crate::document_worker_process::image_pdf::MAX_PDF_BYTES as u64
+            && crate::features::valid_lower_hex_digest(expected_sha256)
+            && task.tool_results.iter().rev()
+                .find(|result| result.action_id == plan.action_id && result.verdict == crate::contracts::Verdict::Confirmed)
+                .is_none_or(|result| result.output["sha256"].as_str() == Some(expected_sha256))
+        {
+            return Ok(());
+        }
+        return Err(CoreError::ApprovalRejected("Undo does not match the recorded PDF creation".into()));
+    }
+    if matches!(proposal.action, Action::ExportPdfTables { .. }) {
+        let review = crate::pdf_tables::Review::from_proposal(proposal)?;
+        if let [RollbackOperation::RemoveGeneratedWorkbook {
+            path, expected_sha256, expected_identity, parent_identity,
+        }] = plan.operations.as_slice()
+            && proposal.task_id == task.id
+            && Path::new(path) == review.destination
+            && &review.parent_identity == parent_identity
+            && !expected_identity.directory
+            && (1..=sage_protocol::pdf_tables::MAX_WORKBOOK_BYTES as u64).contains(&expected_identity.size)
+            && crate::features::valid_lower_hex_digest(expected_sha256)
+            && task.tool_results.iter().rev()
+                .find(|result| result.action_id == plan.action_id && result.verdict == crate::contracts::Verdict::Confirmed)
+                .is_none_or(|result| result.output["sha256"].as_str() == Some(expected_sha256))
+        {
+            return Ok(());
+        }
+        return Err(CoreError::ApprovalRejected("Undo does not match the recorded workbook creation".into()));
+    }
     let before: Option<FileIdentity> =
         serde_json::from_str(proposal.metadata.get("file_precondition").ok_or_else(|| {
             CoreError::PermissionRequired(

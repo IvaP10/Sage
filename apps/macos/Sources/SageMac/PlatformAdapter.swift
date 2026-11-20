@@ -15,6 +15,48 @@ private struct FocusedReferenceObservation: Sendable {
     var label: String
 }
 
+private enum NativeShareReference: Equatable, Sendable {
+    case file(String)
+    case httpsLink(String)
+
+    init?(_ raw: Any?) {
+        guard let text = (raw as? URL)?.absoluteString ?? (raw as? String),
+              !text.isEmpty, text.utf8.count <= 8192,
+              !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        if text.hasPrefix("/"), text.utf8.count <= 4096 {
+            self = .file(text)
+            return
+        }
+        guard let components = URLComponents(string: text),
+              components.user == nil, components.password == nil else { return nil }
+        switch components.scheme?.lowercased() {
+        case "file":
+            guard components.host == nil || components.host == "" || components.host == "localhost",
+                  components.port == nil, components.query == nil, components.fragment == nil,
+                  components.path.hasPrefix("/"), components.path.utf8.count <= 4096 else { return nil }
+            self = .file(components.path)
+        case "https":
+            guard components.host?.isEmpty == false, !text.contains(where: \.isWhitespace) else { return nil }
+            self = .httpsLink(text)
+        default: return nil
+        }
+    }
+
+    var json: [String: String] {
+        switch self {
+        case .file(let path): ["kind": "file", "path": path]
+        case .httpsLink(let url): ["kind": "https_link", "url": url]
+        }
+    }
+
+    func matches(_ source: String) -> Bool {
+        switch (self, source) {
+        case (_, "foreground"), (.file, "file"), (.httpsLink, "https_link"): true
+        default: false
+        }
+    }
+}
+
 private enum InterfaceControlValue: Sendable, Equatable {
     case boolean(Bool)
     case number(Double)
@@ -170,6 +212,8 @@ private struct InterfaceControlReadback: Sendable {
 /// Accessibility calls can block while another app is slow to answer. Keep
 /// them off SwiftUI's main actor and serialize the OS queries.
 private actor FocusedReferencePreparation {
+    private var queryDeadline: ContinuousClock.Instant?
+
     func inspect(processID: pid_t, referenceKind: String) -> FocusedReferenceObservation {
         guard AXIsProcessTrusted() else {
             return FocusedReferenceObservation(
@@ -202,7 +246,202 @@ private actor FocusedReferencePreparation {
         )
     }
 
+    /// Only the item's path or address. No window contents, selected text,
+    /// clipboard, screen capture or application action is needed.
+    func shareItem(processID: pid_t, finderSelection: Bool) -> NativeShareReference? {
+        guard AXIsProcessTrusted(), !Task.isCancelled else { return nil }
+        let root = AXUIElementCreateApplication(processID)
+        AXUIElementSetMessagingTimeout(root, 0.12)
+        guard let window = element(root, kAXFocusedWindowAttribute),
+              (attribute(window, kAXMinimizedAttribute) as? NSNumber)?.boolValue != true else { return nil }
+        let before = observedShareItem(root: root, window: window, finderSelection: finderSelection)
+        guard let before, !Task.isCancelled,
+              let current = element(root, kAXFocusedWindowAttribute), CFEqual(current, window),
+              observedShareItem(root: root, window: current, finderSelection: finderSelection) == before else {
+            return nil
+        }
+        return before
+    }
+
+    /// A navigable reference is a single saved local PDF exposed by the
+    /// focused window. Finder supplies it through the actual selected row.
+    func pdfPath(processID: pid_t, finderSelection: Bool, deadline: Date) throws -> String? {
+        try Task.checkCancellation()
+        let remaining = min(0.6, deadline.timeIntervalSinceNow)
+        guard remaining > 0, processID > 0, AXIsProcessTrusted() else { return nil }
+        queryDeadline = ContinuousClock.now.advanced(by: .seconds(remaining))
+        defer { queryDeadline = nil }
+        let root = AXUIElementCreateApplication(processID)
+        guard let window = element(root, kAXFocusedWindowAttribute),
+              hasOwner(window, processID: processID),
+              string(window, kAXRoleAttribute) == (kAXWindowRole as String),
+              string(window, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
+              let minimized = attribute(window, kAXMinimizedAttribute) as? NSNumber,
+              CFGetTypeID(minimized) == CFBooleanGetTypeID(), !minimized.boolValue,
+              let first = observedPDF(root: root, window: window, finderSelection: finderSelection, processID: processID),
+              let focused = element(root, kAXFocusedWindowAttribute), CFEqual(window, focused),
+              let second = observedPDF(root: root, window: focused, finderSelection: finderSelection, processID: processID),
+              second.utf8.elementsEqual(first.utf8),
+              let current = element(root, kAXFocusedWindowAttribute), CFEqual(window, current),
+              let minimizedAfter = attribute(current, kAXMinimizedAttribute) as? NSNumber,
+              CFGetTypeID(minimizedAfter) == CFBooleanGetTypeID(), !minimizedAfter.boolValue else { return nil }
+        try Task.checkCancellation()
+        return first
+    }
+
+    func finderSelection(processID: pid_t, deadline: Date) throws -> [String]? {
+        try Task.checkCancellation()
+        let remaining = min(1.25, deadline.timeIntervalSinceNow)
+        guard remaining > 0, processID > 0, AXIsProcessTrusted() else { return nil }
+        queryDeadline = ContinuousClock.now.advanced(by: .seconds(remaining))
+        defer { queryDeadline = nil }
+        let root = AXUIElementCreateApplication(processID)
+        guard let window = element(root, kAXFocusedWindowAttribute),
+              hasOwner(window, processID: processID),
+              string(window, kAXRoleAttribute) == (kAXWindowRole as String),
+              string(window, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
+              let first = try selectedFinderPaths(root: root, window: window, processID: processID),
+              let focused = element(root, kAXFocusedWindowAttribute), CFEqual(window, focused),
+              let second = try selectedFinderPaths(root: root, window: focused, processID: processID),
+              first.map({ Data($0.utf8) }) == second.map({ Data($0.utf8) }),
+              let current = element(root, kAXFocusedWindowAttribute), CFEqual(window, current) else { return nil }
+        try Task.checkCancellation()
+        return first
+    }
+
+    private func selectedFinderPaths(root: AXUIElement, window: AXUIElement,
+                                     processID: pid_t) throws -> [String]? {
+        guard let minimized = attribute(window, kAXMinimizedAttribute) as? NSNumber,
+              CFGetTypeID(minimized) == CFBooleanGetTypeID(), !minimized.boolValue else { return nil }
+        var node = element(root, kAXFocusedUIElementAttribute) ?? window
+        var paths: [String]?
+        for _ in 0..<12 {
+            try Task.checkCancellation()
+            guard hasOwner(node, processID: processID) else { return nil }
+            if paths == nil {
+                paths = try selectedFilePaths(node, processID: processID)
+            }
+            if CFEqual(node, window) { return paths }
+            guard let parent = element(node, kAXParentAttribute) else { return nil }
+            node = parent
+        }
+        return nil
+    }
+
+    private func selectedFilePaths(_ node: AXUIElement, processID: pid_t) throws -> [String]? {
+        let children = try selectedElements(node, kAXSelectedChildrenAttribute)
+        let rows = try selectedElements(node, kAXSelectedRowsAttribute)
+        let selected = rows.isEmpty ? children : rows
+        if selected.isEmpty { return nil }
+        if !rows.isEmpty, !children.isEmpty {
+            guard rows.count == children.count,
+                  rows.allSatisfy({ row in children.contains(where: { CFEqual(row, $0) }) }) else {
+                throw SageClientError.protocolError("Finder returned conflicting selection evidence")
+            }
+        }
+        let paths = selected.compactMap { item -> String? in
+            guard hasOwner(item, processID: processID),
+                  case .file(let path)? = NativeShareReference(attribute(item, kAXURLAttribute)) else {
+                return nil
+            }
+            return path
+        }
+        guard paths.count == selected.count, let validated = FinderSelection.paths(paths) else {
+            throw SageClientError.protocolError("Every selected Finder item must expose an exact local path")
+        }
+        return validated
+    }
+
+    private func selectedElements(_ element: AXUIElement, _ name: String) throws -> [AXUIElement] {
+        guard configureQuery(element) else { throw SageClientError.protocolError("The Finder selection request expired") }
+        var count: CFIndex = 0
+        let status = AXUIElementGetAttributeValueCount(element, name as CFString, &count)
+        if status == .noValue || status == .attributeUnsupported { return [] }
+        guard status == .success, (0...FinderSelection.maximumItems).contains(count) else {
+            throw SageClientError.protocolError("Finder must expose a stable selection of up to 64 local items")
+        }
+        if count == 0 { return [] }
+        guard configureQuery(element) else { throw SageClientError.protocolError("The Finder selection request expired") }
+        var values: CFArray?
+        guard AXUIElementCopyAttributeValues(element, name as CFString, 0, count, &values) == .success,
+              let selection = values as? [AXUIElement], selection.count == count else {
+            throw SageClientError.protocolError("Finder’s selection changed while it was being read")
+        }
+        return selection
+    }
+
+    private func observedPDF(root: AXUIElement, window: AXUIElement,
+                             finderSelection: Bool, processID: pid_t) -> String? {
+        let document: NativeShareReference?
+        if finderSelection {
+            document = observedShareItem(root: root, window: window, finderSelection: true, processID: processID)
+        } else {
+            guard !windowHasUnsavedChanges(window) else { return nil }
+            document = NativeShareReference(attribute(window, kAXDocumentAttribute))
+        }
+        guard case .file(let path)? = document,
+              LocalItemOpening.validPath(path),
+              URL(fileURLWithPath: path).pathExtension.lowercased() == "pdf" else { return nil }
+        return path
+    }
+
+    private func hasOwner(_ element: AXUIElement, processID: pid_t) -> Bool {
+        var owner: pid_t = 0
+        return AXUIElementGetPid(element, &owner) == .success && owner == processID
+    }
+
+    private func windowHasUnsavedChanges(_ window: AXUIElement) -> Bool {
+        let sources = [window, element(window, kAXCloseButtonAttribute)].compactMap { $0 }
+        return sources.contains { element in
+            guard let value = attribute(element, kAXEditedAttribute) as? NSNumber,
+                  CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+            return value.boolValue
+        }
+    }
+
+    private func observedShareItem(root: AXUIElement, window: AXUIElement, finderSelection: Bool,
+                                   processID: pid_t? = nil) -> NativeShareReference? {
+        let deadline = Date().addingTimeInterval(0.5)
+        if !finderSelection, let document = NativeShareReference(attribute(window, kAXDocumentAttribute)) {
+            if case .file = document, windowHasUnsavedChanges(window) { return nil }
+            return document
+        }
+        // Finder lists and icon views expose their selection on a container.
+        // An exact AX URL is required. A row label or a folder title cannot
+        // establish the selected item's path.
+        var node = element(root, kAXFocusedUIElementAttribute) ?? window
+        var webDocument: NativeShareReference?
+        for _ in 0..<12 {
+            guard Date() < deadline, !Task.isCancelled,
+                  processID.map({ hasOwner(node, processID: $0) }) ?? true else { return nil }
+            if finderSelection {
+                let selections = [kAXSelectedChildrenAttribute, kAXSelectedRowsAttribute].compactMap {
+                    attribute(node, $0) as? [AXUIElement]
+                }.filter { !$0.isEmpty }
+                if !selections.isEmpty {
+                    guard selections.allSatisfy({ $0.count == 1 }),
+                          let picked = selections.first?.first,
+                          selections.allSatisfy({ CFEqual($0[0], picked) }),
+                          processID.map({ hasOwner(picked, processID: $0) }) ?? true,
+                          let chosen = NativeShareReference(attribute(picked, kAXURLAttribute)),
+                          case .file = chosen else { return nil }
+                    return chosen
+                }
+            } else if string(node, kAXRoleAttribute) == "AXWebArea" {
+                webDocument = NativeShareReference(attribute(node, kAXURLAttribute))
+            }
+            if CFEqual(node, window) {
+                guard case .httpsLink? = webDocument else { return nil }
+                return webDocument
+            }
+            guard let parent = element(node, kAXParentAttribute) else { break }
+            node = parent
+        }
+        return nil
+    }
+
     private func attribute(_ element: AXUIElement, _ name: String) -> Any? {
+        guard configureQuery(element) else { return nil }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else {
             return nil
@@ -211,11 +450,20 @@ private actor FocusedReferencePreparation {
     }
 
     private func element(_ root: AXUIElement, _ name: String) -> AXUIElement? {
+        guard configureQuery(root) else { return nil }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(root, name as CFString, &value) == .success,
               let value,
               CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeDowncast(value, to: AXUIElement.self)
+    }
+
+    private func configureQuery(_ element: AXUIElement) -> Bool {
+        guard let queryDeadline else { return true }
+        let remaining = ContinuousClock.now.duration(to: queryDeadline).components
+        let seconds = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+        guard seconds > 0, !Task.isCancelled else { return false }
+        return AXUIElementSetMessagingTimeout(element, Float(min(0.05, seconds))) == .success
     }
 
     private func string(_ element: AXUIElement, _ name: String) -> String {
@@ -761,6 +1009,7 @@ final class PlatformAdapter {
     private let textEntryPreparation = NativeTextEntryPreparation()
     private let editingPreparation = NativeEditingPreparation()
     private let windowPreparation = NativeWindowPreparation()
+    private let pdfNavigation = PDFNavigationController()
     private let controlActivation = NativeControlActivation()
     private let screenTextOCR = ScreenTextOCR()
 
@@ -781,12 +1030,49 @@ final class PlatformAdapter {
         do {
             try Task.checkCancellation()
             guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else { throw failure("Adapter request expired") }
-            let payload = try JSONSerialization.jsonObject(with: Data(request.json.utf8)) as? [String: Any] ?? [:]
+            let decoded = try JSONSerialization.jsonObject(with: Data(request.json.utf8)) as? [String: Any]
+            let payload = decoded ?? [:]
             let data: [String: Any]
             switch request.operation {
             case "readiness":
                 data = ["accessibility_allowed": AXIsProcessTrusted()]
             case "reference": data = try await reference(payload)
+            case "resolve_pdf_reference":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      decoded?.isEmpty == true else { throw failure("Invalid current PDF request") }
+                data = try await resolvePDFReference(deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000))
+            case "resolve_finder_selection":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      payload.isEmpty else { throw failure("Invalid Finder selection request") }
+                data = try await resolveFinderSelection(
+                    deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000)
+                )
+            case "observe_pdf_navigation":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget else {
+                    throw failure("Invalid PDF view observation request")
+                }
+                data = try await pdfNavigation.observe(request: request, payload: payload)
+            case "resolve_share_reference":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["source"], let source = payload["source"] as? String,
+                      ["foreground", "file", "https_link"].contains(source),
+                      let app = currentExternalApplication(), !app.isTerminated,
+                      app.processIdentifier > 0,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      let identifier = app.bundleIdentifier, !identifier.isEmpty,
+                      excludedReference(app) == nil else {
+                    throw failure("The current item is unavailable or excluded from observation")
+                }
+                let processID = app.processIdentifier
+                let item = await referencePreparation.shareItem(processID: processID,
+                    finderSelection: identifier.lowercased() == "com.apple.finder")
+                try Task.checkCancellation()
+                guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000),
+                      !app.isTerminated, currentExternalApplication()?.processIdentifier == processID,
+                      excludedReference(app) == nil, let item, item.matches(source) else {
+                    throw failure("Identify one current file or HTTPS page, or supply its exact path or link")
+                }
+                data = ["application_id": identifier, "process_id": processID, "content": item.json]
             case "observe": data = try observe(payload)
             case "foreground_application_context":
                 guard payload.isEmpty,
@@ -809,9 +1095,48 @@ final class PlatformAdapter {
                         "observed_at_unix_ms":Int64(Date().timeIntervalSince1970 * 1000)]
             case "application_identity":
                 let identifier = payload["application"] as? String ?? ""
-                let url = try resolveApplication(identifier)
-                result.applicationTarget = try await applicationPreparation.inspect(url)
-                data = [:]
+                do {
+                    let url = try resolveApplication(identifier)
+                    result.applicationTarget = try await applicationPreparation.inspect(url)
+                    data = [:]
+                } catch InstalledApplicationResolver.ResolutionError.unavailable
+                    where payload["allow_missing"] as? Bool == true {
+                    // Name lookup only. A missing app lets Core decide whether
+                    // the literal grammar applies before it creates any action.
+                    // Ambiguous names and signature failures remain failures.
+                    data = ["resolution": "not_found"]
+                }
+            case "prepare_local_item":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget else {
+                    throw LocalItemOpenError.invalidReview
+                }
+                let (target, metadata) = try await prepareLocalItem(payload)
+                result.applicationTarget = target
+                data = metadata
+            case "observe_local_item":
+                guard !request.hasGrant, request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["review_json", "process_id"],
+                      let processID = payload["process_id"] as? UInt32, let pid = pid_t(exactly: processID), pid > 0 else {
+                    throw LocalItemOpenError.invalidReview
+                }
+                let target = request.applicationTarget
+                let (review, digest) = try LocalItemOpenReview.decode(payload["review_json"], application: target)
+                let app = try exactRunning(target)
+                guard app.processIdentifier == pid else { throw LocalItemOpenError.changed }
+                try await Task.detached(priority: .userInitiated) {
+                    try SignedApplicationIdentity.validateProcess(pid, target: target)
+                    try review.revalidate()
+                }.value
+                let deadline = Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000)
+                let observedPath = try await windowPreparation.observeLocalItem(processID: pid, expected: review.url, deadline: deadline)
+                try await validateControlApplication(app, target: target)
+                try await Task.detached(priority: .userInitiated) { try review.revalidate() }.value
+                try Task.checkCancellation()
+                guard Date() < deadline, !app.isTerminated,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw LocalItemOpenError.changed }
+                result.applicationTarget = target
+                result.observedProcessID = processID
+                data = ["review_digest": digest, "path_sha256": observedPath]
             case "foreground_application_identity":
                 guard let app = currentExternalApplication(), !app.isTerminated,
                       app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
@@ -1251,10 +1576,20 @@ final class PlatformAdapter {
                     },
                 ]
             case "execute":
-                let (app, output) = try await execute(request, payload)
-                result.applicationTarget = request.applicationTarget
-                result.observedProcessID = UInt32(app.processIdentifier)
-                data = output
+                let action = payload["action"] as? [String: Any]
+                if action?["type"] as? String == "show_pdf_match" {
+                    guard !request.hasApplicationTarget, !request.hasBrowserTarget else {
+                        throw failure("PDF navigation targets the reviewed Sage viewer")
+                    }
+                    data = try await pdfNavigation.execute(request: request, payload: payload) {
+                        _ = self.dispatchedExecutionRequests.insert(request.requestID)
+                    }
+                } else {
+                    let (app, output) = try await execute(request, payload)
+                    result.applicationTarget = request.applicationTarget
+                    result.observedProcessID = UInt32(app.processIdentifier)
+                    data = output
+                }
             default: throw failure("Unknown adapter operation")
             }
             result.json = String(decoding: try JSONSerialization.data(withJSONObject: data), as: UTF8.self)
@@ -1272,6 +1607,60 @@ final class PlatformAdapter {
         return frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier
             ? previousApplication
             : frontmost
+    }
+
+    private func resolvePDFReference(deadline: Date) async throws -> [String: Any] {
+        if let path = pdfNavigation.currentPDFPath() {
+            try Task.checkCancellation()
+            guard Date() < deadline else { throw failure("The current PDF request expired") }
+            return ["path": path]
+        }
+        guard AXIsProcessTrusted(), let app = currentExternalApplication(), !app.isTerminated,
+              app.processIdentifier > 0,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              let identifier = app.bundleIdentifier, !identifier.isEmpty, let bundle = app.bundleURL,
+              excludedReference(app) == nil else {
+            throw failure("Select a local PDF in Finder, focus its document window, or supply its path")
+        }
+        let target = try await applicationPreparation.inspect(bundle)
+        let processID = app.processIdentifier
+        guard target.identifier == identifier, Date() < deadline,
+              currentExternalApplication()?.processIdentifier == processID,
+              excludedReference(app) == nil else { throw failure("The application for the current PDF changed") }
+        try await validateControlApplication(app, target: target)
+        guard let path = try await referencePreparation.pdfPath(
+            processID: processID, finderSelection: identifier.lowercased() == "com.apple.finder", deadline: deadline
+        ) else { throw failure("Select one saved local PDF in Finder or focus its document window") }
+        try Task.checkCancellation()
+        guard Date() < deadline, currentExternalApplication()?.processIdentifier == processID,
+              !app.isTerminated, excludedReference(app) == nil else {
+            throw failure("The application for the current PDF changed")
+        }
+        return ["path": path]
+    }
+
+    private func resolveFinderSelection(deadline: Date) async throws -> [String: Any] {
+        guard Date() < deadline, AXIsProcessTrusted(),
+              let app = currentExternalApplication(), !app.isTerminated,
+              app.processIdentifier > 0, app.bundleIdentifier == "com.apple.finder",
+              let bundle = app.bundleURL, excludedReference(app) == nil else {
+            throw failure("Select the intended files in an accessible Finder window")
+        }
+        let processID = app.processIdentifier
+        let target = try await applicationPreparation.inspect(bundle)
+        guard target.identifier == "com.apple.finder", target.signer == "APPLE", Date() < deadline,
+              currentExternalApplication()?.processIdentifier == processID,
+              excludedReference(app) == nil else { throw failure("Finder changed during selection capture") }
+        try await validateControlApplication(app, target: target)
+        guard let paths = try await referencePreparation.finderSelection(processID: processID, deadline: deadline) else {
+            throw failure("Finder did not expose a stable selection of local files")
+        }
+        try Task.checkCancellation()
+        guard Date() < deadline, currentExternalApplication()?.processIdentifier == processID,
+              !app.isTerminated, excludedReference(app) == nil else {
+            throw failure("Finder changed during selection capture")
+        }
+        return ["process_id": processID, "paths": paths]
     }
 
     private func parseDate(_ value: String) -> Date? {
@@ -1562,6 +1951,83 @@ final class PlatformAdapter {
         return app
     }
 
+    private func prepareLocalItem(_ payload: [String: Any]) async throws -> (Sage_Ipc_V2_ApplicationTarget, [String: Any]) {
+        guard AXIsProcessTrusted(), Set(payload.keys) == ["path", "application"],
+              let path = payload["path"] as? String,
+              payload["application"] is NSNull || payload["application"] is String else {
+            throw LocalItemOpenError.unavailable
+        }
+        let application = payload["application"] as? String
+        let (stamp, contentType) = try await Task.detached(priority: .userInitiated) {
+            try LocalItemOpening.inspect(path: path)
+        }.value
+        let item = URL(fileURLWithPath: path, isDirectory: stamp.directory)
+        let applicationURL: URL
+        if let application {
+            applicationURL = try resolveApplication(application)
+        } else {
+            guard let handler = await Task.detached(priority: .userInitiated, operation: {
+                LocalItemOpening.defaultHandler(item, directory: stamp.directory)
+            }).value else { throw LocalItemOpenError.handler }
+            applicationURL = handler
+        }
+        let target = try await applicationPreparation.inspect(applicationURL)
+        guard target.identifier != Bundle.main.bundleIdentifier else { throw LocalItemOpenError.handler }
+        try await Task.detached(priority: .userInitiated) {
+            guard LocalItemOpening.handlerMatches(target, item: item, directory: stamp.directory, useDefault: application == nil) else {
+                throw LocalItemOpenError.handler
+            }
+            let (fresh, type) = try LocalItemOpening.inspect(path: path)
+            guard fresh == stamp, type == contentType else { throw LocalItemOpenError.changed }
+        }.value
+        try Task.checkCancellation()
+        return (target, ["stamp": try JSONSerialization.jsonObject(with: JSONEncoder().encode(stamp)), "content_type": contentType])
+    }
+
+    private func openLocalItem(_ request: Sage_Ipc_V2_AdapterRequest, _ payload: [String: Any]) async throws -> (NSRunningApplication, [String: Any]) {
+        let now = Date()
+        let target = request.applicationTarget
+        let grant = request.grant
+        let (review, digest) = try LocalItemOpenReview.authorize(request, payload: payload,
+            now: Int64(now.timeIntervalSince1970 * 1000))
+        usedGrants = usedGrants.filter { $0.value > now }
+        guard usedGrants[grant.grantID] == nil, target.identifier != Bundle.main.bundleIdentifier else {
+            throw LocalItemOpenError.invalidReview
+        }
+        let deadline = Date(timeIntervalSince1970: Double(min(grant.expiresAtUnixMs, request.expiresAtUnixMs)) / 1000)
+        usedGrants[grant.grantID] = Date(timeIntervalSince1970: Double(grant.expiresAtUnixMs) / 1000)
+        try requireAccessibility(firstUse: request)
+        let existing = NSRunningApplication.runningApplications(withBundleIdentifier: target.identifier).isEmpty
+            ? nil : try exactRunning(target).processIdentifier
+        try await Task.detached(priority: .userInitiated) {
+            try SignedApplicationIdentity.validate(target)
+            if let existing { try SignedApplicationIdentity.validateProcess(existing, target: target) }
+            guard LocalItemOpening.handlerMatches(target, item: review.url, directory: review.stamp.directory, useDefault: review.defaultHandler) else {
+                throw LocalItemOpenError.changed
+            }
+            try review.revalidate()
+        }.value
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.createsNewApplicationInstance = false
+        configuration.allowsRunningApplicationSubstitution = false
+        try Task.checkCancellation()
+        guard Date() < deadline else { throw LocalItemOpenError.invalidReview }
+        dispatchedExecutionRequests.insert(request.requestID)
+        let opened = try await NSWorkspace.shared.open([review.url],
+            withApplicationAt: URL(fileURLWithPath: target.bundlePath), configuration: configuration)
+        try Task.checkCancellation()
+        guard Date() < deadline, try exactRunning(target).isEqual(opened),
+              existing == nil || existing == opened.processIdentifier else { throw LocalItemOpenError.changed }
+        let pid = opened.processIdentifier
+        try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validateProcess(pid, target: target) }.value
+        try Task.checkCancellation()
+        guard Date() < deadline, !opened.isTerminated else { throw LocalItemOpenError.changed }
+        // Only dispatch evidence here. The broker requests a separate focused
+        // window observation for this signed process and exact item.
+        return (opened, ["review_digest": digest])
+    }
+
     private func execute(
         _ request: Sage_Ipc_V2_AdapterRequest,
         _ payload: [String: Any]
@@ -1570,6 +2036,7 @@ final class PlatformAdapter {
         let grant = request.grant
         let target = request.applicationTarget
         let actionKind = action["type"] as? String ?? ""
+        if actionKind == "open_local_item" { return try await openLocalItem(request, payload) }
         let expectedOperations: Set<String> = actionKind == "inspect_application" ? ["observe"] : ["observe", "control"]
         guard request.hasGrant, request.hasApplicationTarget, grant.policyVersion == 2, grant.domain == "native",
               UUID(uuidString: grant.grantID) != nil, UUID(uuidString: grant.runID) != nil,

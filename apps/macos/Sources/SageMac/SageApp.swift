@@ -193,6 +193,13 @@ private struct PeerPairingWindow: View {
                         }
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Expires \(Date(timeIntervalSince1970: Double(invitation.expiresAtUnixMs) / 1_000), style: .relative)")
+                            if let inviter = invitation.inviterID {
+                                Text("This Mac’s fingerprint")
+                                    .font(.caption)
+                                Text(verbatim: inviter)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             Button("Copy invitation payload") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(invitation.qrPayload, forType: .string)
@@ -215,7 +222,7 @@ private struct PeerPairingWindow: View {
                         Text("Search this local network").font(.caption).foregroundStyle(.secondary)
                     }
                     if !model.worldModelStatus.isEmpty { Text(model.worldModelStatus).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-                    Text("Discover devices, then select the peer showing the QR invitation.")
+                    Text("Scan or paste the invitation. For an older invitation, select its device first.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if model.sagePeerCandidates.isEmpty {
@@ -248,12 +255,7 @@ private struct PeerPairingWindow: View {
                             .foregroundStyle(.secondary)
                     }
                     Button("Connect and verify") { model.joinSagePeerInvitation() }
-                        .disabled(!model.sagePeerPairingAvailable || model.peerPairingBusy
-                                  || model.selectedPeerCandidateID == nil
-                                  || model.peerPairingQRInput.isEmpty)
-                    Text("The scanned invitation’s signing identity must match the selected fresh discovery candidate.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .disabled(!model.canJoinSagePeerInvitation)
                 }
             }
 
@@ -263,15 +265,11 @@ private struct PeerPairingWindow: View {
                         Text(confirmation.phase == "confirm_code"
                              ? "Compare the code shown here with the other Sage device. Approve only if every word matches."
                              : "Verify this full signing fingerprint against the invitation owner before continuing.")
-                        Text(confirmation.peerID)
+                        Text("Peer fingerprint: \(confirmation.peerID)")
                             .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .accessibilityLabel("Peer signing fingerprint")
                         if !confirmation.authenticationCode.isEmpty {
-                            Text(confirmation.authenticationCode)
+                            Text(verbatim: confirmation.authenticationCode)
                                 .font(.system(.title3, design: .monospaced).weight(.semibold))
-                                .textSelection(.enabled)
-                                .accessibilityLabel("Peer comparison code")
                         }
                         HStack {
                             Button(confirmation.phase == "confirm_code"
@@ -303,7 +301,9 @@ private struct PeerPairingWindow: View {
                 PeerQRScanner(
                     onCode: { payload in
                         model.peerPairingQRInput = payload
-                        scannerStatus = "Invitation scanned. Select its signed peer candidate, then connect."
+                        scannerStatus = payload.hasPrefix("sage-direct:")
+                            ? "Invitation scanned. Connect and verify."
+                            : "Invitation scanned. Select its signed peer candidate, then connect."
                         showQRScanner = false
                     },
                     onStatus: { scannerStatus = $0 }
@@ -349,6 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func configureCompanion(model: AppModel, openMainWindow: @escaping @MainActor () -> Void) {
         self.model = model
+        model.onOpenMainConversation = openMainWindow
         if desktopCompanionController == nil {
             desktopCompanionController = DesktopCompanionController(model: model) { [weak self] in self?.toggleCompanion() }
         }

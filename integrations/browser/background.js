@@ -1,4 +1,6 @@
-// A user gesture pairs one tab. Every execution binds its prepared document.
+import { downloadHistoryFeature, downloadTypeFilterFeature, downloadWatchFeature, isDownloadWatchRequest, handleDownloadWatch } from "./download-watch.js";
+
+// A user gesture pairs one tab. Every page action binds its prepared document.
 let port, paired;
 const generations = new Map();
 const openedTabs = new Map();
@@ -32,11 +34,13 @@ function connect() {
   chrome.alarms.clear(reconnectAlarm);
   // Each connection owns its queue and revocation records. Stop is handled
   // outside that queue, including while an earlier Chrome API is awaiting.
-  const state = { queue: Promise.resolve(), pending: 0, records: new Map(), usedGrants: new Map(), openedTabs };
+  const state = { queue: Promise.resolve(), pending: 0, records: new Map(), usedGrants: new Map(), openedTabs, downloadWatches: new Map(), historyReads: new Map() };
   connection.onMessage.addListener(request => {
     if (port !== connection) return;
-    if (paired) chrome.action.setTitle({ title: "Connected to Sage for the paired tab" });
-    else chrome.action.setTitle({ title: "Connected to Sage; page access is not paired" });
+    if (!isDownloadWatchRequest(request.operation, request.payload)) {
+      if (paired) chrome.action.setTitle({ title: "Connected to Sage for the paired tab" });
+      else chrome.action.setTitle({ title: "Connected to Sage; page access is not paired" });
+    }
     try {
       const id = request.request_id, expiry = request.expires_at_unix_ms;
       if (typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id) || !Number.isSafeInteger(expiry)) throw Error("Invalid browser request identity");
@@ -84,7 +88,7 @@ function connect() {
   connection.postMessage({
     type: "sage_browser_companion_hello",
     protocol_version: 1,
-    supported_features: ["browser_tab_opening_v2"],
+    supported_features: [downloadHistoryFeature, downloadTypeFilterFeature, downloadWatchFeature, "browser_tab_opening_v2"],
   });
   return connection;
 }
@@ -387,9 +391,10 @@ async function handle(request, replyPort, record, state) {
   const openTabRequest = request.operation === "execute" && payload.action?.type === "open_browser_tab";
   const verifyTabRequest = request.operation === "observe_open_tab";
   const tabMetadataReadbackRequest = request.operation === "tab_control_metadata_readback";
+  const downloadWatchRequest = isDownloadWatchRequest(request.operation, payload);
   const closesPairedTab = request.operation === "execute" && payload.action?.type === "browser_tab_control"
     && payload.action?.operation === "close_tab";
-  const requiresPair = !openTabRequest && !verifyTabRequest && !tabMetadataReadbackRequest;
+  const requiresPair = !openTabRequest && !verifyTabRequest && !tabMetadataReadbackRequest && !downloadWatchRequest;
   const usedGrants = state.usedGrants;
   let dispatched = false;
   const checkAlive = () => {
@@ -402,7 +407,10 @@ async function handle(request, replyPort, record, state) {
   };
   try {
     checkAlive();
-    if (openTabRequest) {
+    if (downloadWatchRequest) {
+      response.data = await handleDownloadWatch(request.operation, payload, state, checkAlive);
+      checkAlive();
+    } else if (openTabRequest) {
       response.data = await createApprovedTab(request, payload, state, checkAlive, () => { dispatched = true; });
     } else if (verifyTabRequest) {
       response.data = await verifyCreatedTab(request, payload, state, checkAlive);

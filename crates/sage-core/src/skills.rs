@@ -221,9 +221,9 @@ pub fn validate_template(skill: &Skill) -> CoreResult<()> {
             .iter()
             .find(|node| node.proposal.id == binding.action_id)
             .ok_or_else(|| invalid("Skill binding references an unknown action"))?;
-        if binding.pointer == "/content" && crate::plan_bindings::has_input(&node.proposal) {
+        if crate::plan_bindings::binds_operand(&node.proposal, &binding.pointer) {
             return Err(invalid(
-                "Result-bound content cannot also have a scalar skill parameter",
+                "A result-bound operand cannot also have a scalar skill parameter",
             ));
         }
         let action = serde_json::to_value(&node.proposal.action)?;
@@ -781,7 +781,7 @@ pub(crate) fn parameter_candidates(skill: &Skill) -> CoreResult<Vec<ParameterCan
             &mut values,
         );
         for (pointer, value) in values {
-            if pointer == "/content" && crate::plan_bindings::has_input(&node.proposal) {
+            if crate::plan_bindings::binds_operand(&node.proposal, &pointer) {
                 continue;
             }
             let parameter = skill.template.as_ref().and_then(|template| {

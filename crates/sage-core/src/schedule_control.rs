@@ -242,7 +242,7 @@ impl ScheduleRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedSchedule {
     pub id: Uuid,
@@ -251,6 +251,10 @@ pub struct PreparedSchedule {
     pub first_run_at: DateTime<Utc>,
     pub request: ScheduleRequest,
     pub root_identities: BTreeMap<PathBuf, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_plan: Option<crate::intent::CompiledIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) organization_scope: Option<crate::folder_organization::ScheduleScope>,
 }
 
 impl PreparedSchedule {
@@ -265,6 +269,8 @@ impl PreparedSchedule {
             name: self.request.name.clone(),
             request: self.request.instructions.clone(),
             workflow_id: None,
+            file_plan: self.file_plan.clone(),
+            organization_scope: self.organization_scope.clone(),
             trigger: self.request.native_trigger(),
             enabled: true,
             next_run_at: self.first_run_at,
@@ -283,6 +289,19 @@ fn invalid(message: &str) -> CoreError {
     CoreError::InvalidAction(message.into())
 }
 
+fn reviewed_file_plan(
+    metadata: &BTreeMap<String, String>,
+    instructions: &str,
+) -> CoreResult<Option<crate::intent::CompiledIntent>> {
+    match metadata.get(crate::schedule_request::FILE_PLAN_MARKER).map(String::as_str) {
+        None => Ok(None),
+        Some("1") => crate::schedule_request::file_plan(instructions)
+            .map(Some)
+            .ok_or_else(|| invalid("The scheduled file steps could not be compiled")),
+        Some(_) => Err(invalid("The scheduled file plan binding is invalid")),
+    }
+}
+
 pub(crate) fn from_proposal(proposal: &ActionProposal) -> CoreResult<PreparedSchedule> {
     let prepared: PreparedSchedule = serde_json::from_str(
         proposal
@@ -297,6 +316,8 @@ pub(crate) fn from_proposal(proposal: &ActionProposal) -> CoreResult<PreparedSch
     if prepared.id != proposal.id
         || prepared.creator_task_id != proposal.task_id
         || prepared.request != *schedule
+        || prepared.file_plan != reviewed_file_plan(&proposal.metadata, &schedule.instructions)?
+        || prepared.organization_scope.is_some() != crate::folder_organization::planned_request(prepared.file_plan.as_ref()).is_some()
         || prepared.first_run_at != schedule.first_run(prepared.created_at)?
         || prepared.root_identities.len() != schedule.resources.len()
         || schedule
@@ -395,6 +416,8 @@ pub(crate) fn prepare(
     }
     let first_run_at = schedule.first_run(created_at)?;
     schedule.validate_time(first_run_at)?;
+    let file_plan = reviewed_file_plan(&proposal.metadata, &schedule.instructions)?;
+    let organization_scope = crate::folder_organization::schedule_scope(resolver, file_plan.as_ref(), &schedule.resources)?;
     let prepared = PreparedSchedule {
         id: proposal.id,
         creator_task_id: proposal.task_id,
@@ -402,6 +425,8 @@ pub(crate) fn prepare(
         first_run_at,
         request: schedule.clone(),
         root_identities: roots,
+        file_plan,
+        organization_scope,
     };
     proposal
         .metadata
@@ -451,8 +476,14 @@ pub(crate) fn preview(proposal: &ActionProposal) -> CoreResult<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let file_plan = prepared.file_plan.as_ref().map(|plan| {
+        format!("\nReviewed file steps\n{}", plan.summaries().join("\n"))
+    }).unwrap_or_default();
+    let organization = prepared.organization_scope.as_ref().map(|_| {
+        "\nGroup eligible files in the reviewed folder by extension. Each run allows up to 31 moves and folder creations combined. Existing destinations are skipped."
+    }).unwrap_or_default();
     Ok(format!(
-        "Schedule: {}\nInstructions: {}\nTrigger: {}\nFirst eligible time: {}\nExpires: {}\nMaximum runs: {}\nFuture folder access:\n{}\nEach run checks its permissions again. Access outside these folders, destructive actions and sending data to a model service require separate authorization. Creating this schedule does not perform its future task.",
+        "Schedule: {}\nInstructions: {}\nTrigger: {}\nFirst eligible time: {}\nExpires: {}\nMaximum runs: {}\nFuture folder access:\n{}{file_plan}{organization}\nEach run checks its permissions again. Deletion, overwriting and sending data to a model service require separate authorization. Creating this schedule does not perform its future task.",
         prepared.request.name,
         prepared.request.instructions,
         prepared.request.trigger_description(),

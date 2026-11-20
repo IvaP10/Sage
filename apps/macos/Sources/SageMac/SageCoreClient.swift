@@ -65,6 +65,14 @@ final class SageCoreClient: @unchecked Sendable {
         stateLock.withLock { negotiatedFeatures.contains("companion_sessions_v1") }
     }
 
+    var supportsDirectCompanionPairing: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("companion_direct_pairing_v1") }
+    }
+
+    var supportsCompanionReconnect: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("companion_reconnect_v1") }
+    }
+
     func companion(_ json: Data, requestID: String) async throws {
         guard supportsCompanionSessions, !json.isEmpty, json.count <= 16 * 1024 else {
             throw SageClientError.connectionFailed("Connect to the matching Sage Core to share with paired devices.")
@@ -319,7 +327,18 @@ final class SageCoreClient: @unchecked Sendable {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let expectedBuild = try SageBuildIdentity.feature(expectedID: Bundle.main.infoDictionary?["SageCoreBuildIdentifier"] as? String)
         let clientFeatures = challenge.supportedFeatures
-            .filter { $0 == expectedBuild || ["world_model_v1", "application_control_v1", "application_text_entry_v1", "application_editing_v1", "application_window_control_v1", "application_close_v1", "application_context_v1", "application_activation_v1", "application_toggle_v1", "procedure_execution_v1", "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1", "sage_peer_discovery_v1", "sage_peer_pairing_v1", "companion_sessions_v1", "device_directory_v1", "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "native_readiness_v1", "application_inspection_v1"].contains($0) }
+            .filter { $0 == expectedBuild || [
+                "world_model_v1", "application_control_v1", "application_text_entry_v1", "application_editing_v1",
+                "application_window_control_v1", "application_close_v1", "application_context_v1",
+                "application_activation_v1", "application_toggle_v1", "procedure_execution_v1",
+                "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1",
+                "sage_peer_discovery_v1", "sage_peer_pairing_v1", "companion_sessions_v1",
+                "companion_direct_pairing_v1", "companion_reconnect_v1", "device_directory_v1",
+                "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "native_readiness_v1",
+                "application_inspection_v1", "conversation_navigation_v1", "share_reference_v1",
+                "airdrop_task_v1", LocalItemOpening.feature, PDFNavigationController.feature,
+                PDFNavigationController.passageFeature, FinderSelection.feature,
+            ].contains($0) }
             .sorted()
         var authentication = Sage_Ipc_V2_ClientAuthenticate()
         authentication.clientKind = .macos
@@ -369,9 +388,9 @@ final class SageCoreClient: @unchecked Sendable {
         try await sendPayload(.uiCommand(command))
     }
 
-    func knowledge(_ request: Sage_Ipc_V2_KnowledgeCommand) async throws {
+    func knowledge(_ request: Sage_Ipc_V2_KnowledgeCommand, requestID: String = UUID().uuidString) async throws {
         var command = Sage_Ipc_V2_UiCommand()
-        command.requestID = UUID().uuidString
+        command.requestID = requestID
         command.command = .knowledgeCommand(request)
         try await send(command)
     }

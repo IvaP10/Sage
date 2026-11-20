@@ -140,6 +140,10 @@ impl PinnedPath {
     }
 
     fn current(&self) -> CoreResult<Option<Identity>> {
+        self.current_metadata()?.map(identity).transpose()
+    }
+
+    fn current_metadata(&self) -> CoreResult<Option<cap_std::fs::Metadata>> {
         match self.parent.symlink_metadata(&self.leaf) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !(metadata.is_file() || metadata.is_dir()) {
@@ -147,7 +151,7 @@ impl PinnedPath {
                         "Symlinks and special files are unavailable".into(),
                     ));
                 }
-                identity(metadata).map(Some)
+                Ok(Some(metadata))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -171,6 +175,17 @@ impl PinnedPath {
         self.revalidate()?;
         Ok(self.before.clone())
     }
+    pub(crate) fn snapshot_metadata(&self) -> CoreResult<cap_std::fs::Metadata> {
+        let metadata = self
+            .current_metadata()?
+            .ok_or_else(|| CoreError::VerificationFailed("File metadata is missing".into()))?;
+        if self.before.as_ref() != Some(&identity(metadata.clone())?) {
+            return Err(CoreError::ApprovalRejected(
+                "File target changed after preparation".into(),
+            ));
+        }
+        Ok(metadata)
+    }
     pub(crate) fn parent_identity(&self) -> CoreResult<String> {
         Ok(identity(self.parent.dir_metadata()?)?.key)
     }
@@ -185,7 +200,11 @@ impl PinnedPath {
         self.revalidate()
     }
     pub fn remove_verified(&self, expected: &str) -> CoreResult<()> {
-        if format!("{:x}", Sha256::digest(self.read(MAX_BYTES)?)) != expected {
+        self.remove_verified_bounded(expected, MAX_BYTES)
+    }
+
+    pub(crate) fn remove_verified_bounded(&self, expected: &str, limit: u64) -> CoreResult<()> {
+        if self.digest(limit)? != expected {
             return Err(CoreError::ApprovalRejected(
                 "Undo refused: file content changed".into(),
             ));
@@ -410,9 +429,22 @@ impl PinnedPath {
     }
 
     pub fn digest_with_size(&self, limit: u64) -> CoreResult<(String, u64)> {
+        self.digest_with_size_until(limit, || false)
+    }
+
+    pub(crate) fn digest_with_size_until(
+        &self,
+        limit: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> CoreResult<(String, u64)> {
         self.revalidate()?;
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
         let mut file = self.parent.open_with(&self.leaf, &options)?;
         if !file.metadata()?.is_file()
             || Some(identity(file.metadata()?)?) != self.before
@@ -426,6 +458,9 @@ impl PinnedPath {
         let mut buffer = [0u8; 65536];
         let mut total = 0u64;
         loop {
+            if cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let count = file.read(&mut buffer)?;
             if count == 0 {
                 break;
@@ -448,8 +483,33 @@ impl PinnedPath {
     }
 
     pub fn write(&self, content: &[u8], overwrite: bool) -> CoreResult<()> {
+        self.write_bytes_staged(content, MAX_BYTES, overwrite, None, |_| Ok(()))
+    }
+
+    pub(crate) fn write_verified_new<R>(
+        &self,
+        content: &[u8],
+        limit: u64,
+        cancelled: &std::sync::atomic::AtomicBool,
+        before_publish: impl FnOnce(&Identity) -> CoreResult<R>,
+    ) -> CoreResult<(Identity, R)> {
+        self.write_bytes_staged(content, limit, false, Some(cancelled), |staged| {
+            let identity = identity(staged.metadata()?)?;
+            let prepared = before_publish(&identity)?;
+            Ok((identity, prepared))
+        })
+    }
+
+    fn write_bytes_staged<R>(
+        &self,
+        content: &[u8],
+        limit: u64,
+        overwrite: bool,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        before_publish: impl FnOnce(&cap_std::fs::File) -> CoreResult<R>,
+    ) -> CoreResult<R> {
         self.revalidate()?;
-        if content.len() as u64 > MAX_BYTES {
+        if content.len() as u64 > limit {
             return Err(CoreError::InvalidAction("File exceeds write budget".into()));
         }
         if self.before.is_some() && !overwrite {
@@ -473,11 +533,23 @@ impl PinnedPath {
         }
         let result = (|| {
             let mut file = self.parent.open_with(&temporary, &options)?;
-            file.write_all(content)?;
+            let check_cancelled = || {
+                if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    return Err(CoreError::Cancelled);
+                }
+                Ok(())
+            };
+            for chunk in content.chunks(64 * 1024) {
+                check_cancelled()?;
+                file.write_all(chunk)?;
+            }
             file.sync_all()?;
             self.revalidate()?;
+            check_cancelled()?;
+            let prepared = before_publish(&file)?;
+            check_cancelled()?;
             self.publish_temporary(&temporary, overwrite)?;
-            Ok(())
+            Ok(prepared)
         })();
         if result.is_err() {
             let _ = self.parent.remove_file(&temporary);
@@ -923,6 +995,9 @@ impl FileBroker {
             "file_precondition".into(),
             serde_json::to_string(&pinned.before)?,
         );
+        if matches!(proposal.action, Action::CreateFolder { .. }) && crate::folder_organization::is_member(proposal) {
+            proposal.metadata.insert("file_parent_identity".into(), pinned.parent_identity()?);
+        }
         if matches!(proposal.action, Action::DeleteFile { .. }) {
             let before = pinned.snapshot_identity()?.ok_or_else(|| {
                 CoreError::InvalidAction("Delete target must be an existing regular file".into())
@@ -938,7 +1013,9 @@ impl FileBroker {
                 .metadata
                 .insert("file_parent_identity".into(), pinned.parent_identity()?);
         }
-        if matches!(proposal.action, Action::SearchFiles { .. }) {
+        if matches!(proposal.action, Action::SearchFiles { .. })
+            || crate::document_set::member(proposal)?.is_some()
+        {
             crate::verification::bind_required_outcome(proposal)?;
         }
         let prepared = PreparedFile {

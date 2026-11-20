@@ -1869,6 +1869,11 @@ nonisolated struct Sage_Ipc_V2_KnowledgeState: Sendable {
 
   var json: String = String()
 
+  /// Correlates the exact history request; snapshots leave this empty.
+  var requestID: String = String()
+
+  var conversationID: String = String()
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -2021,6 +2026,22 @@ nonisolated struct Sage_Ipc_V2_PeerCommand: Sendable {
     set {command = .cancel(newValue)}
   }
 
+  var startReconnectListener: Sage_Ipc_V2_PeerReconnectListenerRequest {
+    get {
+      if case .startReconnectListener(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerReconnectListenerRequest()
+    }
+    set {command = .startReconnectListener(newValue)}
+  }
+
+  var stopReconnectListener: Sage_Ipc_V2_PeerReconnectListenerStop {
+    get {
+      if case .stopReconnectListener(let v)? = command {return v}
+      return Sage_Ipc_V2_PeerReconnectListenerStop()
+    }
+    set {command = .stopReconnectListener(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Command: Equatable, Sendable {
@@ -2029,6 +2050,8 @@ nonisolated struct Sage_Ipc_V2_PeerCommand: Sendable {
     case joinInvitation(Sage_Ipc_V2_PeerPairingJoinRequest)
     case confirmation(Sage_Ipc_V2_PeerPairingConfirmationResponse)
     case cancel(Sage_Ipc_V2_PeerPairingCancelRequest)
+    case startReconnectListener(Sage_Ipc_V2_PeerReconnectListenerRequest)
+    case stopReconnectListener(Sage_Ipc_V2_PeerReconnectListenerStop)
 
   }
 
@@ -2086,8 +2109,11 @@ nonisolated struct Sage_Ipc_V2_PeerPairingInvitationRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// Empty asks the host OS to select its route to the bounded multicast group.
+  /// Empty asks the host OS to select the local interface.
   var interfaceIpv4: String = String()
+
+  /// Bind a dedicated TCP listener and carry its signed address in the QR.
+  var directCompanion: Bool = false
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2099,8 +2125,9 @@ nonisolated struct Sage_Ipc_V2_PeerPairingJoinRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// Must identify a current signed candidate from this authenticated session's
-  /// recent discovery cache. The invitation identity is checked against it.
+  /// Legacy invitations require a selected signed discovery candidate.
+  /// Signed direct companion invitations carry their own verified endpoint
+  /// and require this field to be empty.
   var peerID: Data = Data()
 
   var qrPayload: String = String()
@@ -2130,6 +2157,31 @@ nonisolated struct Sage_Ipc_V2_PeerPairingCancelRequest: Sendable {
   // methods supported on all messages.
 
   var operationID: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerReconnectListenerRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Empty selects the host's private LAN interface.
+  var interfaceIpv4: String = String()
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+nonisolated struct Sage_Ipc_V2_PeerReconnectListenerStop: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var listenerID: String = String()
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2610,6 +2662,46 @@ nonisolated struct Sage_Ipc_V2_ExecutionGrant: Sendable {
     set {resource = .userInteraction(newValue)}
   }
 
+  var conversationView: String {
+    get {
+      if case .conversationView(let v)? = resource {return v}
+      return String()
+    }
+    set {resource = .conversationView(newValue)}
+  }
+
+  var airDropReviewDigest: String {
+    get {
+      if case .airDropReviewDigest(let v)? = resource {return v}
+      return String()
+    }
+    set {resource = .airDropReviewDigest(newValue)}
+  }
+
+  var localItemReviewDigest: String {
+    get {
+      if case .localItemReviewDigest(let v)? = resource {return v}
+      return String()
+    }
+    set {resource = .localItemReviewDigest(newValue)}
+  }
+
+  var browserDownloadReviewDigest: String {
+    get {
+      if case .browserDownloadReviewDigest(let v)? = resource {return v}
+      return String()
+    }
+    set {resource = .browserDownloadReviewDigest(newValue)}
+  }
+
+  var pdfNavigationReviewDigest: String {
+    get {
+      if case .pdfNavigationReviewDigest(let v)? = resource {return v}
+      return String()
+    }
+    set {resource = .pdfNavigationReviewDigest(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Resource: Equatable, Sendable {
@@ -2618,6 +2710,11 @@ nonisolated struct Sage_Ipc_V2_ExecutionGrant: Sendable {
     case application(String)
     case browserOrigin(String)
     case userInteraction(Bool)
+    case conversationView(String)
+    case airDropReviewDigest(String)
+    case localItemReviewDigest(String)
+    case browserDownloadReviewDigest(String)
+    case pdfNavigationReviewDigest(String)
 
   }
 
@@ -5628,7 +5725,7 @@ nonisolated extension Sage_Ipc_V2_KnowledgeCommand: SwiftProtobuf.Message, Swift
 
 nonisolated extension Sage_Ipc_V2_KnowledgeState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".KnowledgeState"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}json\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}json\0\u{3}request_id\0\u{3}conversation_id\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5637,6 +5734,8 @@ nonisolated extension Sage_Ipc_V2_KnowledgeState: SwiftProtobuf.Message, SwiftPr
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.json) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.requestID) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.conversationID) }()
       default: break
       }
     }
@@ -5646,11 +5745,19 @@ nonisolated extension Sage_Ipc_V2_KnowledgeState: SwiftProtobuf.Message, SwiftPr
     if !self.json.isEmpty {
       try visitor.visitSingularStringField(value: self.json, fieldNumber: 1)
     }
+    if !self.requestID.isEmpty {
+      try visitor.visitSingularStringField(value: self.requestID, fieldNumber: 2)
+    }
+    if !self.conversationID.isEmpty {
+      try visitor.visitSingularStringField(value: self.conversationID, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Sage_Ipc_V2_KnowledgeState, rhs: Sage_Ipc_V2_KnowledgeState) -> Bool {
     if lhs.json != rhs.json {return false}
+    if lhs.requestID != rhs.requestID {return false}
+    if lhs.conversationID != rhs.conversationID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5867,7 +5974,7 @@ nonisolated extension Sage_Ipc_V2_WorldModelState: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Sage_Ipc_V2_PeerCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".PeerCommand"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}discover\0\u{3}create_invitation\0\u{3}join_invitation\0\u{1}confirmation\0\u{1}cancel\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}discover\0\u{3}create_invitation\0\u{3}join_invitation\0\u{1}confirmation\0\u{1}cancel\0\u{3}start_reconnect_listener\0\u{3}stop_reconnect_listener\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5940,6 +6047,32 @@ nonisolated extension Sage_Ipc_V2_PeerCommand: SwiftProtobuf.Message, SwiftProto
           self.command = .cancel(v)
         }
       }()
+      case 6: try {
+        var v: Sage_Ipc_V2_PeerReconnectListenerRequest?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .startReconnectListener(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .startReconnectListener(v)
+        }
+      }()
+      case 7: try {
+        var v: Sage_Ipc_V2_PeerReconnectListenerStop?
+        var hadOneofValue = false
+        if let current = self.command {
+          hadOneofValue = true
+          if case .stopReconnectListener(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.command = .stopReconnectListener(v)
+        }
+      }()
       default: break
       }
     }
@@ -5970,6 +6103,14 @@ nonisolated extension Sage_Ipc_V2_PeerCommand: SwiftProtobuf.Message, SwiftProto
     case .cancel?: try {
       guard case .cancel(let v)? = self.command else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    }()
+    case .startReconnectListener?: try {
+      guard case .startReconnectListener(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    }()
+    case .stopReconnectListener?: try {
+      guard case .stopReconnectListener(let v)? = self.command else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
     }()
     case nil: break
     }
@@ -6095,7 +6236,7 @@ nonisolated extension Sage_Ipc_V2_PeerDiscoveryCandidate: SwiftProtobuf.Message,
 
 nonisolated extension Sage_Ipc_V2_PeerPairingInvitationRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".PeerPairingInvitationRequest"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}interface_ipv4\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}interface_ipv4\0\u{3}direct_companion\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -6104,6 +6245,7 @@ nonisolated extension Sage_Ipc_V2_PeerPairingInvitationRequest: SwiftProtobuf.Me
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.interfaceIpv4) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.directCompanion) }()
       default: break
       }
     }
@@ -6113,11 +6255,15 @@ nonisolated extension Sage_Ipc_V2_PeerPairingInvitationRequest: SwiftProtobuf.Me
     if !self.interfaceIpv4.isEmpty {
       try visitor.visitSingularStringField(value: self.interfaceIpv4, fieldNumber: 1)
     }
+    if self.directCompanion != false {
+      try visitor.visitSingularBoolField(value: self.directCompanion, fieldNumber: 2)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Sage_Ipc_V2_PeerPairingInvitationRequest, rhs: Sage_Ipc_V2_PeerPairingInvitationRequest) -> Bool {
     if lhs.interfaceIpv4 != rhs.interfaceIpv4 {return false}
+    if lhs.directCompanion != rhs.directCompanion {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -6218,6 +6364,66 @@ nonisolated extension Sage_Ipc_V2_PeerPairingCancelRequest: SwiftProtobuf.Messag
 
   static func ==(lhs: Sage_Ipc_V2_PeerPairingCancelRequest, rhs: Sage_Ipc_V2_PeerPairingCancelRequest) -> Bool {
     if lhs.operationID != rhs.operationID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerReconnectListenerRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerReconnectListenerRequest"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}interface_ipv4\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.interfaceIpv4) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.interfaceIpv4.isEmpty {
+      try visitor.visitSingularStringField(value: self.interfaceIpv4, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerReconnectListenerRequest, rhs: Sage_Ipc_V2_PeerReconnectListenerRequest) -> Bool {
+    if lhs.interfaceIpv4 != rhs.interfaceIpv4 {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Sage_Ipc_V2_PeerReconnectListenerStop: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".PeerReconnectListenerStop"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}listener_id\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.listenerID) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.listenerID.isEmpty {
+      try visitor.visitSingularStringField(value: self.listenerID, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Sage_Ipc_V2_PeerReconnectListenerStop, rhs: Sage_Ipc_V2_PeerReconnectListenerStop) -> Bool {
+    if lhs.listenerID != rhs.listenerID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -7186,7 +7392,7 @@ nonisolated extension Sage_Ipc_V2_ResourceScope: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Sage_Ipc_V2_ExecutionGrant: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".ExecutionGrant"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}grant_id\0\u{3}run_id\0\u{3}action_id\0\u{3}action_digest\0\u{3}policy_version\0\u{3}worker_session\0\u{3}expires_at_unix_ms\0\u{1}domain\0\u{1}operations\0\u{1}file\0\u{3}file_pair\0\u{1}application\0\u{3}browser_origin\0\u{3}user_interaction\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}grant_id\0\u{3}run_id\0\u{3}action_id\0\u{3}action_digest\0\u{3}policy_version\0\u{3}worker_session\0\u{3}expires_at_unix_ms\0\u{1}domain\0\u{1}operations\0\u{1}file\0\u{3}file_pair\0\u{1}application\0\u{3}browser_origin\0\u{3}user_interaction\0\u{3}conversation_view\0\u{3}air_drop_review_digest\0\u{3}local_item_review_digest\0\u{3}browser_download_review_digest\0\u{3}pdf_navigation_review_digest\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -7248,6 +7454,46 @@ nonisolated extension Sage_Ipc_V2_ExecutionGrant: SwiftProtobuf.Message, SwiftPr
           self.resource = .userInteraction(v)
         }
       }()
+      case 15: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.resource != nil {try decoder.handleConflictingOneOf()}
+          self.resource = .conversationView(v)
+        }
+      }()
+      case 16: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.resource != nil {try decoder.handleConflictingOneOf()}
+          self.resource = .airDropReviewDigest(v)
+        }
+      }()
+      case 17: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.resource != nil {try decoder.handleConflictingOneOf()}
+          self.resource = .localItemReviewDigest(v)
+        }
+      }()
+      case 18: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.resource != nil {try decoder.handleConflictingOneOf()}
+          self.resource = .browserDownloadReviewDigest(v)
+        }
+      }()
+      case 19: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.resource != nil {try decoder.handleConflictingOneOf()}
+          self.resource = .pdfNavigationReviewDigest(v)
+        }
+      }()
       default: break
       }
     }
@@ -7305,6 +7551,26 @@ nonisolated extension Sage_Ipc_V2_ExecutionGrant: SwiftProtobuf.Message, SwiftPr
     case .userInteraction?: try {
       guard case .userInteraction(let v)? = self.resource else { preconditionFailure() }
       try visitor.visitSingularBoolField(value: v, fieldNumber: 14)
+    }()
+    case .conversationView?: try {
+      guard case .conversationView(let v)? = self.resource else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 15)
+    }()
+    case .airDropReviewDigest?: try {
+      guard case .airDropReviewDigest(let v)? = self.resource else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 16)
+    }()
+    case .localItemReviewDigest?: try {
+      guard case .localItemReviewDigest(let v)? = self.resource else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 17)
+    }()
+    case .browserDownloadReviewDigest?: try {
+      guard case .browserDownloadReviewDigest(let v)? = self.resource else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 18)
+    }()
+    case .pdfNavigationReviewDigest?: try {
+      guard case .pdfNavigationReviewDigest(let v)? = self.resource else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 19)
     }()
     case nil: break
     }

@@ -16,6 +16,7 @@ const MAX_REFERENCE_EXPANSION_DEPTH: usize = 64;
 const MAX_ACTIVE_CONFIGURATIONS: usize = 128;
 const MAX_PREFIX_BYTES: usize = crate::MAX_STRUCTURED_JSON_BYTES;
 const MAX_PLANNER_ACTIONS: usize = 32;
+const MAX_ARRAY_ITEMS: usize = 64;
 const MAX_TOOL_VARIANTS: usize = 64;
 const MAX_LEGACY_READ_BATCH: usize = 8;
 
@@ -827,7 +828,7 @@ fn compile_object(schema: &Value, depth: usize) -> DecodeResult<Arc<Grammar>> {
 fn compile_array(schema: &Value, depth: usize) -> DecodeResult<Arc<Grammar>> {
     let minimum = bounded_usize(schema.get("minItems"), 0)?;
     let maximum = bounded_usize(schema.get("maxItems"), 0)?;
-    if minimum > maximum || maximum > MAX_PLANNER_ACTIONS {
+    if minimum > maximum || maximum > MAX_ARRAY_ITEMS {
         return Err(schema_error("planner array bounds are invalid"));
     }
     let item = compile_schema(
@@ -1583,6 +1584,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn payload_arrays_can_exceed_the_action_limit_within_their_own_bound() {
+        let mut schema = dependency_schema();
+        let payload =
+            &mut schema["properties"]["actions"]["items"]["anyOf"][0]["properties"]["payload"];
+        *payload = serde_json::json!({
+            "type":"object","additionalProperties":false,"required":["paths"],
+            "properties":{"paths":{"type":"array","minItems":1,"maxItems":64,
+                "items":{"type":"string","minLength":1,"maxLength":64}}}
+        });
+        let kind =
+            schema["properties"]["actions"]["items"]["anyOf"][0]["properties"]["kind"]["enum"][0]
+                .clone();
+        for (count, expected) in [(64, true), (65, false)] {
+            let plan = serde_json::to_vec(&serde_json::json!({
+                "actions":[{"depends_on":[],"kind":kind,"payload":{"paths":vec!["/tmp/image"; count]}}],
+                "answer":"","goal":"Use ordered paths"
+            }))
+            .unwrap();
+            let mut prefix = dependency_prefix(&schema);
+            let accepted = prefix.push(&plan).is_ok() && prefix.is_complete();
+            assert_eq!(accepted, expected, "payload array length {count}");
+        }
+        let mut oversized_action_batch = schema.clone();
+        oversized_action_batch["properties"]["actions"]["maxItems"] = Value::from(33);
+        assert!(
+            PlannerSchemaPrefix::new(&oversized_action_batch, super::TEST_INDEPENDENT_READ_KINDS)
+                .is_err()
+        );
+        schema["properties"]["actions"]["items"]["anyOf"][0]["properties"]["payload"]["properties"]
+            ["paths"]["maxItems"] = Value::from(65);
+        assert!(PlannerSchemaPrefix::new(&schema, super::TEST_INDEPENDENT_READ_KINDS).is_err());
     }
 
     fn viable(input: &[u8]) -> bool {

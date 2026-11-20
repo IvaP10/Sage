@@ -39,6 +39,10 @@
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © 2026 Sage. All rights reserved.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Sage searches your private local network for UPnP media renderer descriptions or signed Sage peer announcements only when you ask. Discovery results are untrusted and do not authorize device access.</string>
+  <string>Sage uses the local network when you look for media devices, pair a companion or allow a paired device to reconnect.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_sage-companion._tcp</string>
+  </array>
 </dict>
 </plist>

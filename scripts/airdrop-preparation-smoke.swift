@@ -1,14 +1,28 @@
-// Compile with the production AirDropTransferController.swift. No real sharing
-// service is invoked: these assertions cover preparation and receipt guards.
+// Compile with the AirDrop controller, task request and generated IPC binding.
+// The fixture intercepts every perform call in memory.
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
+import os
+
+@MainActor
+private final class SharingFixture: NSSharingService {
+    private let calls = OSAllocatedUnfairLock(initialState: 0)
+    var performed: Int { calls.withLock { $0 } }
+
+    init() {
+        super.init(title: "AirDrop fixture", image: NSImage(size: NSSize(width: 1, height: 1)), alternateImage: nil) {}
+    }
+
+    override func canPerform(withItems items: [Any]?) -> Bool { items?.count == 1 }
+    override func perform(withItems items: [Any]) { calls.withLock { $0 += 1 } }
+}
 
 @main
 struct AirDropPreparationSmoke {
     @MainActor
     static func main() async throws {
-        _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("sage-airdrop-check-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -46,20 +60,19 @@ struct AirDropPreparationSmoke {
             expectRejected { _ = try AirDropPreparedItem.link(input) }
         }
 
-        var performed = 0
-        let fixture = NSSharingService(title: "Test fixture", image: NSImage(size: NSSize(width: 1, height: 1)), alternateImage: nil) { performed += 1 }
+        let fixture = SharingFixture()
         let controller = AirDropTransferController(makeService: { fixture })
         controller.prepareLink("https://example.com/")
         precondition(controller.canSend && controller.receipt == nil)
         controller.requestStop()
-        precondition(!controller.canSend && controller.phase == .cancelled && performed == 0)
+        precondition(!controller.canSend && controller.phase == .cancelled && fixture.performed == 0)
         controller.prepareLink("https://example.com/")
         controller.send()
         precondition(controller.phase == .sharing && controller.receipt == nil && !controller.canSend)
         controller.requestStop()
         controller.send()
-        precondition(controller.isBusy && controller.stopRequested && performed == 1)
-        let foreign = NSSharingService(title: "Foreign fixture", image: NSImage(size: NSSize(width: 1, height: 1)), alternateImage: nil) {}
+        precondition(controller.isBusy && controller.stopRequested && fixture.performed == 1)
+        let foreign = SharingFixture()
         controller.sharingService(foreign, didShareItems: [link.url])
         precondition(controller.phase == .sharing && controller.receipt == nil)
         controller.sharingService(fixture, didShareItems: [URL(string: "https://example.com/wrong")!])
@@ -106,6 +119,7 @@ struct AirDropPreparationSmoke {
         unavailable.prepareLink("https://example.com/")
         unavailable.send()
         precondition(unavailable.phase == .failed && unavailable.receipt == nil)
+        try await taskShare(root: root)
         // Keep a separate strong reference, as a rendered view or worker may.
         // Termination must clean its bytes before object deinitialization.
         let heldCopy = try AirDropFileSnapshot.prepare(source)
@@ -115,7 +129,77 @@ struct AirDropPreparationSmoke {
         precondition(!FileManager.default.fileExists(atPath: heldCopy.url.path))
         precondition(otherCopies.allSatisfy { !FileManager.default.fileExists(atPath: $0.url.path) })
         expectRejected { _ = try AirDropFileSnapshot.prepare(source) }
-        print("AirDrop preparation and receipt guards passed; no real transfer was performed.")
+        print("AirDrop preparation, reviewed task, cancellation and receipt guards passed with a fake service.")
+    }
+
+    @MainActor
+    private static func taskShare(root: URL) async throws {
+        let session = UUID().uuidString.lowercased()
+        let fixture = SharingFixture()
+        let controller = AirDropTransferController(makeService: { fixture })
+        let link = "https://example.com/airdrop-task"
+        func request() throws -> (Sage_Ipc_V2_AdapterRequest, [String: Any]) {
+            let contentHash = SHA256.hash(data: Data(link.utf8)).map { String(format: "%02x", $0) }.joined()
+            let review = try JSONSerialization.data(withJSONObject: [
+                "recipient": ["native_session": session, "saved": NSNull()],
+                "file_name": NSNull(), "bytes": link.utf8.count, "sha256": contentHash,
+            ])
+            var adapter = Sage_Ipc_V2_AdapterRequest()
+            adapter.operation = "execute"
+            adapter.expiresAtUnixMs = AirDropTaskRequest.now() + 10_000
+            var grant = Sage_Ipc_V2_ExecutionGrant()
+            grant.grantID = UUID().uuidString.lowercased()
+            grant.actionID = UUID().uuidString.lowercased()
+            grant.runID = UUID().uuidString.lowercased()
+            grant.workerSession = session
+            grant.domain = "native"
+            grant.policyVersion = 2
+            grant.expiresAtUnixMs = adapter.expiresAtUnixMs
+            grant.actionDigest = String(repeating: "a", count: 64)
+            grant.operations = ["read", "network"]
+            grant.airDropReviewDigest = SHA256.hash(data: review).map { String(format: "%02x", $0) }.joined()
+            adapter.grant = grant
+            return (adapter, ["action": ["type": "share_with_device"],
+                "review_json": String(decoding: review, as: UTF8.self), "source": ["kind": "https_link", "url": link]])
+        }
+        let (wire, payload) = try request()
+        let review = try AirDropTaskRequest.decode(wire, payload: payload, session: session, now: AirDropTaskRequest.now(), profile: root)
+        var wrongContent = payload
+        wrongContent["source"] = ["kind": "https_link", "url": "https://example.com/different"]
+        expectRejected { _ = try AirDropTaskRequest.decode(wire, payload: wrongContent, session: session, now: AirDropTaskRequest.now(), profile: root) }
+        expectRejected { _ = try AirDropTaskRequest.decode(wire, payload: payload, session: UUID().uuidString, now: AirDropTaskRequest.now(), profile: root) }
+
+        let effect = Task { try await controller.performTask(review) {} }
+        for _ in 0..<100 {
+            if fixture.performed == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(fixture.performed == 1)
+        expectRejected { _ = try controller.observeTask(review.actionID, reviewDigest: review.reviewDigest, session: session) }
+        controller.sharingService(fixture, didShareItems: [URL(string: link)!])
+        let report = try await effect.value
+        precondition(report.actionID == review.actionID && report.sha256 == review.review.sha256)
+        let observed = try controller.observeTask(review.actionID, reviewDigest: review.reviewDigest, session: session)
+        precondition(observed.reportedAtUnixMs == report.reportedAtUnixMs)
+        expectRejected { _ = try controller.observeTask(review.actionID, reviewDigest: review.reviewDigest, session: UUID().uuidString) }
+        do {
+            _ = try await controller.performTask(review) { preconditionFailure("Replayed grant performed") }
+            preconditionFailure("Replayed grant accepted")
+        } catch {}
+
+        let (later, laterPayload) = try request()
+        let stopped = try AirDropTaskRequest.decode(later, payload: laterPayload, session: session, now: AirDropTaskRequest.now(), profile: root)
+        let pending = Task { try await controller.performTask(stopped) {} }
+        for _ in 0..<100 {
+            if fixture.performed == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(fixture.performed == 2)
+        pending.cancel()
+        do { _ = try await pending.value; preconditionFailure("Cancelled request returned a report") } catch {}
+        precondition(controller.stopRequested && controller.phase == .sharing)
+        controller.sharingService(fixture, didShareItems: [URL(string: link)!])
+        expectRejected { _ = try controller.observeTask(stopped.actionID, reviewDigest: stopped.reviewDigest, session: session) }
     }
 
     static func expectRejected(_ operation: () throws -> Void) {

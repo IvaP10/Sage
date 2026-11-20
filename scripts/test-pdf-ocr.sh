@@ -8,7 +8,11 @@ worker_output=${2:-}
 
 swiftc -swift-version 6 -parse-as-library -D SAGE_OCR_STANDALONE \
   "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFOCRRecognizer.swift" \
-  "$repository_root/apps/macos/Sources/SagePDFOCRWorker/main.swift" \
+  "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFTableLayout.swift" \
+  "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFBorderlessTableLayout.swift" \
+  "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFTableRecognizer.swift" \
+  "$repository_root/apps/macos/Sources/SagePDFOCRWorker/SagePDFOCRWorker.swift" \
+  "$repository_root/apps/macos/Sources/SagePDFOCRWorker/ImagePDFWorker.swift" \
   -framework PDFKit -framework Vision \
   -o "$scratch/sage-pdf-ocr-worker"
 swiftc -swift-version 6 -parse-as-library -D SAGE_OCR_STANDALONE \

@@ -1,6 +1,6 @@
 # Sage companion transfer core
 
-This Rust library is the shared file/link transfer core for the requested lightweight iPhone and Mac companions. It is a host-tested component, not an installed iPhone app or a complete native sharing flow. It reuses `sage-peer` pairing and authenticated encrypted streams. It contains no model, device-name constant, discovery service, general RPC, file executor, or browser launcher.
+This host-tested Rust library provides file/link transfers for the Mac and iPhone companions. It reuses `sage-peer` pairing and authenticated encrypted streams. The iPhone app uses it through [the mobile bridge](../../apps/ios/README.md).
 
 ## Flow
 
@@ -27,7 +27,7 @@ Cancelled, expired and interrupted transfers lose partial content but retain the
 
 Core registers the inbox recovery control before scheduling its blocking worker. Stop reaches cold-start recovery as well as cached sessions; queued requests recheck the Stop generation before opening storage. The worker retains its work count and exclusive opening permit even if its async waiter is cancelled. The profile cannot be reported settled until that worker exits. Recovery checks Stop between records and bounded content reads.
 
-The inbox currently stores bytes and its metadata in private files; this library does not encrypt them at rest. The iPhone host must integrate app-container data protection and the desktop host must apply its storage policy before a release claim. The encrypted Core device directory is a separate store. Pairing/trust persistence, revocation checks, authenticated reconnects and native OS authorization remain the host's responsibility.
+The inbox stores bytes and metadata in private files. On iPhone, the host uses the app's complete file protection entitlement and verifies the storage configuration before opening the inbox. Physical-device validation and the desktop storage policy remain open. The encrypted Core device directory is a separate store. The native host owns pairing and trust persistence, revocation checks, authenticated reconnects and native OS authorization.
 
 ## Live native-host sessions
 

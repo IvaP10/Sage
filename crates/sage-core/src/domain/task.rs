@@ -116,6 +116,8 @@ pub struct Task {
     pub reference_captured: bool,
     #[serde(default)]
     pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) organization_schedule_id: Option<Uuid>,
     #[serde(default)]
     pub contract: Option<crate::contracts::RunContract>,
     #[serde(default)]
@@ -168,6 +170,7 @@ impl Task {
             planner_argument_feedback: None,
             reference_captured: false,
             background: false,
+            organization_schedule_id: None,
             contract: None,
             tool_results: Vec::new(),
             request: request.into(),

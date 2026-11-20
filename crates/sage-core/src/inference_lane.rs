@@ -196,6 +196,7 @@ impl ModelProvider for CandidateModelProvider {
             planning: context,
             results: Vec::new(),
             previous_calls: Vec::new(),
+            user_clarifications: Vec::new(),
             destination: None,
         })
         .await
@@ -236,6 +237,7 @@ impl ModelProvider for CandidateModelProvider {
             planning,
             results,
             previous_calls: crate::model::previous_tool_calls(&context.task)?,
+            user_clarifications: Vec::new(),
             destination: None,
         })
         .await
@@ -351,6 +353,7 @@ mod tests {
             },
             results: vec![],
             previous_calls: Vec::new(),
+            user_clarifications: Vec::new(),
             destination: None,
         }
     }

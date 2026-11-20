@@ -144,7 +144,7 @@ impl CpuTimeSnapshot {
         if self.source != previous.source {
             return None;
         }
-        let busy_and_total = match self.source {
+        match self.source {
             #[cfg(any(target_os = "macos", test))]
             CpuCounterSource::Mach => {
                 let user = delta_u32(self.counters[0], previous.counters[0]);
@@ -153,7 +153,7 @@ impl CpuTimeSnapshot {
                 let nice = delta_u32(self.counters[3], previous.counters[3]);
                 let total =
                     u128::from(user) + u128::from(system) + u128::from(idle) + u128::from(nice);
-                (total.checked_sub(u128::from(idle))?, total)
+                Some((total.checked_sub(u128::from(idle))?, total))
             }
             #[cfg(any(target_os = "linux", test))]
             CpuCounterSource::Linux => {
@@ -163,10 +163,9 @@ impl CpuTimeSnapshot {
                 }
                 let total = deltas.iter().map(|value| u128::from(*value)).sum::<u128>();
                 let idle = u128::from(deltas[3]) + u128::from(deltas[4]);
-                (total.checked_sub(idle)?, total)
+                Some((total.checked_sub(idle)?, total))
             }
-        };
-        Some(busy_and_total)
+        }
     }
 }
 

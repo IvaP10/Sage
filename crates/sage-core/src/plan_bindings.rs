@@ -1,5 +1,6 @@
-//! Typed, task-local plan inputs. Result text is data, never executable syntax.
+//! Typed, task-local plan inputs.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,6 +11,12 @@ use crate::contracts::{DataLabel, Verdict};
 use crate::domain::{Action, ActionGraph, ActionProposal, ActionStatus, Task};
 use crate::error::{CoreError, CoreResult};
 use crate::storage::LocalStore;
+
+#[path = "plan_path_binding.rs"]
+mod path_binding;
+pub(crate) use path_binding::{
+    PATH_RECIPE_KEY, bind_verified_path, path_schema, require_verified_path_stamp,
+};
 
 pub(crate) const RECIPE_KEY: &str = "plan_content_v1";
 const MATERIALIZATION_KEY: &str = "plan_content_materialization_v1";
@@ -90,6 +97,9 @@ pub(crate) fn bind_draft(
     ids: &[Uuid],
     dependencies: &BTreeSet<Uuid>,
 ) -> CoreResult<BTreeMap<String, String>> {
+    if let Some(binding) = path_binding::bind_draft(kind, payload, index, ids, dependencies)? {
+        return Ok(binding);
+    }
     if kind != "write_file" || !payload.get("content").is_some_and(Value::is_object) {
         return Ok(BTreeMap::new());
     }
@@ -182,9 +192,22 @@ fn recipe(proposal: &ActionProposal) -> CoreResult<Option<ContentRecipe>> {
 pub(crate) fn has_input(proposal: &ActionProposal) -> bool {
     proposal.metadata.contains_key(RECIPE_KEY)
         || proposal.metadata.contains_key(MATERIALIZATION_KEY)
+        || path_binding::has_input(proposal)
+}
+
+pub(crate) fn binds_operand(proposal: &ActionProposal, pointer: &str) -> bool {
+    match pointer {
+        "/content" => {
+            proposal.metadata.contains_key(RECIPE_KEY)
+                || proposal.metadata.contains_key(MATERIALIZATION_KEY)
+        }
+        "/path" => path_binding::has_input(proposal),
+        _ => false,
+    }
 }
 
 pub(crate) fn validate_materialized(proposal: &ActionProposal) -> CoreResult<()> {
+    path_binding::validate_materialized(proposal)?;
     let Some(recipe) = recipe(proposal)? else {
         return Ok(());
     };
@@ -228,6 +251,9 @@ pub(crate) fn template_preview(
     proposal: &ActionProposal,
     step_numbers: &BTreeMap<Uuid, usize>,
 ) -> CoreResult<Option<String>> {
+    if let Some(recipe) = path_binding::recipe(proposal)? {
+        return recipe.preview(proposal, step_numbers).map(Some);
+    }
     let Some(recipe) = recipe(proposal)? else {
         return Ok(None);
     };
@@ -264,6 +290,9 @@ pub(crate) fn template_preview(
 
 pub(crate) fn output_label(task: &Task, proposal: &ActionProposal) -> CoreResult<DataLabel> {
     let mut label = DataLabel::private(task.id, proposal.id.to_string());
+    if let Some(recipe) = path_binding::recipe(proposal)? {
+        label = label.derive(recipe.source_label(task, proposal)?)?;
+    }
     if let Some(recipe) = recipe(proposal)? {
         for id in recipe.sources() {
             let source = task
@@ -287,6 +316,7 @@ fn has_text_output(action: &Action) -> bool {
 
 pub(crate) fn validate_graph(graph: &ActionGraph) -> CoreResult<()> {
     for node in &graph.nodes {
+        path_binding::validate_node(graph, node)?;
         if let Some(recipe) = recipe(&node.proposal)? {
             for id in recipe.sources() {
                 let source = graph
@@ -305,6 +335,39 @@ pub(crate) fn validate_graph(graph: &ActionGraph) -> CoreResult<()> {
     Ok(())
 }
 
+fn exact_prerequisite<'a>(
+    task: &'a Task,
+    proposal: &ActionProposal,
+    id: Uuid,
+    produces: fn(&Action) -> bool,
+) -> Option<(&'a ActionProposal, &'a crate::contracts::ToolResult)> {
+    if proposal.task_id != task.id || !task.action_is_current(proposal.id) {
+        return None;
+    }
+    let dependencies = task.dependencies.get(&proposal.id)?;
+    let state = task.actions.get(&id).filter(|state| {
+        dependencies.contains(&id)
+            && task.action_is_current(id)
+            && state.status == ActionStatus::Succeeded
+            && state.proposal.task_id == task.id
+            && produces(&state.proposal.action)
+    })?;
+    let mut matching = task
+        .tool_results
+        .iter()
+        .filter(|result| result.action_id == id);
+    let result = matching.next().filter(|result| {
+        result.verdict == Verdict::Confirmed
+            && result.tool == state.proposal.action.kind()
+            && result.label.scope_id == task.id
+            && result.label.source_ids.contains(&id.to_string())
+    })?;
+    matching
+        .next()
+        .is_none()
+        .then_some((&state.proposal, result))
+}
+
 /// Uses full owner/digest-checked artifacts, never lossy/redacted chat excerpts.
 /// Call from the existing bounded file lane. Re-running this after approval
 /// must produce the identical proposal, including the complete source binding.
@@ -312,7 +375,11 @@ pub(crate) fn materialize(
     task: &Task,
     proposal: &ActionProposal,
     store: &LocalStore,
+    cancelled: &AtomicBool,
 ) -> CoreResult<ActionProposal> {
+    if let Some(recipe) = path_binding::recipe(proposal)? {
+        return recipe.materialize(task, proposal, cancelled);
+    }
     let Some(recipe) = recipe(proposal)? else {
         return Ok(proposal.clone());
     };
@@ -321,10 +388,6 @@ pub(crate) fn materialize(
             "content input belongs to another or retired task action",
         ));
     }
-    let dependencies = task
-        .dependencies
-        .get(&proposal.id)
-        .ok_or_else(|| invalid("content input has no prerequisite binding"))?;
     let mut texts = BTreeMap::new();
     let mut sources = Vec::new();
     let mut total_bytes = recipe
@@ -336,39 +399,14 @@ pub(crate) fn materialize(
         })
         .sum::<usize>();
     for id in recipe.sources() {
-        let state = task
-            .actions
-            .get(&id)
-            .filter(|state| {
-                dependencies.contains(&id)
-                    && task.action_is_current(id)
-                    && state.status == ActionStatus::Succeeded
-                    && state.proposal.task_id == task.id
-                    && has_text_output(&state.proposal.action)
-            })
-            .ok_or_else(|| invalid("a prerequisite is no longer current and verified"))?;
-        let mut matching = task
-            .tool_results
-            .iter()
-            .filter(|result| result.action_id == id);
-        let result = matching
-            .next()
-            .filter(|result| {
-                result.verdict == Verdict::Confirmed
-                    && result.tool == state.proposal.action.kind()
-                    && result.label.scope_id == task.id
-                    && result.label.source_ids.contains(&id.to_string())
-            })
+        let (_, result) = exact_prerequisite(task, proposal, id, has_text_output)
             .ok_or_else(|| invalid("source has no exact verified result"))?;
-        if matching.next().is_some()
-            || result
-                .output
-                .get("complete")
-                .is_some_and(|value| value != &Value::Bool(true))
+        if result
+            .output
+            .get("complete")
+            .is_some_and(|value| value != &Value::Bool(true))
         {
-            return Err(invalid(
-                "source is ambiguous or its document extraction is incomplete",
-            ));
+            return Err(invalid("source document extraction is incomplete"));
         }
         let artifact_id: Uuid = result
             .output
@@ -458,6 +496,9 @@ pub(crate) fn rebind_template(
     proposal: &ActionProposal,
     ids: &BTreeMap<Uuid, Uuid>,
 ) -> CoreResult<BTreeMap<String, String>> {
+    if let Some(recipe) = path_binding::recipe(proposal)? {
+        return recipe.rebind(ids);
+    }
     let Some(mut recipe) = recipe(proposal)? else {
         return Ok(BTreeMap::new());
     };
@@ -475,6 +516,7 @@ pub(crate) fn rebind_template(
 }
 
 pub(crate) fn clear_materialized_content(proposal: &mut ActionProposal) -> CoreResult<()> {
+    path_binding::clear_materialized(proposal)?;
     if recipe(proposal)?.is_some() {
         if let Action::WriteFile { content, .. } = &mut proposal.action {
             content.clear();
@@ -590,13 +632,22 @@ mod tests {
             "x".repeat(12_000)
         );
         let (_directory, store, task, source, sink) = fixture(body.as_bytes());
-        let prepared = materialize(&task, &task.actions[&sink].proposal, &store).unwrap();
+        let prepared = materialize(
+            &task,
+            &task.actions[&sink].proposal,
+            &store,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let Action::WriteFile { content, .. } = &prepared.action else {
             panic!()
         };
         assert_eq!(content, &format!("Header\n{body}\nEnd"));
         assert!(!content.contains("shortened preview"));
-        assert_eq!(materialize(&task, &prepared, &store).unwrap(), prepared);
+        assert_eq!(
+            materialize(&task, &prepared, &store, &AtomicBool::new(false)).unwrap(),
+            prepared
+        );
         validate_materialized(&prepared).unwrap();
         let label = output_label(&task, &prepared).unwrap();
         assert!(label.source_ids.contains(&source.to_string()));
@@ -643,7 +694,13 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(
-                materialize(&task, &task.actions[&sink].proposal, &store).is_err(),
+                materialize(
+                    &task,
+                    &task.actions[&sink].proposal,
+                    &store,
+                    &AtomicBool::new(false)
+                )
+                .is_err(),
                 "case {case}"
             );
         }
@@ -653,7 +710,15 @@ mod tests {
     fn binary_oversized_repeated_and_forgotten_artifacts_cannot_be_written() {
         for body in [vec![0xff, 0xfe], vec![b'x'; MAX_CONTENT_BYTES]] {
             let (_directory, store, task, _, sink) = fixture(&body);
-            assert!(materialize(&task, &task.actions[&sink].proposal, &store).is_err());
+            assert!(
+                materialize(
+                    &task,
+                    &task.actions[&sink].proposal,
+                    &store,
+                    &AtomicBool::new(false)
+                )
+                .is_err()
+            );
         }
         let (_directory, store, mut task, source, sink) =
             fixture(&vec![b'x'; MAX_CONTENT_BYTES / 2]);
@@ -665,7 +730,15 @@ mod tests {
             .proposal
             .metadata
             .insert(RECIPE_KEY.into(), serde_json::to_string(&recipe).unwrap());
-        assert!(materialize(&task, &task.actions[&sink].proposal, &store).is_err());
+        assert!(
+            materialize(
+                &task,
+                &task.actions[&sink].proposal,
+                &store,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
         store
             .with_connection(|db| {
                 db.execute(
@@ -675,7 +748,15 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(materialize(&task, &task.actions[&sink].proposal, &store).is_err());
+        assert!(
+            materialize(
+                &task,
+                &task.actions[&sink].proposal,
+                &store,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -697,7 +778,13 @@ mod tests {
             .iter_mut()
             .find(|node| node.proposal.id == sink)
             .unwrap()
-            .proposal = materialize(&task, &task.actions[&sink].proposal, &store).unwrap();
+            .proposal = materialize(
+            &task,
+            &task.actions[&sink].proposal,
+            &store,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let next_id = Uuid::new_v4();
         let next = crate::workflows::instantiate(&template, next_id).unwrap();
         let new_source = next
@@ -733,7 +820,13 @@ mod tests {
     #[test]
     fn persisted_recipe_and_source_digest_survive_encrypted_store_reopen() {
         let (directory, store, mut task, _, sink) = fixture("Stored input 🙂".as_bytes());
-        let expected = materialize(&task, &task.actions[&sink].proposal, &store).unwrap();
+        let expected = materialize(
+            &task,
+            &task.actions[&sink].proposal,
+            &store,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         store.save_task(&mut task).unwrap();
         drop(store);
         let reopened = LocalStore::open_encrypted(
@@ -748,7 +841,13 @@ mod tests {
             .find(|item| item.id == task.id)
             .unwrap();
         assert_eq!(
-            materialize(&restored, &restored.actions[&sink].proposal, &reopened).unwrap(),
+            materialize(
+                &restored,
+                &restored.actions[&sink].proposal,
+                &reopened,
+                &AtomicBool::new(false)
+            )
+            .unwrap(),
             expected
         );
     }

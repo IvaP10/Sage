@@ -189,6 +189,14 @@ pub struct FileIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreparedTarget {
+    CompanionShare { review: crate::companion_devices::CompanionShareReview },
+    AirDropShare { review_digest: String },
+    LocalItemOpen { review: Box<crate::local_item_open::Review> },
+    BrowserDownload { review: Box<crate::browser_download::Review> },
+    PdfNavigation { review: Box<crate::pdf_navigation::Review> },
+    ImagePdf { review: Box<crate::image_pdf::Review> },
+    PdfTables { review: Box<crate::pdf_tables::Review> },
+    FolderOrganization { root: PathBuf },
     SageState {
         key: String,
     },
@@ -259,6 +267,18 @@ impl PreparedAction {
             })
         };
         let (target, effects) = match &proposal.action {
+            Action::ShareWithDevice { .. } if crate::airdrop::prepared(proposal) => (
+                PreparedTarget::AirDropShare { review_digest: crate::airdrop::prepare_digest(&proposal.metadata)? },
+                BTreeSet::from([Effect::Read, Effect::ReleaseData]),
+            ),
+            Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => (
+                PreparedTarget::CompanionShare { review: crate::companion_share::review(proposal)? },
+                BTreeSet::from([Effect::Read, Effect::ReleaseData]),
+            ),
+            Action::OpenConversation { .. } => {
+                crate::conversation_navigation::anchor(proposal)?;
+                (PreparedTarget::SageState {key:"conversation_view".into()}, BTreeSet::from([Effect::ControlApplication]))
+            }
             Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => {
                 crate::memory_control::check_prepared(proposal)?;
                 (PreparedTarget::SageState { key: crate::memory_control::RESOURCE_KEY.into() },
@@ -274,6 +294,10 @@ impl PreparedAction {
             Action::CreateSchedule { .. } => {
                 crate::schedule_control::from_proposal(proposal)?;
                 (PreparedTarget::SageState {key:"schedules".into()},BTreeSet::from([Effect::Read,Effect::Create]))
+            }
+            Action::OrganizeFolder { organization } => {
+                crate::folder_organization::review_digest(proposal)?;
+                (PreparedTarget::FolderOrganization { root: organization.root.clone() }, BTreeSet::from([Effect::Read]))
             }
             Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => {
                 if matches!(proposal.action, Action::SelectModelConnection { .. }) {
@@ -629,6 +653,26 @@ impl PreparedAction {
                     )?,
                 },
                 BTreeSet::from([Effect::Read]),
+            ),
+            Action::OpenLocalItem { .. } => (
+                PreparedTarget::LocalItemOpen { review: Box::new(crate::local_item_open::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::ControlApplication, Effect::ReleaseData]),
+            ),
+            Action::WatchBrowserDownload { .. } => (
+                PreparedTarget::BrowserDownload { review: Box::new(crate::browser_download::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::Read]),
+            ),
+            Action::ShowPdfMatch { .. } => (
+                PreparedTarget::PdfNavigation { review: Box::new(crate::pdf_navigation::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::Read, Effect::ControlApplication]),
+            ),
+            Action::ComposeImagePdf { .. } => (
+                PreparedTarget::ImagePdf { review: Box::new(crate::image_pdf::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::Read, Effect::Create]),
+            ),
+            Action::ExportPdfTables { .. } => (
+                PreparedTarget::PdfTables { review: Box::new(crate::pdf_tables::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::Read, Effect::Create]),
             ),
             Action::OpenApplication { .. }
             | Action::CloseApplication { .. }

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod pdf_tables;
+
 pub mod sage {
     pub mod ipc {
         pub mod v2 {

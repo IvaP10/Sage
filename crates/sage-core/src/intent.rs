@@ -202,7 +202,7 @@ const EXECUTION_REQUIRED_VERBS: &[&str] = &[
     "go",
 ];
 
-fn strip_request_preamble(text: &str) -> &str {
+pub(crate) fn strip_request_preamble(text: &str) -> &str {
     let mut text = strip_prefix_ascii(text.trim(), "Sage, ").unwrap_or(text.trim());
     for _ in 0..2 {
         let Some(rest) = POLITE_PREFIXES
@@ -458,6 +458,8 @@ pub fn summary(action: &Action) -> String {
 
 /// All-or-nothing compilation is deliberate. An unrecognized suffix such as
 /// "tomorrow", "if…", "without…" or "don't…" cannot disappear into a fast path.
+/// This is syntax only: Core must ground literal app names before selecting
+/// this route. A grammatical target can still refer to something other than an app.
 pub fn compile(text: &str, scopes: &[ResourceScope]) -> Option<CompiledIntent> {
     compile_clauses(text, scopes)?.with_browser_launches()
 }
@@ -1099,6 +1101,9 @@ fn system_audio_clause(text: &str) -> Option<Action> {
 }
 
 fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
+    if crate::browser_download::recent_open_selector(text).is_some() {
+        return None;
+    }
     if let Some(action) = native_window_clause(text) {
         return Some(action);
     }
@@ -1380,7 +1385,7 @@ fn browser_destination(destination: &str) -> Option<String> {
     Some(crate::browser_launch::url(&url).ok()?.to_string())
 }
 
-fn strip_suffix_ascii<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+pub(crate) fn strip_suffix_ascii<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
     let prefix = text.len().checked_sub(suffix.len())?;
     text.get(prefix..)?
         .eq_ignore_ascii_case(suffix)
@@ -1724,7 +1729,7 @@ fn named_application(text: &str) -> Option<(&str, &str)> {
     Some((application, rest))
 }
 
-fn quoted_literal(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn quoted_literal(text: &str) -> Option<(&str, &str)> {
     let text = text.strip_prefix('"')?;
     let end = text.find('"')?;
     let (value, rest) = (text.get(..end)?, text.get(end + 1..)?);
@@ -1772,7 +1777,7 @@ fn literal_path(text: &str, scopes: &[ResourceScope]) -> Option<PathBuf> {
 /// Preserve the user's literal target. The native adapter discovers installed
 /// bundles and resolves their declared names; this parser has no app catalog.
 /// Qualified, contextual and alternative targets require further planning.
-fn application_literal(name: &str) -> Option<&str> {
+pub(crate) fn application_literal(name: &str) -> Option<&str> {
     let name = strip_prefix_ascii(name.trim(), "the ").unwrap_or(name.trim());
     let name = strip_suffix_ascii(name, " application")
         .or_else(|| strip_suffix_ascii(name, " app"))
@@ -1801,7 +1806,7 @@ fn application_literal(name: &str) -> Option<&str> {
     Some(name)
 }
 
-fn strip_prefix_ascii<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ascii<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     text.get(..prefix.len())
         .filter(|s| s.eq_ignore_ascii_case(prefix))?;
     text.get(prefix.len()..)

@@ -48,7 +48,9 @@ pub struct NativeExecutor {
     audio: Arc<crate::system_audio::AudioService>,
     models: Option<Arc<crate::model_configuration::ModelConfiguration>>,
     peer_identity: Option<crate::peer_identity::PeerIdentityVault>,
+    companion_share: Option<Arc<crate::companion_share::DeviceShare>>,
     schedule_resolver: Option<crate::resources::ResourceResolver>,
+    browser: Option<Arc<super::bridge::AdapterBridge>>,
 }
 
 enum ReadContent {
@@ -84,7 +86,9 @@ impl NativeExecutor {
             audio: Arc::new(crate::system_audio::AudioService::default()),
             models:None,
             peer_identity: None,
+            companion_share: None,
             schedule_resolver: None,
+            browser: None,
         }
     }
 
@@ -106,8 +110,18 @@ impl NativeExecutor {
         self
     }
 
+    pub(crate) fn with_browser(mut self, browser: Arc<super::bridge::AdapterBridge>) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
     pub(crate) fn with_peer_identity(mut self, peers: crate::peer_identity::PeerIdentityVault) -> Self {
         self.peer_identity = Some(peers);
+        self
+    }
+
+    pub(crate) fn with_companion_share(mut self, share: Arc<crate::companion_share::DeviceShare>) -> Self {
+        self.companion_share = Some(share);
         self
     }
 
@@ -123,6 +137,15 @@ impl NativeExecutor {
     ) -> CoreResult<ExecutionReceipt> {
         let proposal = &compiled.proposal;
         match &proposal.action {
+            Action::ComposeImagePdf { .. } => {
+                crate::image_pdf::execute(&self.store, proposal, capability).await
+            }
+            Action::ExportPdfTables { .. } => {
+                crate::pdf_tables::execute(&self.store, proposal, capability).await
+            }
+            Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => self.companion_share.as_ref().ok_or_else(|| {
+                CoreError::ExecutorUnavailable("Device sharing is unavailable".into())
+            })?.execute(proposal, capability).await,
             Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => {
                 crate::memory_control::execute(self.store.clone(), proposal.clone(), capability.clone()).await
             }
@@ -138,6 +161,9 @@ impl NativeExecutor {
                 crate::conversation_control::execute(&self.store, proposal, capability)
             }
             Action::ChangeSetting { .. } => self.audio.execute(proposal, capability).await,
+            Action::OrganizeFolder { .. } => crate::folder_organization::execute(
+                proposal, capability, self.models.as_deref(), self.browser.as_deref(),
+            ).await,
             Action::FetchPublic { url, max_bytes } => {
                 if !matches!(&capability.resource,CapabilityResource::NetworkRoute{url:approved} if approved==url)
                 {
@@ -155,6 +181,7 @@ impl NativeExecutor {
             }
             Action::ReadFile { path, max_bytes } => {
                 require_exact_file(capability, path)?;
+                let document_member = crate::document_set::member(proposal)?;
                 let pinned = self.files.take(proposal, capability)?;
                 let maximum = *max_bytes;
                 let expiry = capability.expires_at;
@@ -198,6 +225,19 @@ impl NativeExecutor {
                         let format = extraction.format;
                         let section_count = extraction.sections.len();
                         let text = extraction.render_text();
+                        let mut data = json!({
+                            "text": text,
+                            "document_format": format,
+                            "source_bytes": source_bytes,
+                            "source_sha256": &extraction.source_sha256,
+                            "section_count": section_count,
+                            "complete": extraction.complete,
+                        });
+                        if let Some(member) = &document_member {
+                            data[crate::document_set::EXCERPTS] = json!(crate::document_set::excerpts(
+                                member, extraction.sections.iter().map(|section|
+                                    (section.location.as_str(), section.text.as_str())))?);
+                        }
                         return Ok(ExecutionReceipt {
                             executor: self.name().into(),
                             summary: format!(
@@ -210,22 +250,26 @@ impl NativeExecutor {
                                     "; extraction is incomplete"
                                 }
                             ),
-                            transient_data: json!({
-                                "text": text,
-                                "document_format": format,
-                                "source_bytes": source_bytes,
-                                "source_sha256": &extraction.source_sha256,
-                                "section_count": section_count,
-                                "complete": extraction.complete,
-                            }),
+                            transient_data: data,
                             rollback: None,
                         });
                     }
                 };
+                let mut data = json!({
+                    "bytes_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+                });
+                if let Some(member) = &document_member {
+                    let text = std::str::from_utf8(&bytes).map_err(|_| CoreError::VerificationFailed(
+                        "A text document in the set is not valid UTF-8.".into(),
+                    ))?;
+                    data[crate::document_set::EXCERPTS] = json!(crate::document_set::excerpts(member, [("text", text)])?);
+                    data["source_sha256"] = json!(format!("{:x}", sha2::Sha256::digest(&bytes)));
+                    data["source_bytes"] = json!(bytes.len());
+                }
                 Ok(ExecutionReceipt {
                     executor: self.name().into(),
                     summary: format!("read {} bytes from {}", bytes.len(), path.display()),
-                    transient_data: json!({ "bytes_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes) }),
+                    transient_data: data,
                     rollback: None,
                 })
             }
@@ -255,6 +299,7 @@ impl NativeExecutor {
                 root,
                 query,
                 max_results,
+                filter,
             } => {
                 require_exact_file(capability, root)?;
                 let pinned = self.files.take(proposal, capability)?;
@@ -263,6 +308,7 @@ impl NativeExecutor {
                     root.clone(),
                     query.clone(),
                     *max_results,
+                    filter.clone(),
                     Some(self.documents.clone()),
                 )
                 .await?;

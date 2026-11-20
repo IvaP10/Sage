@@ -24,8 +24,16 @@ pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: Risk
         action,
         Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. }
             | Action::CreateSchedule { .. }
+            | Action::OrganizeFolder { .. }
             | Action::SaveDevicePreference { .. }
             | Action::ForgetDevicePreference { .. }
+            | Action::ShareWithCompanion { .. }
+            | Action::ShareWithDevice { .. }
+            | Action::OpenLocalItem { .. }
+            | Action::WatchBrowserDownload { .. }
+            | Action::ShowPdfMatch { .. }
+            | Action::ComposeImagePdf { .. }
+            | Action::ExportPdfTables { .. }
             | Action::InspectModelConnections {}
             | Action::SelectModelConnection { .. }
             | Action::SearchConversations { .. }
@@ -118,11 +126,66 @@ impl PolicyEngine {
                 digest: approval_digest(proposal)?,
             });
         }
+        if matches!(proposal.action, Action::WatchBrowserDownload { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Allow Sage to watch this specific Chrome download and check its destination file metadata.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::ShowPdfMatch { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Search the PDF and display the specified match in Sage.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::ComposeImagePdf { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Read the listed images in order and create the verified PDF at the reviewed destination.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::ExportPdfTables { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Read the reviewed PDF and create a new workbook at the reviewed path.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if proposal.action.sharing_request().is_some() {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Consequential,
+                explanation: if crate::airdrop::prepared(proposal) {
+                    "Approve the exact item below. AirDrop opens its system picker so you can choose the recipient.".into()
+                } else { "Approve the exact item and paired device below. The receiver reviews the offer before Sage releases any content.".into() },
+                digest: approval_digest(proposal)?,
+            });
+        }
         if matches!(proposal.action,Action::CreateSchedule { .. }) {
             return Ok(PolicyDecision::RequireApproval {
                 risk:RiskLevel::Consequential,
-                explanation:"Authorize only the future instructions, folder access, expiry and run limit shown. This schedule can run while you are away; this approval does not authorize additional folders, destructive actions or provider data release.".into(),
+                explanation:"Authorize the future instructions, folder access, expiry and run limit shown. This schedule can run while you are away.".into(),
                 digest:approval_digest(proposal)?,
+            });
+        }
+        if let Action::OrganizeFolder { organization } = &proposal.action {
+            let topic_review = crate::folder_organization::is_live_topic_review(proposal);
+            return Ok(PolicyDecision::RequireApproval {
+                risk: if topic_review { RiskLevel::Sensitive } else { classify(&proposal.action) },
+                explanation: if topic_review && organization.downloaded_rename.is_some() {
+                    "Review reading completed downloads from this Chrome session and topic excerpts from the selected folder. A separate approval covers the exact rename.".into()
+                } else if topic_review {
+                    "Approve reading eligible documents in this folder with the selected local model to prepare their proposed moves.".into()
+                } else if organization.preview {
+                    "Inspect this folder and show the proposed organization.".into()
+                } else if crate::folder_organization::applies_retained_preview(proposal) {
+                    "Approve the exact moves from the preview. Sage checks that the plan still matches and records each change for Undo.".into()
+                } else {
+                    "Authorize the grouping rule for this folder and run. Moves stay inside the folder and are recorded for Undo.".into()
+                },
+                digest: approval_digest(proposal)?,
             });
         }
         if crate::memory_control::is_control(&proposal.action) {
@@ -242,14 +305,19 @@ pub(crate) fn routine_opening(action: &Action) -> bool {
         Action::OpenApplication { .. }
             | Action::OpenUserFolder { .. }
             | Action::OpenBrowserTab { .. }
+            | Action::OpenConversation { .. }
     )
 }
 
 pub fn classify(action: &Action) -> RiskLevel {
+    if let Action::OrganizeFolder { organization } = action {
+        return if organization.preview { RiskLevel::Sensitive } else { RiskLevel::Consequential };
+    }
     match action {
         Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => RiskLevel::Sensitive,
         Action::InspectDevicePreferences {} => RiskLevel::Safe,
         Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => RiskLevel::Sensitive,
+        Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => RiskLevel::Consequential,
         Action::CreateSchedule { .. } => RiskLevel::Consequential,
         Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => RiskLevel::Sensitive,
         Action::SearchConversations { .. } | Action::UpdateConversation { .. } => RiskLevel::Sensitive,
@@ -257,7 +325,8 @@ pub fn classify(action: &Action) -> RiskLevel {
         Action::AskUser { .. }
         | Action::OpenApplication { .. }
         | Action::OpenUserFolder { .. }
-        | Action::OpenBrowserTab { .. } => RiskLevel::Safe,
+        | Action::OpenBrowserTab { .. }
+        | Action::OpenConversation { .. } => RiskLevel::Safe,
         Action::ReadFile { .. }
         | Action::ListDirectory { .. }
         | Action::SearchFiles { .. }
@@ -281,7 +350,7 @@ pub fn classify(action: &Action) -> RiskLevel {
     }
 }
 
-fn prohibited_reason(action: &Action) -> Option<String> {
+pub(crate) fn prohibited_reason(action: &Action) -> Option<String> {
     match action {
         Action::RunCommand { program, args, .. } => {
             let executable = Path::new(program)
@@ -303,11 +372,24 @@ fn prohibited_reason(action: &Action) -> Option<String> {
         }
         Action::ReadFile { path, .. }
         | Action::ListDirectory { path, .. }
+        | Action::OpenLocalItem { path, .. }
         | Action::WriteFile { path, .. }
         | Action::DeleteFile { path }
         | Action::CreateFolder { path }
-        | Action::UploadFile { path, .. } => protected_path_reason(path),
+        | Action::UploadFile { path, .. }
+        | Action::ShareWithCompanion {
+            content: crate::companion_devices::CompanionContent::File { path }, ..
+        }
+        | Action::ShareWithDevice {
+            content: crate::companion_devices::CompanionContent::File { path }, ..
+        } => protected_path_reason(path),
         Action::SearchFiles { root, .. } => protected_path_reason(root),
+        Action::OrganizeFolder { organization } => protected_path_reason(&organization.root),
+        Action::ShowPdfMatch { path: Some(path), .. } => protected_path_reason(path),
+        Action::ComposeImagePdf { images, destination } => images.paths().unwrap_or_default().iter()
+            .find_map(|path| protected_path_reason(path)).or_else(|| protected_path_reason(destination)),
+        Action::ExportPdfTables { source, destination } => source.iter().chain(destination)
+            .find_map(|path| protected_path_reason(path)),
         Action::CopyFile {
             source,
             destination,
@@ -358,10 +440,20 @@ pub fn approval_digest(proposal: &ActionProposal) -> CoreResult<String> {
 }
 
 pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
+    if matches!(proposal.action, Action::OrganizeFolder { .. }) {
+        return crate::folder_organization::preview(proposal);
+    }
     if crate::memory_control::is_control(&proposal.action) { return crate::memory_control::preview(proposal); }
     if crate::device_control::is_control(&proposal.action) { return crate::device_control::preview(proposal); }
+    if proposal.action.sharing_request().is_some() { return crate::companion_share::preview(proposal); }
     if matches!(proposal.action,Action::CreateSchedule { .. }) {return crate::schedule_control::preview(proposal);}
     if crate::model_control::is_control(&proposal.action) { return crate::model_control::preview(proposal); }
+    if matches!(proposal.action,Action::OpenConversation { .. }) { return crate::conversation_navigation::preview(proposal); }
+    if matches!(proposal.action, Action::OpenLocalItem { .. }) { return crate::local_item_open::preview(proposal); }
+    if matches!(proposal.action, Action::WatchBrowserDownload { .. }) { return crate::browser_download::preview(proposal); }
+    if matches!(proposal.action, Action::ShowPdfMatch { .. }) { return crate::pdf_navigation::preview(proposal); }
+    if matches!(proposal.action, Action::ComposeImagePdf { .. }) { return crate::image_pdf::preview(proposal); }
+    if matches!(proposal.action, Action::ExportPdfTables { .. }) { return crate::pdf_tables::preview(proposal); }
     if crate::conversation_control::is_control(&proposal.action) {
         return crate::conversation_control::preview(proposal);
     }
@@ -418,12 +510,17 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
         root,
         query,
         max_results,
+        filter,
     } = &proposal.action
     {
+        let query = if query.is_empty() { "Metadata only".to_owned() } else { serde_json::to_string(query)? };
+        let filter = filter.as_ref().map(serde_json::to_string).transpose()?
+            .map(|encoded| format!("\nFile filters: {encoded}")).unwrap_or_default();
         return Ok(format!(
-            "Search filenames and UTF-8 text under {}\nQuery: {}\nMaximum results: {}\nThe scan is bounded, skips protected credential paths and does not follow symlinks. Matching excerpts are untrusted local content; provider disclosure requires its own approval.",
+            "Search files under {}\nQuery: {}{}\nMaximum results: {}\nThe scan is bounded, skips protected credential paths and does not follow symlinks. Matching excerpts are untrusted local content; provider disclosure requires its own approval.",
             root.display(),
-            serde_json::to_string(query)?,
+            query,
+            filter,
             max_results,
         ));
     }

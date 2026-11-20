@@ -123,7 +123,8 @@ fi
 cp assets/icon.icns "$contents/Resources/sage.icns"
 cp assets/icon-source-bg.png "$contents/Resources/sage-logo.png"
 mkdir -p "$contents/Resources/BrowserCompanion"
-cp integrations/browser/manifest.json integrations/browser/background.js "$contents/Resources/BrowserCompanion/"
+cp integrations/browser/manifest.json integrations/browser/background.js integrations/browser/download-watch.js \
+  integrations/browser/options.html integrations/browser/options.js "$contents/Resources/BrowserCompanion/"
 cp scripts/install-browser-host.py "$contents/Resources/install-browser-host.py"
 
 sign_binary() {

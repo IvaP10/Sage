@@ -159,7 +159,14 @@ fn browser_payload(request: &wire::AdapterRequest, session: &str) -> HostResult<
             .grant
             .as_ref()
             .ok_or("Missing typed execution grant")?;
-        if grant.worker_session != session || grant.domain != "browser" {
+        let valid_domain = if body["action"]["type"] == sage_core::browser_download::HISTORY_ACTION {
+            grant.domain == "native"
+                && grant.operations == ["read", "observe"]
+                && matches!(grant.resource, Some(wire::execution_grant::Resource::BrowserDownloadReviewDigest(_)))
+        } else {
+            grant.domain == "browser"
+        };
+        if grant.worker_session != session || !valid_domain {
             return Err("Grant belongs to another worker".into());
         }
         body.as_object_mut().ok_or("Invalid action body")?.insert(
@@ -196,6 +203,36 @@ async fn write_message<O: AsyncWrite + Unpin>(output: &mut O, message: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relays_native_grants_only_for_reading_download_history() {
+        let session = "reviewed-browser-session";
+        let digest = "f".repeat(64);
+        let expiry = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap() + 30_000;
+        let make_request = |action, domain: &str, operations: &[&str]| wire::AdapterRequest {
+            operation: "execute".into(),
+            json: json!({"action":{"type":action}}).to_string(),
+            grant: Some(wire::ExecutionGrant {
+                action_digest: digest.clone(),
+                policy_version: 2,
+                resource: Some(wire::execution_grant::Resource::BrowserDownloadReviewDigest(digest.clone())),
+                worker_session: session.into(),
+                expires_at_unix_ms: expiry,
+                domain: domain.into(),
+                operations: operations.iter().map(|item| (*item).into()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let action = sage_core::browser_download::HISTORY_ACTION;
+        let request = make_request(action, "native", &["read", "observe"]);
+        let payload = browser_payload(&request, session).unwrap();
+        assert_eq!(payload["payload"]["capability"]["resource"]["review_digest"], digest);
+        assert!(browser_payload(&request, "different-session").is_err());
+        assert!(browser_payload(&make_request(action, "browser", &["read", "observe"]), session).is_err());
+        assert!(browser_payload(&make_request(action, "native", &["read", "write"]), session).is_err());
+        assert!(browser_payload(&make_request("watch_browser_download", "native", &["read", "observe"]), session).is_err());
+    }
+
     #[tokio::test]
     async fn cancellation_bypasses_pending_browser_work_and_keeps_late_replies_correlated() {
         let (mut core, host) = tokio::io::duplex(8192);

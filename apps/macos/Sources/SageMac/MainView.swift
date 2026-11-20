@@ -46,6 +46,7 @@ struct MainView: View {
         }
         .frame(minWidth: 760, minHeight: 560)
         .background(SageTheme.canvas)
+        .background(ConversationWindowProbe { model.setConversationWindow($0) })
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: sidebarCollapsed)
         .onChange(of: model.composerFocusToken) {
             composerFocused = true
@@ -626,7 +627,7 @@ struct MainView: View {
     private var workspace: some View {
         VStack(spacing: 0) {
             workspaceToolbar
-            if selectedTask != nil {
+            if selectedTask != nil || model.selectedConversationID != nil {
                 conversation
                 composerArea
             } else {
@@ -646,6 +647,9 @@ struct MainView: View {
 
     private var workspaceToolbar: some View {
         HStack(spacing: 10) {
+            if let title = model.selectedConversationTitle {
+                Text(title).font(.headline).lineLimit(1)
+            }
             Spacer(minLength: 12)
             if model.tasks.contains(where: { !isFinished($0.status) }) || model.stoppingAllTasks || model.airDropTransfer.isBusy || model.companionSharing.hasUnsettledWork {
                 Button(action: model.stopAllTasks) {
@@ -697,7 +701,7 @@ struct MainView: View {
 
     private var conversation: some View {
         Group {
-            if let task = selectedTask {
+            if selectedTask != nil || model.selectedConversationID != nil {
                 ScrollViewReader { proxy in
                   ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -707,13 +711,15 @@ struct MainView: View {
                                                     id: message.taskId ?? message.id, taskID: message.taskId)
                             }
                         }
-                        if !model.messages.contains(where: { $0.taskId == task.taskID && $0.role == "user" }) {
-                            requestMessage(task)
+                        if let task = selectedTask {
+                            if !model.messages.contains(where: { $0.taskId == task.taskID && $0.role == "user" }) {
+                                requestMessage(task)
+                            }
+                            if let response = TaskPresentation.response(for: task, messages: model.messages, streamed: model.streamedResponses[task.taskID]) {
+                                conversationMessage(content: response, role: "assistant", id: task.taskID, taskID: task.taskID)
+                            }
+                            if !isFinished(task.status) { taskProgress(task) }
                         }
-                        if let response = TaskPresentation.response(for: task, messages: model.messages, streamed: model.streamedResponses[task.taskID]) {
-                            conversationMessage(content: response, role: "assistant", id: task.taskID, taskID: task.taskID)
-                        }
-                        if !isFinished(task.status) { taskProgress(task) }
                         Color.clear.frame(height: 1).id("conversation-bottom")
                     }
                     .frame(maxWidth: SageLayout.conversationMaxWidth, alignment: .leading)
@@ -724,11 +730,17 @@ struct MainView: View {
                   }
                   .scrollIndicators(.automatic)
                   .simultaneousGesture(DragGesture(minimumDistance: 3).onChanged { _ in followingLatest = false })
-                  .onChange(of: model.streamedResponses[task.taskID]) {
+                  .onChange(of: model.streamedResponses[selectedTask?.taskID ?? ""]) {
                       if followingLatest { proxy.scrollTo("conversation-bottom", anchor: .bottom) }
                   }
                   .onChange(of: model.messages.count) {
                       if followingLatest { proxy.scrollTo("conversation-bottom", anchor: .bottom) }
+                  }
+                  .task(id: model.conversationRenderRevision) {
+                      let revision = model.conversationRenderRevision
+                      await Task.yield()
+                      guard !Task.isCancelled else { return }
+                      model.conversationDidRender(revision)
                   }
                   .overlay(alignment: .bottomTrailing) {
                       if !followingLatest {
@@ -1145,7 +1157,15 @@ private struct ApprovalView: View {
         VStack(alignment: .leading, spacing: 18) {
             Label(approval.title, systemImage: "exclamationmark.shield")
                 .font(.title2.weight(.semibold))
-            Text(approval.explanation)
+            ViewThatFits(in: .vertical) {
+                Text(approval.explanation)
+                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    Text(approval.explanation)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxHeight: 260)
             LabeledContent("Resource") {
                 Text(approval.resource).textSelection(.enabled)
             }

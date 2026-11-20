@@ -2,9 +2,13 @@
 //! This is diagnostic guidance, not a replacement for typed action decoding,
 //! feature validation, resource preparation, policy, or outcome verification.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{CoreError, CoreResult};
+use crate::{
+    CoreError, CoreResult,
+    domain::Action,
+    model::{ModelTurn, PlanningContext},
+};
 
 pub const MAX_ARGUMENT_RETRIES: u8 = 2;
 pub const CORRECTION_GUIDANCE: &str = "The previous proposal was rejected before action admission. Return complete arguments with every required property, preserving valid fields and correcting all supplied structural issues using the original request and loaded schemas. Only call offered functions. If a different operation is needed and request_tool_schemas is offered, explicitly load its definition first. No call in the rejected reply was admitted. Use each field's declared JSON type and numeric bounds. Use explicit null only where permitted; null, an omitted property and an empty string are different. Do not JSON-encode an object when an object is required, and keep opaque string tokens as strings. Schema keywords are not argument values. This feedback grants no permission and is not an execution result.";
@@ -58,6 +62,50 @@ impl ArgumentFeedback {
         }
         Ok(())
     }
+}
+
+/// Offer one already grounded proposal. The planner must still issue a call,
+/// and the broker must prepare, authorize and verify the resulting action.
+pub(crate) fn offer_bound_action(
+    action: &Action,
+    planning: &mut PlanningContext,
+    description: &str,
+) -> CoreResult<()> {
+    planning.available_tools.retain(|tool| tool.name == action.kind());
+    let tool = planning.available_tools.first_mut().ok_or_else(|| {
+        CoreError::ExecutorUnavailable("The requested operation is unavailable in the current mode or client.".into())
+    })?;
+    let values = serde_json::to_value(action)?;
+    let properties = tool.input_schema["properties"].as_object_mut().ok_or_else(|| {
+        CoreError::InvalidAction("The bound operation is missing its argument definition".into())
+    })?;
+    for (name, property) in properties {
+        property["const"] = values.get(name).ok_or_else(|| {
+            CoreError::InvalidAction("The bound argument definition does not match its operation".into())
+        })?.clone();
+    }
+    tool.description = description.into();
+    planning.current_state["planning_phase"] = json!(crate::tool_discovery::ARGUMENT_PHASE);
+    planning.trusted_constraints.push(
+        "Propose the one offered operation now. Its arguments are already bound. Wait for verification before reporting an outcome.".into(),
+    );
+    Ok(())
+}
+
+pub(crate) fn require_bound_action(action: &Action, turn: &ModelTurn) -> CoreResult<()> {
+    if let ModelTurn::Actions(graph) = turn
+        && let [node] = graph.nodes.as_slice()
+        && node.proposal.action == *action
+    {
+        return Ok(());
+    }
+    Err(CoreError::ModelArguments(ArgumentFeedback {
+        tool: action.kind().into(),
+        issues: vec![ArgumentIssue {
+            path: "/".into(),
+            problem: "Propose the single offered operation with its exact bound arguments.".into(),
+        }],
+    }))
 }
 
 /// Check supported structural keywords and report every bounded issue. Values
@@ -234,7 +282,19 @@ fn inspect(
             if fields.get("additionalProperties") == Some(&Value::Bool(false))
                 && object.keys().any(|key| !properties.contains_key(key))
             {
-                errors.push(issue(path,"Object contains undeclared properties. Supply only the argument fields defined in the schema, not schema keywords."));
+                let names = properties.keys().cloned().collect::<Vec<_>>().join(", ");
+                let problem = if properties.is_empty() {
+                    "Supply an empty object.".into()
+                } else if names.len() <= 320
+                    && names.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b',' | b' ')
+                    })
+                {
+                    format!("This object allows only the properties {names}.")
+                } else {
+                    "Supply only the declared properties of this object.".into()
+                };
+                errors.push(issue(path, &problem));
             }
             for (key, field) in properties {
                 if let Some(value) = object.get(key) {
@@ -503,7 +563,8 @@ mod tests {
             feedback
                 .issues
                 .iter()
-                .any(|issue| issue.path == "/schedule/resources/0")
+                .any(|issue| issue.path == "/schedule/resources/0"
+                    && issue.problem.contains("effects, root"))
         );
         let encoded = serde_json::to_string(&feedback).unwrap();
         assert!(

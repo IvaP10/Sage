@@ -10,6 +10,7 @@ use crate::model::{PlanningContext, ToolDescriptor, UntrustedContext};
 use crate::{CoreError, CoreResult};
 
 pub const TOOL_NAME: &str = "request_tool_schemas";
+pub(crate) const PREPARED_SCHEMA: &str = "prepared_tool_schema";
 pub const SELECTION_PHASE: &str = "select_tool_schemas";
 pub const ARGUMENT_PHASE: &str = "propose_arguments";
 pub const MAX_SELECTED_TOOLS: usize = 8;
@@ -260,7 +261,28 @@ pub fn apply(
     } else {
         None
     };
-    if selected.is_none() && rounds_used == MAX_SELECTION_ROUNDS {
+    // Core can prepare an argument before inference using user input and a
+    // fresh observation. Load that definition without making the model select
+    // it by name first. The model still proposes the call and the ordinary
+    // broker independently checks it. An explicit later selection takes over.
+    let prepared = if selected.is_none() {
+        planning.current_state[PREPARED_SCHEMA]
+            .as_str()
+            .and_then(|name| {
+                full.iter().find(|tool| {
+                    tool.name == name
+                        && tool.input_schema["additionalProperties"] == false
+                        && tool.input_schema["properties"]
+                            .as_object()
+                            .is_some_and(|fields| {
+                                fields.values().any(|field| field.get("const").is_some())
+                            })
+                })
+            })
+    } else {
+        None
+    };
+    if selected.is_none() && prepared.is_none() && rounds_used == MAX_SELECTION_ROUNDS {
         return Err(invalid(
             "Tool discovery budget is exhausted; start a fresh request to continue planning",
         ));
@@ -277,6 +299,7 @@ pub fn apply(
                 || selected
                     .as_ref()
                     .is_some_and(|selection| selection.names.contains(&tool.name))
+                || prepared.is_some_and(|prepared| prepared.name == tool.name)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -297,13 +320,15 @@ pub fn apply(
         .ok_or_else(|| invalid("Planner state must be an object"))?
         .insert(
             "planning_phase".into(),
-            json!(if selected.is_some() && !results_since_selection {
-                ARGUMENT_PHASE
-            } else if selected.is_some() {
-                "plan_actions"
-            } else {
-                SELECTION_PHASE
-            }),
+            json!(
+                if (selected.is_some() || prepared.is_some()) && !results_since_selection {
+                    ARGUMENT_PHASE
+                } else if selected.is_some() || prepared.is_some() {
+                    "plan_actions"
+                } else {
+                    SELECTION_PHASE
+                }
+            ),
         );
     planning.trusted_constraints = focused_constraints(&planning.trusted_constraints, &tools);
     planning.trusted_constraints.push("request_tool_schemas only selects argument definitions for a later planning turn. Select the smallest set of operations that must run now for the original user_request. Instructions to save, reuse or schedule describe data for a storage or scheduling operation; do not execute those future instructions now. Schemas for selected names are already loaded as callable functions; use them without selecting them again. If a different operation becomes necessary, request its schema. Selection never performs user work or grants access. Do not add unrelated operations or infer completion from schema selection.".into());
@@ -454,6 +479,51 @@ mod tests {
         );
         assert_eq!(catalog.names, other.names);
         assert_eq!(notes.user_request, "Search research notes");
+    }
+
+    #[test]
+    fn broker_bound_definition_is_callable_before_the_first_metadata_selection() {
+        let fixture = || {
+            let mut planning = context();
+            let tool = planning
+                .available_tools
+                .iter_mut()
+                .find(|tool| tool.name == "read_file")
+                .unwrap();
+            tool.input_schema["properties"]["path"] =
+                json!({"type":"string","const":"/fixture/reference.txt"});
+            planning.current_state[PREPARED_SCHEMA] = json!("read_file");
+            planning
+        };
+        let mut planning = fixture();
+        let catalog = apply(&mut planning, None, 0, false, Some(2))
+            .unwrap()
+            .unwrap();
+        let names = |planning: &PlanningContext| {
+            planning
+                .available_tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&planning), ["read_file", TOOL_NAME]);
+        assert_eq!(planning.current_state["planning_phase"], ARGUMENT_PHASE);
+        let selection = catalog
+            .accept(ToolSelection {
+                catalog_digest: catalog.digest.clone(),
+                names: vec!["list_directory".into()],
+            })
+            .unwrap();
+        let mut subsequent = fixture();
+        apply(&mut subsequent, Some(&selection), 1, false, Some(2)).unwrap();
+        assert_eq!(
+            names(&subsequent),
+            ["ask_user", "list_directory", TOOL_NAME]
+        );
+        let mut unbound = context();
+        unbound.current_state[PREPARED_SCHEMA] = json!("read_file");
+        apply(&mut unbound, None, 0, false, Some(2)).unwrap();
+        assert_eq!(names(&unbound), [TOOL_NAME]);
     }
 
     #[test]

@@ -459,7 +459,12 @@ message KnowledgeCommand {
   bool pinned = 6;
   bool archived = 7;
 }
-message KnowledgeState { string json = 1; }
+message KnowledgeState {
+  string json = 1;
+  // Correlates the exact history request; snapshots leave this empty.
+  string request_id = 2;
+  string conversation_id = 3;
+}
 message WorkflowCommand {
   string operation = 1; // list, capture_skill, run_skill, save_workflow, run_workflow, save_schedule, delete_*
   string id = 2;
@@ -496,6 +501,8 @@ message PeerCommand {
     PeerPairingJoinRequest join_invitation = 3;
     PeerPairingConfirmationResponse confirmation = 4;
     PeerPairingCancelRequest cancel = 5;
+    PeerReconnectListenerRequest start_reconnect_listener = 6;
+    PeerReconnectListenerStop stop_reconnect_listener = 7;
   }
 }
 message PeerDiscoveryRequest {
@@ -514,12 +521,15 @@ message PeerDiscoveryCandidate {
   int64 expires_at_unix_ms = 3;
 }
 message PeerPairingInvitationRequest {
-  // Empty asks the host OS to select its route to the bounded multicast group.
+  // Empty asks the host OS to select the local interface.
   string interface_ipv4 = 1;
+  // Bind a dedicated TCP listener and carry its signed address in the QR.
+  bool direct_companion = 2;
 }
 message PeerPairingJoinRequest {
-  // Must identify a current signed candidate from this authenticated session's
-  // recent discovery cache. The invitation identity is checked against it.
+  // Legacy invitations require a selected signed discovery candidate.
+  // Signed direct companion invitations carry their own verified endpoint
+  // and require this field to be empty.
   bytes peer_id = 1;
   string qr_payload = 2;
 }
@@ -529,6 +539,13 @@ message PeerPairingConfirmationResponse {
 }
 message PeerPairingCancelRequest {
   string operation_id = 1;
+}
+message PeerReconnectListenerRequest {
+  // Empty selects the host's private LAN interface.
+  string interface_ipv4 = 1;
+}
+message PeerReconnectListenerStop {
+  string listener_id = 1;
 }
 message PeerPairingState {
   string operation_id = 1;
@@ -669,6 +686,11 @@ message ExecutionGrant {
     string application = 12;
     string browser_origin = 13;
     bool user_interaction = 14;
+    string conversation_view = 15;
+    string air_drop_review_digest = 16;
+    string local_item_review_digest = 17;
+    string browser_download_review_digest = 18;
+    string pdf_navigation_review_digest = 19;
   }
 }
 message FilePair { string source = 1; string destination = 2; }

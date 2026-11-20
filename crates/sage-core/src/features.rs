@@ -26,10 +26,21 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
         }
     }
     let valid = match action {
-        Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => crate::memory_control::validate(action).is_ok(),
-        Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => crate::device_control::validate(action).is_ok(),
+        Action::OpenConversation { .. } => crate::conversation_navigation::validate(action).is_ok(),
+        Action::SearchMemories { .. }
+        | Action::RememberMemory { .. }
+        | Action::UpdateMemory { .. }
+        | Action::ForgetMemory { .. } => crate::memory_control::validate(action).is_ok(),
+        Action::InspectDevicePreferences {}
+        | Action::SaveDevicePreference { .. }
+        | Action::ForgetDevicePreference { .. } => crate::device_control::validate(action).is_ok(),
+        Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => {
+            cfg!(target_os = "macos") && crate::companion_share::validate(action).is_ok()
+        }
         Action::CreateSchedule { schedule } => schedule.validate().is_ok(),
-        Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => crate::model_control::validate(action).is_ok(),
+        Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => {
+            crate::model_control::validate(action).is_ok()
+        }
         Action::SearchConversations { .. } | Action::UpdateConversation { .. } => {
             crate::conversation_control::validate(action).is_ok()
         }
@@ -57,6 +68,8 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
             bounded(url) && (1..=1_048_576).contains(max_bytes)
         }
         Action::ReadFile { path: p, max_bytes } => path(p) && (1..=16_777_216).contains(max_bytes),
+        Action::ReadDocuments { sources } => crate::document_set::validate_inputs(sources).is_ok(),
+        Action::OrganizeFolder { organization } => organization.validate().is_ok(),
         Action::ListDirectory {
             path: p,
             page_size,
@@ -70,14 +83,15 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
             root,
             query,
             max_results,
+            filter,
         } => {
             path(root)
                 && root.to_str().is_some_and(|value| {
                     value.len() <= crate::execution::search::MAX_ROOT_BYTES
                         && !value.chars().any(char::is_control)
                 })
-                && max_text(query, 512)
-                && (1..=crate::execution::search::MAX_RESULTS).contains(max_results)
+                && crate::execution::search::argument_issue(query, filter.as_ref(), *max_results)
+                    .is_none()
         }
         Action::WriteFile {
             path: p, content, ..
@@ -103,7 +117,9 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
         Action::FindBrowserText { query } => {
             max_text(query, 128) && !query.chars().any(char::is_control)
         }
-        Action::OpenApplication { application } | Action::CloseApplication { application } => bounded(application),
+        Action::OpenApplication { application } | Action::CloseApplication { application } => {
+            bounded(application)
+        }
         Action::EditApplication { application, .. } => {
             cfg!(target_os = "macos")
                 && application.as_deref().is_none_or(|application| {
@@ -115,6 +131,26 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
         }
         Action::OpenUserFolder { application, .. } => {
             cfg!(target_os = "macos") && application == "com.apple.finder"
+        }
+        Action::OpenLocalItem { path, application } => {
+            cfg!(target_os = "macos")
+                && crate::local_item_open::validate_input(path, application.as_deref()).is_ok()
+        }
+        action @ Action::ShowPdfMatch { .. } => {
+            cfg!(target_os = "macos") && crate::pdf_navigation::validate(action).is_ok()
+        }
+        action @ Action::ComposeImagePdf { .. } => {
+            cfg!(target_os = "macos") && crate::image_pdf::validate(action).is_ok()
+        }
+        action @ Action::ExportPdfTables { .. } => {
+            cfg!(target_os = "macos") && crate::pdf_tables::validate(action).is_ok()
+        }
+        Action::WatchBrowserDownload {
+            selector,
+            wait_seconds,
+        } => {
+            cfg!(target_os = "macos")
+                && crate::browser_download::validate_input(selector, *wait_seconds).is_ok()
         }
         Action::InspectApplication { application } => {
             cfg!(target_os = "macos")
@@ -350,9 +386,15 @@ pub fn is_enabled(kind: &str) -> bool {
 }
 
 pub(crate) fn is_read_only_data(action: &crate::domain::Action) -> bool {
-    registry().iter().find(|manifest| manifest.enabled && manifest.id == action.kind())
-        .is_some_and(|manifest| !manifest.effects.is_empty()
-            && manifest.effects.iter().all(|effect| effect == "read"))
+    if let crate::domain::Action::OrganizeFolder { organization } = action {
+        return organization.preview && is_enabled(action.kind());
+    }
+    registry()
+        .iter()
+        .find(|manifest| manifest.enabled && manifest.id == action.kind())
+        .is_some_and(|manifest| {
+            !manifest.effects.is_empty() && manifest.effects.iter().all(|effect| effect == "read")
+        })
 }
 
 pub fn validate_enabled(action: &crate::domain::Action) -> CoreResult<()> {
@@ -419,9 +461,12 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("inspect_device_preferences","native",vec!["read"],"read per-user saved device names, types, routes, defaults, revision and digest; independently verify encrypted storage; names create no pairing, transfer or remote-control authority",schema(json!({}),vec![])),
         ("save_device_preference","native",vec!["read","modify"],"review and save a user-supplied device preference using current revision and digest; companion fingerprints must already be paired; transactional stale-state rejection and independent readback; never sends content",crate::device_control::save_schema()),
         ("forget_device_preference","native",vec!["read","modify"],"review and remove an exact saved device preference using current revision and digest; independent readback; retains pairing, connections and received files",crate::device_control::forget_schema()),
+        ("share_with_companion","native",vec!["read","release_data"],"share one reviewed file or HTTPS link with the exact live paired device selected through the saved directory and verify the authenticated receiver's storage receipt",crate::companion_share::input_schema()),
+        ("share_with_device","native",vec!["read","release_data"],"review one exact file or link and use the selected route; pair with a live companion or let the user select in the system AirDrop picker; AirDrop verifies the OS report without asserting receiver storage",crate::companion_share::device_input_schema(false, None)),
         ("inspect_model_connections","native",vec!["read"],"read bounded metadata for saved model connections and current selection; independently confirm durable settings; no keys, endpoint requests, downloads or readiness claims",schema(json!({}),vec![])),
         ("select_model_connection","native",vec!["read","modify"],"select an existing connection, startup provider or disabled mode using exact current settings revision and digest; approve the actual endpoint, atomically persist selection and verify durable readback; ends this management request and does not test inference",schema(json!({"selection":{"anyOf":[{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["startup","disabled"]}},"required":["kind"]},{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"connection"},"id":{"type":"string","format":"uuid"}},"required":["kind","id"]}]},"expected_revision":{"type":"integer","minimum":0,"maximum":i64::MAX-1},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),vec!["selection","expected_revision","expected_digest"])),
-        ("search_conversations","native",vec!["read"],"reviewed title lookup with optional indexed message-word matching across retained chats; excludes retired context from message matching, returns metadata only and independently compares each bounded page with fresh storage",schema(json!({"query":{"type":"string","maxLength":256},"include_messages":{"type":"boolean","description":"False searches titles only. True also matches all query words in one eligible message; excludes retired context. No message text is returned."},"archived":{"type":["boolean","null"]},"max_results":{"type":"integer","minimum":1,"maximum":10},"cursor":{"type":["string","null"],"minLength":1,"maxLength":256,"description":"Use null for the first page. For another page, copy the returned next_cursor exactly with the same query, archived filter and include_messages value. Never use an empty string."}}),vec!["query","include_messages","archived","max_results","cursor"])),
+        ("search_conversations","native",vec!["read"],"reviewed title lookup with optional indexed message-word matching across retained chats; excludes retired context from message matching, returns metadata only and independently compares each bounded page with fresh storage",schema(json!({"query":{"type":"string","maxLength":256},"include_messages":{"type":"boolean","description":"Matching scope is independent of returned fields. Use true to find discussions by topic or message words, even when the requested output is chat titles. Use false only to match titles themselves. True searches title fragments and all query words in one eligible message; it already includes title matches, so do not also issue a title-only search for the same query. Retired messages are excluded. Neither scope returns message text."},"archived":{"type":["boolean","null"]},"max_results":{"type":"integer","minimum":1,"maximum":10},"cursor":{"type":["string","null"],"minLength":1,"maxLength":256,"description":"Use null for the first page. For another page, copy the returned next_cursor exactly with the same query, archived filter and include_messages value. Never use an empty string."}}),vec!["query","include_messages","archived","max_results","cursor"])),
+        ("open_conversation","native",vec!["control_application"],"open one exact retained conversation in the authenticated Sage UI; preserve drafts, bind native view and session, independently verify loaded visible history without returning messages to the model",schema(json!({"id":{"type":"string","format":"uuid"},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),vec!["id","expected_digest"])),
         ("update_conversation","native",vec!["read","modify"],"change only requested title, pin or archive flags on an exact conversation and expected metadata digest from search_conversations; exact review, transactional stale-state rejection and fresh storage readback; unfinished conversations cannot be archived",schema(json!({"id":{"type":"string","format":"uuid"},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"title":{"type":["string","null"],"minLength":1,"maxLength":512},"pinned":{"type":["boolean","null"]},"archived":{"type":["boolean","null"]}}),vec!["id","expected_digest","title","pinned","archived"])),
         ("control_application_window","native",vec!["read","control_application"],"set the minimized state of one retained standard AX window in a signed process after exact approval; independently verify the same window and final state; no activation, keys or menu invocation",schema(json!({"application":{"type":["string","null"],"minLength":1,"maxLength":256},"operation":{"type":"string","enum":["minimize","restore"]},"window_title":{"type":["string","null"],"minLength":1,"maxLength":512}}),vec!["application","operation","window_title"])),
         ("change_setting","native",vec!["read","modify"],"bind the default output device, topology and prior levels; change output volume in percent, volume_delta in percentage points, or mute as 0/1 after exact approval; independently verify the same device and final values",schema(json!({"namespace":{"type":"string","enum":[crate::system_audio::NAMESPACE]},"key":{"type":"string","enum":["volume","volume_delta","mute"]},"value":{"type":"number","minimum":-100,"maximum":100}}),vec!["namespace","key","value"])),
@@ -432,8 +477,10 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("find_browser_text","browser",vec!["read","control_browser"],"find a bounded text query in the visible rendered content of the active paired page, select and scroll to the match, then verify the result without returning surrounding page text",schema(json!({"query":{"type":"string","minLength":1,"maxLength":128}}),vec!["query"])),
         ("browser_tab_control","browser",vec!["control_browser"],"perform one typed control on the prepared active paired Chrome tab or window and independently verify the corresponding tab, navigation, window, bookmark, or restored-session state",schema(json!({"operation":{"type":"string","enum":BrowserTabOperation::ALL}}),vec!["operation"])),
         ("read_file","native",vec!["read"],"bounded regular-file read",schema(json!({"path":string(),"max_bytes":{"type":"integer","minimum":1,"maximum":16777216}}),vec!["path","max_bytes"])),
+        ("read_documents","native",vec!["read"],"expand exact local documents into separately authorized independent reads and collect located evidence from each",schema(json!({"sources":crate::document_set::sources_schema()}),vec!["sources"])),
+        ("organize_folder","native",vec!["read","create","modify"],"group one folder by extension or topic, or find a dated Chrome download by topic and review its exact rename",schema(json!({"organization":crate::folder_organization::schema()}),vec!["organization"])),
         ("list_directory","native",vec!["read"],"fresh directory identity and exact bounded page; continue with next_cursor until null",schema(json!({"path":string(),"page_size":{"type":"integer","minimum":1,"maximum":64},"cursor":{"type":["string","null"],"minLength":1,"maxLength":4096,"description":"Use null for the first page. For another page, copy the returned next_cursor exactly. Never use an empty string."}}),vec!["path","page_size","cursor"])),
-        ("search_files","native",vec!["read"],"bounded recursive search of filenames, UTF-8 text, and supported PDF/Office documents inside one authorized folder; returns redacted paths, excerpts, document locations, optional normalized PDF OCR regions, and completeness in an 8 KiB report",schema(json!({"root":{"type":"string","minLength":1,"maxLength":2048},"query":{"type":"string","minLength":1,"maxLength":512},"max_results":{"type":"integer","minimum":1,"maximum":25}}),vec!["root","query","max_results"])),
+        ("search_files","native",vec!["read"],"bounded recursive search of filenames, file metadata, UTF-8 text, and supported PDF/Office documents inside one authorized folder; returns redacted paths, excerpts, document locations, optional normalized PDF OCR regions, and completeness in an 8 KiB report",crate::execution::search::input_schema(None)),
         ("write_file","native",vec!["create","modify"],"exact target content hash",schema(json!({"path":string(),"content":crate::plan_bindings::content_schema(),"overwrite":{"type":"boolean"}}),vec!["path","content","overwrite"])),
         ("copy_file","native",vec!["read","create"],"new destination contains the exact prepared source bytes",schema(json!({"source":string(),"destination":string()}),vec!["source","destination"])),
         ("compare_files","native",vec!["read"],"fresh comparison of exact prepared file identities and content hashes",schema(json!({"first":string(),"second":string()}),vec!["first","second"])),
@@ -443,6 +490,16 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("open_application","native",vec!["control_application"],"application identity and running state",schema(json!({"application":string()}),vec!["application"])),
         ("close_application","native",vec!["control_application"],"request a normal quit of one exact signed running process after approval; never force quit, dismiss save prompts, close one document or terminate a replacement process; independently verify the app has exited",schema(json!({"application":string()}),vec!["application"])),
         ("open_user_folder","native",vec!["control_application"],"open one OS-defined standard folder in signed Finder and independently observe its visible window location using Accessibility; no folder contents are read",schema(json!({"application":{"type":"string","const":"com.apple.finder"},"folder":{"type":"string","enum":["applications","desktop","documents","downloads","movies","music","pictures","public","trash"]}}),vec!["application","folder"])),
+        ("open_local_item","native",vec!["control_application","release_data"],"review an exact local document or folder and its signed handler; independently verify the exact focused window path in the same process",schema(json!({"path":crate::plan_bindings::path_schema(),"application":{"type":["string","null"],"minLength":1,"maxLength":256,"description":"Use null for the registered default handler, or the installed app expressly requested by the user."}}),vec!["path","application"])),
+        ("show_pdf_match","native",vec!["read","control_application"],"verify the requested text selection on the current page of the reviewed PDF in Sage's viewer",crate::pdf_navigation::schema(None)),
+        ("compose_image_pdf","native",vec!["read","create"],"verify by rendering each page against the corresponding ordered source image before exclusive publication",schema(json!({
+            "images":{"type":"array","minItems":1,"maxItems":crate::document_worker_process::image_pdf::MAX_IMAGES,"items":{"type":"string","minLength":2,"maxLength":4096},"description":"Exact absolute source image paths in the requested page order. Preserve repeated images when the user asks for them."},
+            "destination":{"type":"string","minLength":2,"maxLength":4096,"description":"Unused absolute destination ending in .pdf."}
+        }),vec!["images","destination"])),
+        ("export_pdf_tables","native",vec!["read","create"],"verify detected PDF table cells and provenance in a workbook before publishing to a new local path",schema(json!({
+            "source":{"type":["string","null"],"minLength":2,"maxLength":4096,"description":"Exact absolute PDF path, or null when the user explicitly refers to the current or selected PDF."},
+            "destination":{"type":["string","null"],"minLength":2,"maxLength":4096,"description":"Exact unused absolute .xlsx path, or null to propose a workbook next to the PDF."}
+        }),vec!["source","destination"])),
         ("inspect_application","native",vec!["read"],"read a bounded snapshot of the named foreground application's visible controls after exact approval; no typing, activation or screenshots; verify the signed process independently; labels remain untrusted data",schema(json!({"application":string()}),vec!["application"])),
         ("activate_application_control","native",vec!["external_commitment","control_application"],"activates one exact-label native accessibility control in the prepared signed foreground application and window, after exact approval; independently verifies the requested visibility transition in that same running application; UI visibility does not verify external commitments",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":semantic_selector(&["button","menu_item","menu_button","popup_button","tab"]),"expected_selector":semantic_selector(&["button","menu_item","menu_button","popup_button","tab","dialog","sheet","window","group","static_text","text_field","text_area","checkbox","radio_button","slider","switch"]),"expected_visible":{"type":"boolean"}}),vec!["application","selector","expected_selector","expected_visible"])),
         ("type_text","native",vec!["external_commitment","control_application"],"exact approved text inserted into the current accessible field and verified by a fresh value digest",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":{"type":["object","null"],"additionalProperties":false,"properties":{"role":{"type":"string","enum":["text_field","text_area"]},"label":{"type":"string","minLength":1,"maxLength":160}},"required":["role","label"]},"text":{"type":"string","minLength":1,"maxLength":4096},"sensitive":{"type":"boolean","enum":[false]}}),vec!["application","selector","text","sensitive"])),
@@ -456,12 +513,28 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("scroll_browser_page","browser",vec!["network","control_browser"],"scrolls the active paired page by a bounded amount and verifies the exact same document moved in the requested direction",schema(json!({"direction":{"type":"string","enum":["up","down"]},"pixels":{"type":"integer","minimum":100,"maximum":1000}}),vec!["direction","pixels"])),
         ("navigate_url","browser",vec!["external_commitment"],"paired document and exact URL",schema(json!({"url":string(),"new_tab":{"type":"boolean","enum":[false]}}),vec!["url","new_tab"])),
         ("open_browser_tab","browser",vec!["release_data","external_commitment"],"open one exact public HTTPS URL or one fixed local Chrome page through the Sage Chrome companion; set new_window=true only when a separate new Chrome window is requested, otherwise open a new tab; verify the created tab/window identity and address without reading existing pages",schema(json!({"application":{"type":"string","const":"com.google.Chrome"},"url":{"type":"string","maxLength":4096},"new_window":{"type":"boolean"}}),vec!["application","url","new_window"])),
+        ("watch_browser_download","browser",vec!["read"],"repeat read-only checks of the exact reviewed Chrome record and independently check its completed destination on disk",schema(json!({
+            "selector":{"anyOf":[
+                {"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"active"}},"required":["kind"]},
+                {"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"latest_completed"}},"required":["kind"]},
+                {"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"latest_matching"},"extensions":{"type":"array","minItems":1,"maxItems":crate::browser_download::MAX_EXTENSIONS,"items":{"type":"string","minLength":1,"maxLength":16,"pattern":"^[a-z0-9]+$"}}},"required":["kind","extensions"]},
+                {"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"file_name"},"name":{"type":"string","minLength":1,"maxLength":255}},"required":["kind","name"]}
+            ],"description":"Choose an active download, the most recent completion, the most recent completion with one of the given file extensions, or an exact filename. Give lowercase extensions without a dot."},
+            "wait_seconds":{"type":"integer","minimum":1,"maximum":120,"description":"Maximum time to wait for this download. Use 120 when the user does not specify a limit."}
+        }),vec!["selector","wait_seconds"])),
         ("ask_user","user_interaction",vec![],"authenticated user reply",schema(json!({"question":string()}),vec!["question"])),
     ].into_iter().map(|(id,executor,effects,verifier,input_schema)|FeatureManifest {
-        id:id.into(),version:if id=="search_conversations" {3} else {2},input_schema,executor:executor.into(),effects:effects.into_iter().map(String::from).collect(),
-        verifier:verifier.into(),max_duration_ms:if matches!(id,"change_setting"|"control_application_window") { 500 } else { 30_000 },
+        id:id.into(),version:if matches!(id,"search_conversations"|"share_with_companion") {3} else {2},input_schema,executor:executor.into(),effects:effects.into_iter().map(String::from).collect(),
+        verifier:verifier.into(),max_duration_ms:match id {
+            "change_setting" | "control_application_window" => 500,
+            "share_with_companion" | "share_with_device" => 390_000,
+            "watch_browser_download" => 140_000,
+            "compose_image_pdf" => 55_000,
+            "export_pdf_tables" => 215_000,
+            _ => 30_000,
+        },
         enabled: (!matches!(id, "set_application_control" | "type_text" | "activate_application_control" | "set_application_toggle" | "edit_application" | "change_setting" | "control_application_window") || cfg!(target_os = "macos"))
-            && (!matches!(id, "open_application" | "close_application" | "open_user_folder" | "open_browser_tab" | "inspect_application") || cfg!(target_os = "macos"))
+            && (!matches!(id, "open_application" | "close_application" | "open_user_folder" | "open_local_item" | "show_pdf_match" | "compose_image_pdf" | "export_pdf_tables" | "open_browser_tab" | "watch_browser_download" | "inspect_application" | "share_with_companion" | "share_with_device") || cfg!(target_os = "macos"))
             && (id != "move_file" || cfg!(target_os = "macos")),
         supported_platforms: vec!["macos".into()],
     }).collect()
@@ -496,18 +569,51 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
 
 fn tool_description(id: &str) -> &'static str {
     match id {
-        "search_memories" => "Search saved facts and personal preferences in current-chat and global memory. Empty query lists records. Returns record IDs and digests.",
-        "remember_memory" => "Save one reviewed fact or preference in this chat or global scope. New record only; no credentials or authority. Search before correcting information.",
-        "update_memory" => "Correct a saved fact or preference using its ID and digest from relevant_memories or search_memories. Preserves kind/scope; ends this run.",
-        "forget_memory" => "Forget a saved fact or preference using its ID and digest from relevant_memories or search_memories. Revokes derived context; ends this run.",
-        "inspect_device_preferences" => "Read saved device IDs, names, types, sharing routes, defaults, revision and digest. Does not connect, pair or transfer content.",
-        "save_device_preference" => "Save/update a named device's sharing name, route and default. Use inspect_device_preferences for revision/digest; null ID creates a record. No transfer.",
-        "forget_device_preference" => "Remove an iPhone, Mac or other device's sharing/default record. Use inspect_device_preferences for ID/revision/digest. Keeps pairing and received files.",
-        "create_schedule" => "Save future instructions for a time or file condition with read/create scopes, expiry and run limit. Do not execute or search for future inputs now.",
-        "inspect_model_connections" => "Read saved model connection IDs, names, model IDs, endpoints, selection, revision and digest. Credentials and inference readiness are excluded.",
-        "select_model_connection" => "Select an existing connection, startup provider or disabled mode with current revision/digest. Applies to future requests; does not test inference.",
-        "search_conversations" => "Find chats by title or, with include_messages=true, eligible message words. Returns IDs, digests and metadata only. Continue incomplete pages.",
-        "update_conversation" => "Rename, pin/unpin or archive/restore an exact conversation using its current digest. Null fields preserve values; unfinished work blocks archiving.",
+        "search_memories" => {
+            "Search saved facts and personal preferences in current-chat and global memory. Empty query lists records. Returns record IDs and digests."
+        }
+        "remember_memory" => {
+            "Save one reviewed fact or preference in this chat or global scope. New record only; no credentials or authority. Search before correcting information."
+        }
+        "update_memory" => {
+            "Correct a saved fact or preference using its ID and digest from relevant_memories or search_memories. Preserves kind/scope; ends this run."
+        }
+        "forget_memory" => {
+            "Forget a saved fact or preference using its ID and digest from relevant_memories or search_memories. Revokes derived context; ends this run."
+        }
+        "inspect_device_preferences" => {
+            "Read saved device IDs, names, types, sharing routes, defaults, revision and digest. Does not connect, pair or transfer content."
+        }
+        "save_device_preference" => {
+            "Save/update a named device's sharing name, route and default. Use inspect_device_preferences for revision/digest; null ID creates a record. No transfer."
+        }
+        "forget_device_preference" => {
+            "Remove an iPhone, Mac or other device's sharing/default record. Use inspect_device_preferences for ID/revision/digest. Keeps pairing and received files."
+        }
+        "share_with_companion" => {
+            "Review and send a file, link or current item to the saved default or exact saved device ID via a live companion. Files require a selected read folder."
+        }
+        "share_with_device" => {
+            "Share a file, HTTPS link or current item with an iPhone, iPad or Mac using its saved route, AirDrop or Sage Companion."
+        }
+        "create_schedule" => {
+            "Save future instructions for a time or file condition with read/create scopes, expiry and run limit. Do not execute or search for future inputs now."
+        }
+        "inspect_model_connections" => {
+            "Read saved model connection IDs, names, model IDs, endpoints, selection, revision and digest. Credentials and inference readiness are excluded."
+        }
+        "select_model_connection" => {
+            "Select an existing connection, startup provider or disabled mode with current revision/digest. Applies to future requests; does not test inference."
+        }
+        "search_conversations" => {
+            "Search titles and message words with include_messages=true; false searches titles only. Both return conversation metadata only. Continue incomplete pages."
+        }
+        "open_conversation" => {
+            "Open the exact chat in Sage using its ID and metadata digest from search_conversations. History is shown only in the native UI, not returned here."
+        }
+        "update_conversation" => {
+            "Rename, pin/unpin or archive/restore an exact conversation using its current digest. Null fields preserve values; unfinished work blocks archiving."
+        }
         "control_application_window" => {
             "Minimize or restore one exact standard window in the current or named Mac app."
         }
@@ -529,20 +635,45 @@ fn tool_description(id: &str) -> &'static str {
             "Control the active paired Chrome tab or window and verify its resulting state."
         }
         "read_file" => "Read bounded text or supported document content from one authorized file.",
-        "list_directory" => "List one authorized folder in bounded pages.",
-        "search_files" => {
-            "Search filenames and supported document contents under one authorized folder."
+        "read_documents" => "Read an exact set of documents for one comparison or synthesis. Use it as the only call in the turn.",
+        "organize_folder" => "Group files by extension or topic, or rename one Chrome download by date and topic. Use one call.",
+        "list_directory" => {
+            "List unfiltered entry names and types in one authorized folder, in bounded pages."
         }
-        "write_file" => "Create or replace one authorized file with the exact supplied content; empty content creates an empty file.",
+        "search_files" => {
+            "Find files by extension, filename, text, or a created or modified date range. Metadata-only search reads no file bodies."
+        }
+        "write_file" => {
+            "Create or replace one authorized file with the exact supplied content; empty content creates an empty file."
+        }
         "copy_file" => "Copy one file to a new destination.",
         "compare_files" => "Compare the contents of two files.",
-        "move_file" => "Move or rename one file to a new destination; a different name in the same folder renames it. Never substitute deletion.",
+        "move_file" => {
+            "Move or rename one file to a new destination; a different name in the same folder renames it. Never substitute deletion."
+        }
         "delete_file" => "Delete one file with an undo copy.",
         "create_folder" => "Create one folder inside an authorized location.",
         "open_application" => "Launch a named installed macOS application.",
-        "close_application" => "Quit a named running macOS application normally, preserving save prompts. Does not close individual documents, windows or browser tabs.",
+        "close_application" => {
+            "Quit a named running macOS application normally, preserving save prompts. Does not close individual documents, windows or browser tabs."
+        }
         "open_user_folder" => {
             "Open one standard user folder in signed Finder without reading its contents."
+        }
+        "open_local_item" => {
+            "Open an exact local document or folder in its default or requested installed app and verify the focused window path."
+        }
+        "show_pdf_match" => {
+            "Find a literal phrase or a passage about a specified subject in an exact or current local PDF. Show verified source text in Sage's PDF viewer."
+        }
+        "compose_image_pdf" => {
+            "Combine exact local images in their requested order into one new PDF. Verifies each page and returns the exact published path."
+        }
+        "export_pdf_tables" => {
+            "Export detected ruled and aligned borderless PDF tables to one new .xlsx workbook using selectable text or local OCR. Verifies the workbook and marks inferred columns for review."
+        }
+        "watch_browser_download" => {
+            "Wait for one existing Chrome download, or find the most recent completed download, optionally by file type. Returns the verified local path."
         }
         "inspect_application" => "Read visible controls in a named foreground Mac application.",
         "activate_application_control" => {
@@ -569,7 +700,9 @@ fn tool_description(id: &str) -> &'static str {
         "open_browser_tab" => {
             "Open one public HTTPS URL or fixed local Chrome page in a new tab or window."
         }
-        "ask_user" => "Ask only for missing user input or a choice. Core handles operation approvals and verification.",
+        "ask_user" => {
+            "Ask only for missing user input or a choice. Core handles operation approvals and verification."
+        }
         _ => "",
     }
 }

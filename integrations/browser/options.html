@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sage Browser Companion</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+    body { max-width: 26rem; margin: 0; padding: 1.5rem; }
+    h1 { margin: 0; font-size: 1.25rem; }
+    button { font: inherit; padding: .35rem .65rem; }
+    #status:empty { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Chrome downloads</h1>
+  <p>Allow Sage to find and watch a specific download when you ask.</p>
+  <button id="permission" type="button" disabled>Allow access</button>
+  <p id="status" role="status"></p>
+  <script src="options.js"></script>
+</body>
+</html>

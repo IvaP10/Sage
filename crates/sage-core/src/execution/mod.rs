@@ -45,6 +45,18 @@ pub enum RollbackOperation {
         expected_sha256: String,
         parent_identity: String,
     },
+    RemoveGeneratedPdf {
+        path: String,
+        expected_sha256: String,
+        expected_identity: crate::contracts::FileIdentity,
+        parent_identity: String,
+    },
+    RemoveGeneratedWorkbook {
+        path: String,
+        expected_sha256: String,
+        expected_identity: crate::contracts::FileIdentity,
+        parent_identity: String,
+    },
     RemoveCreatedFolder {
         path: String,
         identity: String,
@@ -120,6 +132,27 @@ pub trait Executor: Send + Sync {
 pub struct ExecutionBroker {
     capabilities: CapabilityBroker,
     executors: HashMap<ExecutionDomain, Arc<dyn Executor>>,
+}
+
+pub(crate) struct PreparedPdfPassage {
+    grant: CapabilityGrant,
+    selection: crate::pdf_passage::Selection,
+}
+
+impl PreparedPdfPassage {
+    pub(crate) async fn execute(
+        self,
+        adapters: &bridge::AdapterBridge,
+        action: &CompiledAction,
+    ) -> CoreResult<ExecutionReceipt> {
+        crate::pdf_navigation::execute(
+            adapters,
+            &action.proposal,
+            &self.grant,
+            Some(self.selection),
+        )
+        .await
+    }
 }
 
 impl std::fmt::Debug for ExecutionBroker {
@@ -199,6 +232,41 @@ impl ExecutionBroker {
                 executor.name()
             )));
         }
+        let consumed = self.consume_bound(action, implementation, grant).await?;
+        let mut streams = streams;
+        let receipt = executor
+            .execute_with_streams(action, implementation, &consumed, streams.as_mut())
+            .await?;
+        if let Some(streams) = streams {
+            streams.validate_terminal_frames()?;
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) async fn prepare_pdf_passage(
+        &self,
+        action: &CompiledAction,
+        implementation: &ImplementationCandidate,
+        grant: &CapabilityGrant,
+        model: &crate::model_configuration::ModelConfiguration,
+    ) -> CoreResult<PreparedPdfPassage> {
+        if implementation.executor != ExecutionDomain::Native {
+            return Err(CoreError::CapabilityRejected(
+                "PDF passage search needs the native viewer.".into(),
+            ));
+        }
+        let grant = self.consume_bound(action, implementation, grant).await?;
+        let selection =
+            crate::pdf_navigation::select_passage(&action.proposal, &grant, model).await?;
+        Ok(PreparedPdfPassage { grant, selection })
+    }
+
+    async fn consume_bound(
+        &self,
+        action: &CompiledAction,
+        implementation: &ImplementationCandidate,
+        grant: &CapabilityGrant,
+    ) -> CoreResult<CapabilityGrant> {
         let consumed = self
             .capabilities
             .consume(
@@ -215,13 +283,6 @@ impl ExecutionBroker {
                 "Prepared action or policy changed".into(),
             ));
         }
-        let mut streams = streams;
-        let receipt = executor
-            .execute_with_streams(action, implementation, &consumed, streams.as_mut())
-            .await?;
-        if let Some(streams) = streams {
-            streams.validate_terminal_frames()?;
-        }
-        Ok(receipt)
+        Ok(consumed)
     }
 }

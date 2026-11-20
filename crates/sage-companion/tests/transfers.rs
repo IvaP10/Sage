@@ -1656,6 +1656,93 @@ async fn session_driver_requires_both_reviews_and_keeps_terminal_receipts_ahead_
 }
 
 #[tokio::test]
+async fn reviewed_send_rejects_changed_bytes_before_offer_and_keeps_stop_local() {
+    use sage_companion::{
+        ReviewedContent, SessionEvent as E, ShareSource, SharedInbox, TransferId, spawn_session,
+    };
+    let (a, b) = channels();
+    let roots = [private_fixture_root(), private_fixture_root()];
+    let ai = SharedInbox::new(open_inbox(
+        roots[0].path(),
+        a.local_peer_id,
+        InboxPolicy::default(),
+    ));
+    let bi = SharedInbox::new(open_inbox(
+        roots[1].path(),
+        b.local_peer_id,
+        InboxPolicy::default(),
+    ));
+    let (sa, sb) = tokio::io::duplex(MAX_CHUNK_BYTES * 2);
+    let (a, mut ae) = spawn_session(
+        sage_peer::PairedPeerStream {
+            outcome: a,
+            stream: sa,
+        },
+        ai,
+    )
+    .unwrap();
+    let (b, mut be) = spawn_session(
+        sage_peer::PairedPeerStream {
+            outcome: b,
+            stream: sb,
+        },
+        bi.clone(),
+    )
+    .unwrap();
+    session_event(&mut ae, |event| matches!(event, E::Ready { .. })).await;
+    session_event(&mut be, |event| matches!(event, E::Ready { .. })).await;
+    let link = "https://example.com/reviewed";
+    let request = |index| TransferId::from_bytes([index; 16]).unwrap();
+    let wrong = a
+        .send_reviewed(
+            request(1),
+            ShareSource::Link(link.into()),
+            ReviewedContent {
+                bytes: link.len() as u64,
+                sha256: [0; 32],
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        wrong.delivery().await,
+        Err(CompanionError::SourceChanged)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), be.recv())
+            .await
+            .is_err()
+    );
+
+    let authorised = a
+        .send_reviewed(
+            request(2),
+            ShareSource::Link(link.into()),
+            ReviewedContent {
+                bytes: link.len() as u64,
+                sha256: Sha256::digest(link.as_bytes()).into(),
+            },
+        )
+        .unwrap();
+    let incoming = session_event(&mut be, |event| matches!(event, E::IncomingOffer { .. })).await;
+    let E::IncomingOffer { offer } = incoming else {
+        unreachable!()
+    };
+    drop(authorised);
+    // The pending receiver review has released no content. Stopping its
+    // sender leaves the same session usable by the other host scope.
+    let manual = request(3);
+    a.prepare_https_link(manual, "https://example.com/manual".into())
+        .unwrap();
+    let manual = session_event(&mut ae, |event| matches!(event, E::Prepared { .. })).await;
+    assert!(matches!(manual, E::Prepared { .. }));
+    assert!(bi.open_received(offer.id()).await.is_err());
+    a.disconnect();
+    tokio::time::timeout(Duration::from_secs(5), b.closed())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn profile_stop_reaches_session_children_and_unapproved_transfer_stays_uncertain() {
     use sage_companion::{SessionEvent as E, SharedInbox, TransferId, spawn_session};
     let (a, b) = channels();

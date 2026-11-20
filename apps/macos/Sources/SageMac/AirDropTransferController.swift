@@ -168,9 +168,8 @@ enum AirDropPreparedItem: Sendable {
     }
 }
 
-/// This flow is opened and released explicitly by the user. It is not a model
-/// executor and never creates a verified task result. The only completion
-/// receipt here is macOS's sharing-service callback; receiver readback is separate.
+/// Manual and task sharing use the same system picker and delegate. The
+/// callback establishes an OS report for the exact item and operation.
 @MainActor
 @Observable
 final class AirDropTransferController: NSObject, NSSharingServiceDelegate {
@@ -200,6 +199,9 @@ final class AirDropTransferController: NSObject, NSSharingServiceDelegate {
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var service: NSSharingService?
     @ObservationIgnored private var operationID: UUID?
+    @ObservationIgnored private var activeTask: UUID?
+    @ObservationIgnored private var taskGrants: [UUID: Int64] = [:]
+    @ObservationIgnored private var taskReports: [UUID: AirDropTaskReport] = [:]
     @ObservationIgnored private weak var sourceWindow: NSWindow?
     @ObservationIgnored private let makeService: @MainActor () -> NSSharingService?
     @ObservationIgnored private var terminationObserver: AirDropTerminationObserver?
@@ -215,7 +217,7 @@ final class AirDropTransferController: NSObject, NSSharingServiceDelegate {
         }
     }
 
-    var isBusy: Bool { phase == .preparing || phase == .sharing }
+    var isBusy: Bool { activeTask != nil || phase == .preparing || phase == .sharing }
     var canSend: Bool { !isBusy && preparedItem != nil && unsettledTransfers < 2 }
 
     func prepareFile(_ url: URL) {
@@ -265,20 +267,96 @@ final class AirDropTransferController: NSObject, NSSharingServiceDelegate {
 
     func send() {
         guard canSend, let item = preparedItem else { return }
+        do {
+            try beginShare(item, operation: UUID(), recipientHint: nil) {}
+        } catch {
+            phase = .failed
+            status = error.localizedDescription
+        }
+    }
+
+    func performTask(_ task: AirDropTaskRequest, beforeDispatch: () throws -> Void) async throws -> AirDropTaskReport {
+        let now = AirDropTaskRequest.now()
+        taskGrants = taskGrants.filter { $0.value > now }
+        pruneReports(now: now)
+        guard !isBusy, phase != .ready, unsettledTransfers < 2,
+              taskGrants.count < 64, taskReports.count < 32 else { throw AirDropTaskError.busy }
+        guard taskGrants[task.grantID] == nil, taskReports[task.actionID] == nil,
+              task.grantExpiry > now, task.deadline > now else { throw AirDropTaskError.changed }
+        try Task.checkCancellation()
+        reset()
+        taskGrants[task.grantID] = task.grantExpiry
+        activeTask = task.actionID
+        phase = .preparing
+        status = "Preparing the reviewed item for AirDrop…"
+        let ticket = generation
+        defer {
+            activeTask = nil
+            if phase == .preparing { requestStop() }
+            if phase == .sharing { requestStop() }
+        }
+
+        let item: AirDropPreparedItem
+        switch task.source {
+        case .file(let source):
+            let worker = Task.detached(priority: .userInitiated) { try AirDropFileSnapshot.prepare(source) }
+            preparation = worker
+            let file = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            guard file.byteCount == task.review.bytes, file.sha256 == task.review.sha256 else { throw AirDropTaskError.changed }
+            item = .file(file)
+        case .link(let source):
+            item = try .link(source)
+            guard item.url.absoluteString == source else { throw AirDropTaskError.changed }
+        }
+        try Task.checkCancellation()
+        guard phase == .preparing, generation == ticket, activeTask == task.actionID,
+              AirDropTaskRequest.now() < min(task.deadline, task.grantExpiry) else { throw AirDropTaskError.changed }
+        preparation = nil
+        try beginShare(item, operation: task.actionID, recipientHint: task.review.recipient.saved?.hint, beforeDispatch: beforeDispatch)
+        while phase == .sharing {
+            try Task.checkCancellation()
+            guard !stopRequested, AirDropTaskRequest.now() < task.deadline else { throw AirDropTaskError.uncertain }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try Task.checkCancellation()
+        guard phase == .completed, let receipt, receipt.operationID == task.actionID, !receipt.stopRequested else {
+            throw AirDropTaskError.uncertain
+        }
+        let report = AirDropTaskReport(nativeSession: task.review.recipient.nativeSession,
+            actionID: task.actionID, reviewDigest: task.reviewDigest,
+            bytes: task.review.bytes, sha256: task.review.sha256,
+            reportedAtUnixMs: Int64(receipt.reportedAt.timeIntervalSince1970 * 1000))
+        taskReports[task.actionID] = report
+        return report
+    }
+
+    func observeTask(_ actionID: UUID, reviewDigest: String, session: String) throws -> AirDropTaskReport {
+        pruneReports(now: AirDropTaskRequest.now())
+        guard let report = taskReports[actionID], report.reviewDigest == reviewDigest,
+              report.nativeSession == session else { throw AirDropTaskError.uncertain }
+        return report
+    }
+
+    private func pruneReports(now: Int64) {
+        taskReports = taskReports.filter { $0.value.reportedAtUnixMs >= now - 30_000 }
+    }
+
+    private func beginShare(_ item: AirDropPreparedItem, operation: UUID, recipientHint: String?,
+                            beforeDispatch: () throws -> Void) throws {
         guard let service = makeService(),
               !retiredTransfers.contains(where: { $0.service === service }),
               service.canPerform(withItems: [item.url]) else {
-            phase = .failed
-            status = "AirDrop is unavailable for this item on this Mac."
-            return
+            throw AirDropTaskError.unavailable
         }
+        try beforeDispatch()
         self.service = service
-        operationID = UUID()
+        preparedItem = item
+        operationID = operation
         receipt = nil
         stopRequested = false
-        sourceWindow = NSApp.keyWindow
+        sourceWindow = NSApp?.keyWindow
         phase = .sharing
-        status = "Choose your iPhone in AirDrop and accept on the iPhone if prompted."
+        status = recipientHint.map { "Choose ‘\($0)’ in AirDrop." } ?? "Choose the receiving device in AirDrop."
         service.delegate = self
         service.perform(withItems: [item.url])
     }

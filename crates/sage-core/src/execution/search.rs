@@ -9,7 +9,9 @@ use std::{
 
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{files::PinnedPath, io::bounded_read};
@@ -27,12 +29,175 @@ const MAX_EXCERPT_CHARS: usize = 320;
 const MAX_RESULT_PATH_CHARS: usize = 512;
 const MAX_REPORT_BYTES: usize = 8 * 1024;
 const INSPECTION_TIME: Duration = Duration::from_secs(3);
+const MAX_QUERY_BYTES: usize = 512;
+const MAX_EXTENSIONS: usize = 8;
+const MAX_EXTENSION_BYTES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSearchFilter {
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub timestamp: Option<TimestampWindow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTimestamp {
+    Created,
+    Modified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimestampWindow {
+    pub field: FileTimestamp,
+    pub from: DateTime<Utc>,
+    pub before: DateTime<Utc>,
+}
+
+impl FileSearchFilter {
+    fn matches_extension(&self, path: &Path) -> bool {
+        self.extensions.is_empty()
+            || path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|actual| {
+                    self.extensions
+                        .iter()
+                        .any(|extension| actual.eq_ignore_ascii_case(extension_suffix(extension)))
+                })
+    }
+}
+
+impl TimestampWindow {
+    fn matches(&self, metadata: &cap_std::fs::Metadata) -> Option<bool> {
+        let time = match self.field {
+            FileTimestamp::Created => metadata.created(),
+            FileTimestamp::Modified => metadata.modified(),
+        }
+        .ok()?
+        .into_std();
+        Some(time >= self.from.into() && time < self.before.into())
+    }
+}
+
+fn extension_suffix(extension: &str) -> &str {
+    extension.strip_prefix('.').unwrap_or(extension)
+}
+
+pub(crate) fn valid_extension(extension: &str) -> bool {
+    (1..=MAX_EXTENSION_BYTES).contains(&extension.len())
+        && extension.as_bytes()[0].is_ascii_alphanumeric()
+        && extension
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_+-".contains(&byte))
+}
+
+pub(crate) fn argument_issue(
+    query: &str,
+    filter: Option<&FileSearchFilter>,
+    max_results: u32,
+) -> Option<crate::model_arguments::ArgumentIssue> {
+    let issue = |path: &str, problem: &str| {
+        Some(crate::model_arguments::ArgumentIssue {
+            path: path.into(),
+            problem: problem.into(),
+        })
+    };
+    if query.len() > MAX_QUERY_BYTES
+        || query.contains('\0')
+        || (query.trim().is_empty() && (filter.is_none() || !query.is_empty()))
+    {
+        return issue(
+            "/query",
+            "Use a bounded text query or an empty string with a file filter.",
+        );
+    }
+    if !(1..=MAX_RESULTS).contains(&max_results) {
+        return issue("/max_results", "Use the declared positive result limit.");
+    }
+    let filter = filter?;
+    if filter.extensions.is_empty() && filter.timestamp.is_none() {
+        return issue(
+            "/filter",
+            "Supply an extension or a timestamp window, or omit the filter for a text search.",
+        );
+    }
+    if filter.extensions.len() > MAX_EXTENSIONS
+        || !filter
+            .extensions
+            .iter()
+            .all(|extension| valid_extension(extension_suffix(extension)))
+    {
+        return issue(
+            "/filter/extensions",
+            "Use a bounded list of plain file extensions such as txt or .txt.",
+        );
+    }
+    if filter
+        .timestamp
+        .as_ref()
+        .is_some_and(|window| window.from >= window.before)
+    {
+        return issue(
+            "/filter/timestamp/before",
+            "Use an exclusive end timestamp later than the start timestamp.",
+        );
+    }
+    None
+}
+
+pub(crate) fn query_digest(query: &str, filter: Option<&FileSearchFilter>) -> CoreResult<String> {
+    let digest = if let Some(filter) = filter {
+        Sha256::digest(serde_json::to_vec(&json!({"query":query,"filter":filter}))?)
+    } else {
+        Sha256::digest(query.as_bytes())
+    };
+    Ok(format!("{digest:x}"))
+}
+
+pub(crate) fn input_schema(bound_metadata: Option<&FileSearchFilter>) -> Value {
+    let timestamp = || json!({"type":"string","format":"date-time"});
+    let unfiltered = json!({"type":"object","additionalProperties":false,
+        "properties":{
+            "root":{"type":"string","minLength":1,"maxLength":MAX_ROOT_BYTES},
+            "query":{"type":"string","minLength":1,"maxLength":MAX_QUERY_BYTES,
+                "description":"Search filenames and supported content."},
+            "max_results":{"type":"integer","minimum":1,"maximum":MAX_RESULTS}
+        }, "required":["root","query","max_results"]});
+    let mut filtered = unfiltered.clone();
+    filtered["properties"]["query"]["minLength"] = json!(0);
+    filtered["properties"]["query"]["description"] = json!(
+        "Use an empty string for metadata-only search. Add text to match filenames or content of eligible files."
+    );
+    filtered["properties"]["filter"] = json!({"type":"object","additionalProperties":false,
+        "description":"Use at least one extension or a timestamp window. This filters regular files.",
+        "properties":{
+            "extensions":{"type":"array","minItems":0,"maxItems":MAX_EXTENSIONS,
+                "description":"Use file extensions such as txt or .txt. Matching is case-insensitive. An empty list skips extension filtering.",
+                "items":{"type":"string","minLength":1,"maxLength":MAX_EXTENSION_BYTES+1}},
+            "timestamp":{"anyOf":[{"type":"object","additionalProperties":false,
+                "description":"Match a filesystem timestamp at or after from and earlier than before, with exact timezone offsets.",
+                "properties":{"field":{"type":"string","enum":["created","modified"]},"from":timestamp(),"before":timestamp()},
+                "required":["field","from","before"]},{"type":"null"}]}
+        },"required":["extensions","timestamp"]});
+    filtered["required"] = json!(["root", "query", "max_results", "filter"]);
+    if let Some(filter) = bound_metadata {
+        filtered["properties"]["query"] = json!({"type":"string","const":""});
+        filtered["properties"]["filter"] = json!({"type":"object","const":filter});
+        return filtered;
+    }
+    json!({"anyOf":[unfiltered,filtered]})
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchKind {
     FileName,
     Content,
+    Metadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,8 +272,9 @@ pub(crate) async fn inspect(
     root: PathBuf,
     query: String,
     max_results: u32,
+    filter: Option<FileSearchFilter>,
 ) -> CoreResult<SearchReport> {
-    inspect_with_cache(pinned, root, query, max_results, None).await
+    inspect_with_cache(pinned, root, query, max_results, filter, None).await
 }
 
 pub(crate) async fn inspect_with_cache(
@@ -116,23 +282,16 @@ pub(crate) async fn inspect_with_cache(
     root: PathBuf,
     query: String,
     max_results: u32,
+    filter: Option<FileSearchFilter>,
     cache: Option<Arc<crate::document_cache::DocumentCache>>,
 ) -> CoreResult<SearchReport> {
-    if query.trim().is_empty() || query.len() > 512 || !(1..=MAX_RESULTS).contains(&max_results) {
-        return Err(CoreError::InvalidAction(
-            "Search query or result bound is invalid".into(),
-        ));
+    if let Some(issue) = argument_issue(&query, filter.as_ref(), max_results) {
+        return Err(CoreError::InvalidAction(issue.problem));
     }
     let query_for_content = query.to_lowercase();
     let started = Instant::now();
     let cache_enabled = cache.is_some();
     let (mut report, documents, root_pin) = bounded_read(move |cancelled| {
-        if query.trim().is_empty() || query.len() > 512 || !(1..=MAX_RESULTS).contains(&max_results)
-        {
-            return Err(CoreError::InvalidAction(
-                "Search query or result bound is invalid".into(),
-            ));
-        }
         let root_text = root
             .to_str()
             .filter(|value| value.len() <= MAX_ROOT_BYTES && !value.chars().any(char::is_control))
@@ -159,7 +318,7 @@ pub(crate) async fn inspect_with_cache(
             version: 1,
             root: root_text.to_owned(),
             root_identity,
-            query_sha256: format!("{:x}", Sha256::digest(query.as_bytes())),
+            query_sha256: query_digest(&query, filter.as_ref())?,
             max_results,
             directories_examined: 0,
             files_examined: 0,
@@ -180,6 +339,7 @@ pub(crate) async fn inspect_with_cache(
             cache_enabled,
             0,
             &query,
+            filter.as_ref(),
             max_results,
             started,
             cancelled,
@@ -365,6 +525,7 @@ fn scan_directory(
     cache_enabled: bool,
     depth: usize,
     query: &str,
+    filter: Option<&FileSearchFilter>,
     max_results: u32,
     started: Instant,
     cancelled: &AtomicBool,
@@ -451,7 +612,8 @@ fn scan_directory(
                     "Search directory changed type during traversal".into(),
                 ));
             }
-            if name_text.to_lowercase().contains(query)
+            if filter.is_none()
+                && name_text.to_lowercase().contains(query)
                 && path_reportable
                 && !push_hit(
                     report,
@@ -478,6 +640,7 @@ fn scan_directory(
                 cache_enabled,
                 depth + 1,
                 query,
+                filter,
                 max_results,
                 started,
                 cancelled,
@@ -492,7 +655,7 @@ fn scan_directory(
             }
             continue;
         }
-        if !is_file {
+        if !is_file || filter.is_some_and(|filter| !filter.matches_extension(&child_path)) {
             continue;
         }
         if report.files_examined as usize >= MAX_FILES {
@@ -514,6 +677,41 @@ fn scan_directory(
             return Err(CoreError::VerificationFailed(
                 "Search file changed type during traversal".into(),
             ));
+        }
+        if let Some(filter) = filter {
+            report.files_examined = report.files_examined.saturating_add(1);
+            if let Some(window) = &filter.timestamp {
+                match window.matches(&file.snapshot_metadata()?) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => {
+                        report.skipped_entries = report.skipped_entries.saturating_add(1);
+                        report.complete = false;
+                        continue;
+                    }
+                }
+            }
+            if query.is_empty() {
+                if path_reportable
+                    && !push_hit(
+                        report,
+                        max_results,
+                        SearchHit {
+                            path: visible_path,
+                            kind: MatchKind::Metadata,
+                            line: None,
+                            location: None,
+                            region: None,
+                            excerpt: "File metadata matches".into(),
+                            file_identity,
+                            sha256: None,
+                        },
+                    )
+                {
+                    return Ok(());
+                }
+                continue;
+            }
         }
 
         let name_matches = name_text.to_lowercase().contains(query);
@@ -553,7 +751,9 @@ fn scan_directory(
         }
 
         let bytes = file.read(file_limit)?;
-        report.files_examined = report.files_examined.saturating_add(1);
+        if filter.is_none() {
+            report.files_examined = report.files_examined.saturating_add(1);
+        }
         report.bytes_examined = report.bytes_examined.saturating_add(bytes.len() as u64);
         if file.snapshot_identity()?.as_ref() != Some(&file_identity)
             || file.parent_identity()? != directory_identity.key
@@ -736,7 +936,7 @@ mod tests {
         std::fs::write(root.join("scan.pdf"), b"bounded PDF fixture bytes").unwrap();
         let cache = crate::document_cache::DocumentCache::for_test(Arc::new(OCRRegionParser));
 
-        let report = inspect_with_cache(None, root, "42817".into(), 4, Some(cache))
+        let report = inspect_with_cache(None, root, "42817".into(), 4, None, Some(cache))
             .await
             .unwrap();
 
@@ -767,7 +967,7 @@ mod tests {
         std::fs::write(root.join("other.txt"), "attention again\n").unwrap();
 
         let pin = PinnedPath::open_directory(&root).unwrap();
-        let report = inspect(Some(pin), root.clone(), "attention".into(), 10)
+        let report = inspect(Some(pin), root.clone(), "attention".into(), 10, None)
             .await
             .unwrap();
         assert!(report.complete);
@@ -780,11 +980,68 @@ mod tests {
         );
 
         let pin = PinnedPath::open_directory(&root).unwrap();
-        let limited = inspect(Some(pin), root, "attention".into(), 1)
+        let limited = inspect(Some(pin), root, "attention".into(), 1, None)
             .await
             .unwrap();
         assert_eq!(limited.results.len(), 1);
         assert!(!limited.complete);
+    }
+
+    #[tokio::test]
+    async fn a_scoped_search_filters_type_and_timestamp_before_accessing_file_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let from: DateTime<Utc> = "2026-01-15T08:00:00Z".parse().unwrap();
+        let before = from + chrono::Duration::hours(1);
+        let matching_content = b"A reference to the requested subject.\n";
+        for (name, modified) in [
+            ("current.TXT", from),
+            ("old.txt", from - chrono::Duration::seconds(1)),
+            ("boundary.txt", before),
+            ("different.md", from),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, matching_content).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(modified.into())
+                .unwrap();
+        }
+        std::fs::create_dir(root.join("folder.txt")).unwrap();
+        let mut filter = FileSearchFilter {
+            extensions: vec!["txt".into()],
+            timestamp: Some(TimestampWindow {
+                field: FileTimestamp::Modified,
+                from,
+                before,
+            }),
+        };
+        let query = "requested subject";
+        let report = inspect(None, root.clone(), query.into(), 10, Some(filter.clone()))
+            .await
+            .unwrap();
+        assert!(report.complete);
+        assert_eq!(report.files_examined, 3);
+        assert_eq!(report.bytes_examined, matching_content.len() as u64);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].path, "current.TXT");
+        assert_eq!(report.results[0].kind, MatchKind::Content);
+        assert_eq!(
+            report.query_sha256,
+            query_digest(query, Some(&filter)).unwrap()
+        );
+        assert_ne!(report.query_sha256, query_digest(query, None).unwrap());
+
+        filter.extensions[0] = ".txt".into();
+        let report = inspect(None, root, String::new(), 10, Some(filter))
+            .await
+            .unwrap();
+        assert!(report.complete);
+        assert_eq!(report.bytes_examined, 0);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].path, "current.TXT");
+        assert_eq!(report.results[0].kind, MatchKind::Metadata);
+        assert!(report.results[0].sha256.is_none());
     }
 
     #[cfg(unix)]
@@ -802,7 +1059,7 @@ mod tests {
         symlink(&outside, selected.join("linked")).unwrap();
 
         let pin = PinnedPath::open_directory(&selected).unwrap();
-        let report = inspect(Some(pin), selected.clone(), "needle".into(), 10)
+        let report = inspect(Some(pin), selected.clone(), "needle".into(), 10, None)
             .await
             .unwrap();
         assert!(report.results.is_empty());

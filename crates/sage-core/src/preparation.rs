@@ -68,6 +68,19 @@ impl SageCore {
         &self,
         application: &str,
     ) -> CoreResult<ApplicationTarget> {
+        self.resolve_application(application, false)
+            .await?
+            .ok_or_else(|| CoreError::VerificationFailed("Application identity was omitted".into()))
+    }
+
+    /// A negative name lookup is useful only when deciding whether the literal
+    /// grammar applies. Signature, transport and ambiguous-name failures remain
+    /// errors; none of them authorizes another execution route.
+    async fn resolve_application(
+        &self,
+        application: &str,
+        allow_missing: bool,
+    ) -> CoreResult<Option<ApplicationTarget>> {
         let session =
             self.adapters.session_id("native").await.ok_or_else(|| {
                 CoreError::ExecutorUnavailable("Native connection is offline".into())
@@ -78,7 +91,7 @@ impl SageCore {
             .expect("application preparations poisoned")
             .get(&session, application, Instant::now())
         {
-            return Ok(target);
+            return Ok(Some(target));
         }
         let response = self
             .adapters
@@ -86,33 +99,62 @@ impl SageCore {
                 "native",
                 &session,
                 "application_identity",
-                serde_json::json!({"application": application}),
+                serde_json::json!({"application": application, "allow_missing": allow_missing}),
             )
             .await?;
-        let target: ApplicationTarget =
-            serde_json::from_value(response["application_target"].clone())?;
-        target.validate()?;
         if self.adapters.session_id("native").await.as_deref() != Some(&session) {
             return Err(CoreError::ExecutorUnavailable(
                 "Native connection changed during preparation".into(),
             ));
         }
+        if allow_missing && response == serde_json::json!({"resolution":"not_found"}) {
+            return Ok(None);
+        }
+        let target: ApplicationTarget =
+            serde_json::from_value(response["application_target"].clone())?;
+        target.validate()?;
         self.application_preparations
             .lock()
             .expect("application preparations poisoned")
             .insert(&session, application, target.clone(), Instant::now());
-        Ok(target)
+        Ok(Some(target))
+    }
+
+    pub(crate) async fn compile_local_intent(
+        &self,
+        request: &str,
+        resources: &[crate::contracts::ResourceScope],
+    ) -> CoreResult<Option<crate::intent::CompiledIntent>> {
+        self.ground_local_intent(crate::intent::compile(request, resources))
+            .await
+    }
+
+    pub(crate) async fn ground_local_intent(
+        &self,
+        intent: Option<crate::intent::CompiledIntent>,
+    ) -> CoreResult<Option<crate::intent::CompiledIntent>> {
+        let Some(intent) = intent else {
+            return Ok(None);
+        };
+        for application in literal_applications(&intent) {
+            if self.resolve_application(application, true).await?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(intent))
     }
 
     pub(crate) async fn prepare_intent_applications(
         &self,
         intent: &crate::intent::CompiledIntent,
-    ) -> CoreResult<usize> {
+    ) -> CoreResult<Option<usize>> {
+        let literals = literal_applications(intent);
         let applications = intent
             .steps
             .iter()
             .filter_map(|step| match &step.action {
                 crate::domain::Action::OpenApplication { application }
+                | crate::domain::Action::CloseApplication { application }
                 | crate::domain::Action::OpenUserFolder { application, .. }
                 | crate::domain::Action::OpenBrowserTab { application, .. } => {
                     Some(application.as_str())
@@ -123,10 +165,40 @@ impl SageCore {
         // At most eight clauses. Sequential lookup keeps speculation from
         // occupying every native worker; execution uses its normal broker lane.
         for application in &applications {
-            self.prepared_application(application).await?;
+            if self
+                .resolve_application(application, literals.contains(application))
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
         }
-        Ok(applications.len())
+        Ok(Some(applications.len()))
     }
+}
+
+fn literal_applications(intent: &crate::intent::CompiledIntent) -> BTreeSet<&str> {
+    let browser_applications = intent
+        .steps
+        .iter()
+        .filter_map(|step| match &step.action {
+            crate::domain::Action::OpenBrowserTab { application, .. } => Some(application.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    intent
+        .steps
+        .iter()
+        .filter_map(|step| match &step.action {
+            crate::domain::Action::OpenApplication { application }
+                if !browser_applications.contains(application.as_str()) =>
+            {
+                Some(application.as_str())
+            }
+            crate::domain::Action::CloseApplication { application } => Some(application.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -339,6 +411,202 @@ pub(crate) mod tests {
             .unwrap();
         core.adapters.disconnect("second").await;
         assert!(core.prepared_application("Notes").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn literal_application_routing_is_grounded_before_any_task_or_effect() {
+        let (_data, core) = core();
+        let (mut requests, _cancellations) = native(&core, "routing").await;
+        for text in [
+            "Open the archived planning discussion.",
+            "Open \"Quarterly Review\"",
+            "Close \"Quarterly Review\"",
+            "Open Notes and then open \"Quarterly Review\"",
+        ] {
+            assert!(crate::intent::compile(text, &[]).is_some());
+            // A known first clause must not execute if a later target needs
+            // planning. The whole original request stays with the planner.
+            core.application_preparations.lock().unwrap().insert(
+                "routing",
+                "Notes",
+                target(),
+                Instant::now(),
+            );
+            let running = core.clone();
+            let pending =
+                tokio::spawn(async move { running.compile_local_intent(text, &[]).await });
+            let request = timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.operation, "application_identity");
+            assert!(request.grant.is_none());
+            assert!(request.application_target.is_none());
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&request.json).unwrap()["allow_missing"],
+                true
+            );
+            core.adapters
+                .complete(
+                    "routing",
+                    wire::AdapterResult {
+                        request_id: request.request_id,
+                        success: true,
+                        json: serde_json::json!({"resolution":"not_found"}).to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(pending.await.unwrap().unwrap().is_none());
+            assert!(core.snapshot(true).await.tasks.is_empty());
+            assert!(requests.try_recv().is_err());
+        }
+        // A prior absence is never cached. Any actual app, even one whose name
+        // looks like a document, can subsequently qualify for the direct route.
+        let running = core.clone();
+        let pending = tokio::spawn(async move {
+            running
+                .compile_local_intent("Open \"Quarterly Review\"", &[])
+                .await
+        });
+        let request = timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        reply(&core, "routing", &request, target(), 0).await;
+        assert!(pending.await.unwrap().unwrap().is_some());
+        core.adapters.disconnect("routing").await;
+        assert!(
+            core.compile_local_intent("Open \"Quarterly Review\"", &[])
+                .await
+                .is_err()
+        );
+        // Structured browser targets are not reinterpreted as non-app objects.
+        assert!(
+            core.compile_local_intent("Open Chrome and search YouTube", &[])
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_application_lookup_cannot_hide_failures_or_supply_identity() {
+        for (allow_missing, success, value, typed_target, process, missing) in [
+            (
+                true,
+                true,
+                serde_json::json!({"resolution":"not_found"}),
+                false,
+                0,
+                true,
+            ),
+            (
+                false,
+                true,
+                serde_json::json!({"resolution":"not_found"}),
+                false,
+                0,
+                false,
+            ),
+            (
+                true,
+                false,
+                serde_json::json!({"resolution":"not_found"}),
+                false,
+                0,
+                false,
+            ),
+            (
+                true,
+                true,
+                serde_json::json!({"resolution":"not_found"}),
+                true,
+                0,
+                false,
+            ),
+            (
+                true,
+                true,
+                serde_json::json!({"resolution":"not_found"}),
+                false,
+                1,
+                false,
+            ),
+            (
+                true,
+                true,
+                serde_json::json!({"resolution":"not_found","extra":true}),
+                false,
+                0,
+                false,
+            ),
+            (
+                true,
+                true,
+                serde_json::json!({"resolution":"ambiguous"}),
+                false,
+                0,
+                false,
+            ),
+            (
+                true,
+                true,
+                serde_json::json!({"application_target":target()}),
+                false,
+                0,
+                false,
+            ),
+        ] {
+            let (_data, core) = core();
+            let (mut requests, _cancellations) = native(&core, "negative").await;
+            let running = core.clone();
+            let pending = tokio::spawn(async move {
+                running
+                    .resolve_application("Quarterly Review", allow_missing)
+                    .await
+            });
+            let request = timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            core.adapters
+                .complete(
+                    "negative",
+                    wire::AdapterResult {
+                        request_id: request.request_id,
+                        success,
+                        json: value.to_string(),
+                        error: if success {
+                            String::new()
+                        } else {
+                            "Ambiguous or unverifiable app".into()
+                        },
+                        application_target: typed_target.then(|| target().to_wire()),
+                        observed_process_id: process,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let result = pending.await.unwrap();
+            assert_eq!(
+                result.as_ref().is_ok_and(Option::is_none),
+                missing,
+                "{result:?}"
+            );
+            if !missing {
+                assert!(result.is_err(), "{result:?}");
+            }
+            assert!(
+                core.application_preparations
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

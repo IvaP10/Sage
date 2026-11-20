@@ -1,0 +1,14 @@
+CODE_SIGN_ENTITLEMENTS = Resources/SageCompanion.entitlements
+CODE_SIGN_STYLE = Automatic
+ENABLE_USER_SCRIPT_SANDBOXING = NO
+GENERATE_INFOPLIST_FILE = NO
+INFOPLIST_FILE = Resources/Info.plist
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+PRODUCT_BUNDLE_IDENTIFIER = com.ivanpadeliya.sage.companion
+PRODUCT_NAME = Sage Companion
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator
+SUPPORTS_MACCATALYST = NO
+SWIFT_INCLUDE_PATHS = $(inherited) "$(SRCROOT)/Bridge"
+SWIFT_VERSION = 6.0
+TARGETED_DEVICE_FAMILY = 1
+OTHER_LDFLAGS = $(inherited) "$(TARGET_TEMP_DIR)/libsage_companion_mobile.a" -liconv -lresolv -framework CoreFoundation -framework Security

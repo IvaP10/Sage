@@ -128,7 +128,7 @@ public enum PDFOCRRecognizer {
         return result
     }
 
-    private static func recognize(
+    static func recognize(
         _ image: CGImage,
         level: VNRequestTextRecognitionLevel
     ) throws -> [VNRecognizedTextObservation] {

@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod heap_budget;
+mod workbook;
 #[global_allocator]
 static ALLOCATOR: heap_budget::BoundedAllocator =
     heap_budget::BoundedAllocator::new(heap_budget::MAX_HEAP_BYTES);
@@ -122,6 +123,9 @@ fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut magic = [0_u8; 8];
     input.read_exact(&mut magic)?;
+    if matches!(&magic, sage_protocol::pdf_tables::WORKBOOK_WRITE_REQUEST | sage_protocol::pdf_tables::WORKBOOK_READ_REQUEST) {
+        return workbook::run(&magic, &mut input, &mut io::stdout().lock());
+    }
     if &magic != REQUEST_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -67,6 +67,7 @@ impl VerifiedAction {
         }
         crate::verification::Verifier.verify(&proposal.expected_outcome, observation)?;
         crate::conversation_control::verify_output(proposal, receipt, observation)?;
+        crate::conversation_navigation::verify_output(proposal, receipt, observation)?;
         crate::model_control::verify_output(proposal, receipt, observation)?;
         crate::device_control::verify_output(proposal, receipt, observation)?;
         if mode == VerificationMode::Recovery && crate::memory_control::is_control(&proposal.action)
@@ -76,6 +77,11 @@ impl VerifiedAction {
             crate::memory_control::verify_output(proposal, receipt, observation)?;
         }
         crate::schedule_control::verify_output(proposal, receipt, observation)?;
+        crate::folder_organization::verify_output(proposal, receipt, observation)?;
+        crate::browser_download::verify_output(proposal, receipt, observation)?;
+        crate::pdf_navigation::verify_output(proposal, receipt, observation)?;
+        crate::image_pdf::verify_output(proposal, receipt, observation)?;
+        crate::pdf_tables::verify_output(proposal, receipt, observation)?;
         if let crate::domain::Action::ListDirectory {
             path,
             page_size,
@@ -104,12 +110,24 @@ impl VerifiedAction {
                 ));
             }
         }
-        let (output, artifact) = if mode == VerificationMode::Execution {
-            retain_output(&receipt.transient_data)?
-        } else {
-            (receipt.transient_data.clone(), None)
+        let observed_output = match proposal.action {
+            crate::domain::Action::WatchBrowserDownload { .. } => &receipt.transient_data["completion"],
+            crate::domain::Action::OrganizeFolder { .. } => crate::folder_organization::output(proposal, receipt),
+            crate::domain::Action::ShowPdfMatch { .. } => &receipt.transient_data["public_result"],
+            _ => &receipt.transient_data,
         };
-        let summary = redact_for_persistence(&receipt.summary);
+        let (output, artifact) = if mode == VerificationMode::Execution {
+            retain_output(observed_output)?
+        } else {
+            (observed_output.clone(), None)
+        };
+        let summary = redact_for_persistence(
+            if crate::directory_relocation::previous_path(proposal)?.is_some() {
+                &observation.summary
+            } else {
+                &receipt.summary
+            },
+        );
         state.status = ActionStatus::Succeeded;
         state.summary = Some(summary.clone());
         state.error = None;
@@ -632,18 +650,31 @@ impl LocalStore {
             if action.status == ActionStatus::Succeeded && task.tool_results.iter().rev().find(|result| result.action_id==action_id).is_some_and(|result| result.verdict==Verdict::Confirmed) {
                 return Err(CoreError::InvalidAction("Committed verification cannot be replaced by interruption".into()).into());
             }
+            let read_only_failure = match proposal.action {
+                crate::domain::Action::WatchBrowserDownload { .. } => {
+                    Some("Chrome download observation ended before completion could be verified.")
+                }
+                crate::domain::Action::OrganizeFolder { .. } => {
+                    Some("Folder planning ended before verification.")
+                }
+                _ => None,
+            };
             let may_have_executed = match journal.as_deref() {
                 Some("dispatched" | "uncertain" | "confirmed") => true,
                 Some("prepared" | "failed" | "cancelled") => false,
                 None => matches!(action.status, ActionStatus::Running | ActionStatus::Verifying | ActionStatus::Uncertain | ActionStatus::Succeeded),
                 _ => return Err(CoreError::Storage("Unknown action journal state".into()).into()),
-            };
+            } && read_only_failure.is_none();
             action.status = if may_have_executed { ActionStatus::Uncertain } else { ActionStatus::Failed };
             action.error = Some(error.clone());
             if may_have_executed && task.status != TaskStatus::Cancelled { task.status = TaskStatus::Interrupted; }
             task.tool_results.push(ToolResult {
                 action_id, tool: "execution_interrupted".into(), verdict: if may_have_executed { Verdict::Uncertain } else { Verdict::Failed },
-                summary: if may_have_executed { "An action may have executed. Review the actual state before continuing." } else { "The action stopped before its external dispatch." }.into(),
+                summary: read_only_failure.unwrap_or(if may_have_executed {
+                    "An action may have executed. Review the actual state before continuing."
+                } else {
+                    "The action stopped before its external dispatch."
+                }).into(),
                 output: json!({"error":error}), label: DataLabel::private(task.id, action_id.to_string()), observed_at: Utc::now(),
             });
             task.touch();
@@ -849,6 +880,11 @@ fn retain_output(input: &Value) -> CoreResult<(Value, Option<Artifact>)> {
     let text = String::from_utf8_lossy(&artifact.bytes);
     if input.get("bytes_base64").is_some() {
         output = json!({"bytes":artifact.bytes.len(),"sha256":artifact_sha256});
+        if let Some(excerpts) = input.get(crate::document_set::EXCERPTS) {
+            output[crate::document_set::EXCERPTS] = excerpts.clone();
+            output["source_sha256"] = input["source_sha256"].clone();
+            output["source_bytes"] = input["source_bytes"].clone();
+        }
     }
     output["text"] = json!(redact_for_persistence(
         &text.chars().take(8000).collect::<String>()

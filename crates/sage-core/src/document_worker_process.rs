@@ -15,6 +15,11 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+#[path = "image_pdf_worker.rs"]
+pub(crate) mod image_pdf;
+#[path = "table_document_worker.rs"]
+pub(crate) mod pdf_tables;
+
 const REQUEST_MAGIC: &[u8; 8] = b"SAGEDOC1";
 const RESPONSE_MAGIC: &[u8; 8] = b"SAGEDOR1";
 const OCR_REQUEST_MAGIC: &[u8; 8] = b"SAGEOCR1";
@@ -68,8 +73,11 @@ impl DocumentFormat {
     }
 
     pub fn for_path(path: &Path) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        match extension.as_str() {
+        Self::for_extension(path.extension()?.to_str()?)
+    }
+
+    pub(crate) fn for_extension(extension: &str) -> Option<Self> {
+        match extension.to_ascii_lowercase().as_str() {
             "pdf" => Some(Self::Pdf),
             "docx" => Some(Self::Docx),
             "pptx" => Some(Self::Pptx),
@@ -181,6 +189,20 @@ fn push_clean(target: &mut String, input: &str, maximum: usize) -> bool {
 pub async fn extract(
     format: DocumentFormat,
     source: Vec<u8>,
+) -> crate::CoreResult<DocumentExtraction> {
+    extract_document(format, source, true).await
+}
+
+pub(crate) async fn extract_pdf_text_layer(
+    source: Vec<u8>,
+) -> crate::CoreResult<DocumentExtraction> {
+    extract_document(DocumentFormat::Pdf, source, false).await
+}
+
+async fn extract_document(
+    format: DocumentFormat,
+    source: Vec<u8>,
+    allow_ocr: bool,
 ) -> crate::CoreResult<DocumentExtraction> {
     let source = Zeroizing::new(source);
     if source.is_empty() || source.len() > MAX_SOURCE_BYTES {
@@ -319,6 +341,11 @@ pub async fn extract(
     }
     let mut extraction = result?;
     if format == DocumentFormat::Pdf && !extraction.ocr_pages.is_empty() {
+        if !allow_ocr {
+            extraction.complete = false;
+            extraction.ocr_pages.clear();
+            return Ok(extraction);
+        }
         let pages = std::mem::take(&mut extraction.ocr_pages);
         #[cfg(target_os = "macos")]
         match extract_scanned_pdf_pages(source.as_slice(), &pages).await {

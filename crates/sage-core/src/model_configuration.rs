@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, OnceCell, watch};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::model::{ModelProvider, ProviderDescriptor, UnconfiguredModelProvider};
+use crate::model::{ModelProvider, ModelRole, ProviderDescriptor, UnconfiguredModelProvider};
 use crate::openai_provider::OpenAIResponsesProvider;
 use crate::secrets::{SecretBytes, SecretStore};
 use crate::storage::LocalStore;
@@ -21,6 +21,23 @@ const MAX_CLEANUP: i64 = 64;
 const KEY_PREFIX: &str = "model-connection-v1/";
 const MAX_CREDENTIAL_BYTES: usize = 8 * 1024;
 const CONFIGURATION_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) async fn pin_local_reasoning(
+    models: Option<&ModelConfiguration>,
+    purpose: &str,
+) -> CoreResult<ModelLease> {
+    let error = || CoreError::Model(format!("Choose a local reasoning model to {purpose}."));
+    let lease = models.ok_or_else(error)?.pin().await?;
+    let descriptor = lease.provider.descriptor();
+    if !descriptor.local
+        || descriptor.id == "unconfigured"
+        || !descriptor.roles.contains(&ModelRole::Reasoning)
+        || lease.provider.data_destination()?.is_some()
+    {
+        return Err(error());
+    }
+    Ok(lease)
+}
 
 #[derive(Serialize)]
 struct CredentialToStore<'a> {

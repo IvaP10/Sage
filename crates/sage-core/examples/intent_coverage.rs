@@ -29,6 +29,12 @@ fn main() -> Result<()> {
         native_toggle: true,
         browser_tab_opening: true,
         native_inspection: true,
+        conversation_navigation: true,
+        local_item_opening: true,
+        pdf_navigation: true,
+        image_pdf: true,
+        pdf_tables: true,
+        browser_download_watch: true,
         browser_dom: true,
     };
     let mut counts = BTreeMap::<&str, usize>::new();

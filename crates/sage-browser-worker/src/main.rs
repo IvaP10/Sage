@@ -85,10 +85,17 @@ async fn read_extension_hello<I: AsyncRead + Unpin>(input: &mut I) -> HostResult
     let features = hello["supported_features"]
         .as_array()
         .ok_or("Chrome companion omitted its supported features")?;
-    if features.len() != 1 || features[0].as_str() != Some("browser_tab_opening_v2") {
-        return Err("Chrome companion lacks verified new-tab support".into());
+    let features = features.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+        .ok_or("Chrome companion features must be strings")?;
+    match features.as_slice() {
+        ["browser_tab_opening_v2"]
+        | [sage_core::browser_download::FEATURE, "browser_tab_opening_v2"]
+        | [sage_core::browser_download::FILTER_FEATURE, sage_core::browser_download::FEATURE, "browser_tab_opening_v2"]
+        | [sage_core::browser_download::HISTORY_FEATURE, sage_core::browser_download::FILTER_FEATURE, sage_core::browser_download::FEATURE, "browser_tab_opening_v2"]
+        | [sage_core::browser_download::HISTORY_FEATURE, sage_core::browser_download::FEATURE, "browser_tab_opening_v2"] =>
+            Ok(features.into_iter().map(str::to_owned).collect()),
+        _ => Err("Unsupported Chrome companion features".into()),
     }
-    Ok(vec!["browser_tab_opening_v2".into()])
 }
 
 fn host_configuration(arguments: Vec<String>) -> HostResult<(CoreConfig, String)> {
@@ -374,19 +381,27 @@ mod profile_tests {
     async fn browser_support_is_negotiated_from_the_extension_hello() {
         use tokio::io::AsyncWriteExt;
 
-        let mut hello = tokio::io::duplex(1024);
-        let payload = serde_json::json!({
-            "type": "sage_browser_companion_hello",
-            "protocol_version": 1,
-            "supported_features": ["browser_tab_opening_v2"],
-        });
-        let bytes = serde_json::to_vec(&payload).unwrap();
-        hello.0.write_u32_le(bytes.len() as u32).await.unwrap();
-        hello.0.write_all(&bytes).await.unwrap();
-        assert_eq!(
-            read_extension_hello(&mut hello.1).await.unwrap(),
-            vec!["browser_tab_opening_v2"]
-        );
+        for features in [
+            vec!["browser_tab_opening_v2"],
+            vec![sage_core::browser_download::FEATURE, "browser_tab_opening_v2"],
+            vec![sage_core::browser_download::HISTORY_FEATURE, sage_core::browser_download::FEATURE, "browser_tab_opening_v2"],
+            vec![
+                sage_core::browser_download::HISTORY_FEATURE,
+                sage_core::browser_download::FILTER_FEATURE,
+                sage_core::browser_download::FEATURE,
+                "browser_tab_opening_v2",
+            ],
+        ] {
+            let mut hello = tokio::io::duplex(1024);
+            let payload = serde_json::json!({
+                "type":"sage_browser_companion_hello", "protocol_version":1,
+                "supported_features":features,
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            hello.0.write_u32_le(bytes.len() as u32).await.unwrap();
+            hello.0.write_all(&bytes).await.unwrap();
+            assert_eq!(read_extension_hello(&mut hello.1).await.unwrap(), features);
+        }
     }
 
     #[tokio::test]
@@ -398,6 +413,7 @@ mod profile_tests {
             serde_json::json!({"type":"sage_browser_companion_hello","protocol_version":0,"supported_features":["browser_tab_opening_v2"]}),
             serde_json::json!({"type":"sage_browser_companion_hello","protocol_version":1,"supported_features":[]}),
             serde_json::json!({"type":"sage_browser_companion_hello","protocol_version":1,"supported_features":["browser_tab_opening_v2","arbitrary_page_access"]}),
+            serde_json::json!({"type":"sage_browser_companion_hello","protocol_version":1,"supported_features":[sage_core::browser_download::FILTER_FEATURE,"browser_tab_opening_v2"]}),
         ] {
             let mut stream = tokio::io::duplex(1024);
             let bytes = serde_json::to_vec(&payload).unwrap();

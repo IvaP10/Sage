@@ -5,12 +5,13 @@ import Foundation
 /// bundle identity before approval or launch; resolving never opens an app.
 enum InstalledApplicationResolver {
     enum ResolutionError: LocalizedError {
-        case invalidName, unavailable, ambiguous
+        case invalidName, unavailable, ambiguous, discoveryUnavailable
         var errorDescription: String? {
             switch self {
             case .invalidName: "Specify an installed application name or bundle identifier"
             case .unavailable: "The requested application is not installed in a supported application location"
             case .ambiguous: "More than one installed application has that name; specify its bundle identifier"
+            case .discoveryUnavailable: "The installed application locations could not be fully checked"
             }
         }
     }
@@ -57,8 +58,15 @@ enum InstalledApplicationResolver {
                 // Launch Services can expose an installed app through a hidden
                 // directory entry (including a system-managed symlink). Hidden
                 // is a Finder presentation flag, not evidence of unavailability.
-                guard let entries = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: []) else { continue }
-                guard entries.count <= 4096 else { throw ResolutionError.unavailable }
+                let entries: [URL]
+                do {
+                    entries = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [])
+                } catch let error as NSError {
+                    if error.domain == NSCocoaErrorDomain,
+                       [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { continue }
+                    throw ResolutionError.discoveryUnavailable
+                }
+                guard entries.count <= 4096 else { throw ResolutionError.discoveryUnavailable }
                 for entry in entries where entry.pathExtension.lowercased() == "app" {
                     let url = entry.resolvingSymlinksInPath().standardizedFileURL
                     guard let bundle = Bundle(url: url), let bundleID = bundle.bundleIdentifier,

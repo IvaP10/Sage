@@ -27,6 +27,14 @@ pub enum CapabilityOperation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CapabilityResource {
+    ConversationView { id: Uuid },
+    CompanionShare { review: crate::companion_devices::CompanionShareReview },
+    AirDropShare { review_digest: String },
+    LocalItemOpen { review_digest: String },
+    BrowserDownload { review_digest: String },
+    PdfNavigation { review_digest: String },
+    ImagePdf { review_digest: String },
+    PdfTables { review_digest: String },
     NetworkRoute {
         url: String,
     },
@@ -277,6 +285,38 @@ fn requirements(
     use CapabilityOperation as Op;
 
     let (resource, operations) = match action {
+        Action::ReadDocuments { .. } => return Err(CoreError::CapabilityRejected(
+            "Document sets require individual authorized read capabilities".into(),
+        )),
+        Action::OpenLocalItem { .. } => (
+            CapabilityResource::LocalItemOpen { review_digest: crate::local_item_open::review_digest(metadata)? },
+            BTreeSet::from([Op::Observe, Op::Control]),
+        ),
+        Action::WatchBrowserDownload { .. } => (
+            CapabilityResource::BrowserDownload { review_digest: crate::browser_download::review_digest(metadata)? },
+            BTreeSet::from([Op::Observe]),
+        ),
+        Action::ShowPdfMatch { .. } => (
+            CapabilityResource::PdfNavigation { review_digest: crate::pdf_navigation::review_digest(metadata)? },
+            BTreeSet::from([Op::Observe, Op::Control]),
+        ),
+        Action::ComposeImagePdf { .. } => (
+            CapabilityResource::ImagePdf { review_digest: crate::image_pdf::review_digest(metadata)? },
+            BTreeSet::from([Op::Read, Op::Create]),
+        ),
+        Action::ExportPdfTables { .. } => (
+            CapabilityResource::PdfTables { review_digest: crate::pdf_tables::review_digest(metadata)? },
+            BTreeSet::from([Op::Read, Op::Create]),
+        ),
+        Action::OpenConversation { id, .. } => (CapabilityResource::ConversationView {id:*id}, BTreeSet::from([Op::Observe,Op::Control])),
+        Action::ShareWithDevice { .. } if crate::airdrop::has_review(metadata) => (
+            CapabilityResource::AirDropShare { review_digest: crate::airdrop::prepare_digest(metadata)? },
+            BTreeSet::from([Op::Read, Op::Network]),
+        ),
+        Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => (
+            CapabilityResource::CompanionShare { review: crate::companion_share::review_metadata(metadata)? },
+            BTreeSet::from([Op::Read, Op::Network]),
+        ),
         Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => (
             CapabilityResource::Setting { namespace: "sage".into(), key: crate::memory_control::RESOURCE_KEY.into() },
             if crate::memory_control::is_read(action) { BTreeSet::from([Op::Read, Op::Observe]) }
@@ -311,6 +351,10 @@ fn requirements(
         Action::FetchPublic { url, .. } => (
             CapabilityResource::NetworkRoute { url: url.clone() },
             BTreeSet::from([Op::Read, Op::Network]),
+        ),
+        Action::OrganizeFolder { organization } => (
+            crate::folder_organization::capability_resource(organization, metadata)?,
+            BTreeSet::from([Op::Read, Op::Observe]),
         ),
         Action::ReadFile { path, .. }
         | Action::ListDirectory { path, .. }
@@ -567,6 +611,11 @@ pub fn grant_to_wire(
 ) -> CoreResult<sage_protocol::sage::ipc::v2::ExecutionGrant> {
     use sage_protocol::sage::ipc::v2::{ExecutionGrant, FilePair, execution_grant::Resource};
     let resource = match &grant.resource {
+        CapabilityResource::ConversationView {id} => Resource::ConversationView(id.to_string()),
+        CapabilityResource::AirDropShare { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::AirDropReviewDigest(review_digest.clone()),
+        CapabilityResource::LocalItemOpen { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::LocalItemReviewDigest(review_digest.clone()),
+        CapabilityResource::BrowserDownload { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::BrowserDownloadReviewDigest(review_digest.clone()),
+        CapabilityResource::PdfNavigation { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::PdfNavigationReviewDigest(review_digest.clone()),
         CapabilityResource::File { canonical_path } => Resource::File(canonical_path.clone()),
         CapabilityResource::FilePair {
             source,
@@ -630,6 +679,8 @@ pub fn wire_grant_json(
             json!({"kind":"application","identifier":identifier})
         }
         Some(Resource::BrowserOrigin(origin)) => json!({"kind":"browser_origin","origin":origin}),
+        Some(Resource::BrowserDownloadReviewDigest(digest)) if crate::features::valid_lower_hex_digest(digest) =>
+            json!({"kind":"browser_download","review_digest":digest}),
         Some(Resource::UserInteraction(true)) => json!({"kind":"user_interaction"}),
         _ => {
             return Err(CoreError::CapabilityRejected(

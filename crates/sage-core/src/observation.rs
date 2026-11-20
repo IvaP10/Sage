@@ -14,8 +14,12 @@ pub enum Evidence {
     MemorySearch { request_digest: String, result_digest: String },
     MemoryState { id: uuid::Uuid, digest: Option<String> },
     DevicePreferences { state: crate::companion_devices::DeviceDirectory },
+    CompanionStorageReceipt { review: crate::companion_devices::CompanionShareReview, transfer_id: uuid::Uuid },
+    AirDropReport { action_id: uuid::Uuid, review_digest: String },
     ScheduleCreated { id:uuid::Uuid,definition_digest:String },
+    FolderOrganization { review_digest: String, plan_digest: String },
     ModelSettings { state:crate::model_control::ModelSettings },
+    ConversationView { readback: crate::conversation_navigation::ViewReadback },
     ConversationSearch {
         request_digest: String,
         result_digest: String,
@@ -62,6 +66,34 @@ pub enum Evidence {
         process_id: u32,
         folder: crate::domain::UserFolder,
         folder_url_sha256: String,
+    },
+    OpenedLocalItem { review_digest: String, path_sha256: String, process_id: u32 },
+    BrowserDownloadCompleted {
+        review_digest: String,
+        stamp_sha256: String,
+        bytes: u64,
+        finished_at_unix_ms: i64,
+    },
+    PdfMatchShown {
+        review_digest: String,
+        view_id: uuid::Uuid,
+        page: u32,
+        match_sha256: String,
+    },
+    ImagePdfCreated {
+        review_digest: String,
+        sha256: String,
+        stamp_sha256: String,
+        bytes: u64,
+        page_count: u32,
+    },
+    PdfTablesExported {
+        review_digest: String,
+        sha256: String,
+        stamp_sha256: String,
+        source_sha256: String,
+        bytes: u64,
+        coverage: sage_protocol::pdf_tables::Coverage,
     },
     ClosedApplication {
         target: crate::application_target::ApplicationTarget,
@@ -129,6 +161,12 @@ pub enum Evidence {
         is_file: bool,
         is_directory: bool,
         size: u64,
+    },
+    DocumentRead {
+        path: std::path::PathBuf,
+        identity: crate::contracts::FileIdentity,
+        sha256: String,
+        bytes: u64,
     },
     FileHash {
         path: String,
@@ -274,13 +312,19 @@ impl Observer for DeterministicObserver {
             ExpectedOutcome::DevicePreferencesRead | ExpectedOutcome::DevicePreferencesChanged { .. } => {
                 return Err(CoreError::VerificationFailed("Device preferences require an independent storage observer".into()));
             }
+            ExpectedOutcome::CompanionItemStored { .. } => return Err(CoreError::VerificationFailed(
+                "This transfer requires an authenticated companion receipt".into()
+            )),
+            ExpectedOutcome::AirDropReported { .. } => return Err(CoreError::VerificationFailed(
+                "This share requires readback from the AirDrop adapter".into()
+            )),
             ExpectedOutcome::ScheduleCreated { .. } => {
                 return Err(CoreError::VerificationFailed("Schedule creation requires an independent storage observer".into()));
             }
             ExpectedOutcome::ModelSettingsRead | ExpectedOutcome::ModelSettingsSelected { .. } => {
                 return Err(CoreError::VerificationFailed("Model settings require an independent storage observer".into()));
             }
-            ExpectedOutcome::ConversationSearch { .. } | ExpectedOutcome::ConversationUpdated { .. } => {
+            ExpectedOutcome::ConversationOpened { .. } | ExpectedOutcome::ConversationSearch { .. } | ExpectedOutcome::ConversationUpdated { .. } => {
                 return Err(CoreError::VerificationFailed("Conversation operations require an independent storage observer".into()));
             }
             ExpectedOutcome::AudioOutputChanged { .. } => {
@@ -360,6 +404,7 @@ impl Observer for DeterministicObserver {
                 }
                 let crate::domain::Action::SearchFiles {
                     query: search_query,
+                    filter,
                     ..
                 } = &proposal.action
                 else {
@@ -372,6 +417,7 @@ impl Observer for DeterministicObserver {
                     root.clone(),
                     search_query.clone(),
                     *max_results,
+                    filter.clone(),
                 )
                 .await?;
                 if fresh != returned {
@@ -392,6 +438,7 @@ impl Observer for DeterministicObserver {
             }
             ExpectedOutcome::SignedApplication { .. }
             | ExpectedOutcome::OpenedUserFolder { .. }
+            | ExpectedOutcome::OpenedLocalItem { .. }
             | ExpectedOutcome::ClosedApplication { .. }
             | ExpectedOutcome::OpenedBrowserTab { .. }
             | ExpectedOutcome::BrowserUrlDispatched { .. } => {
@@ -399,6 +446,19 @@ impl Observer for DeterministicObserver {
                     "A fresh signed application observation is required".into(),
                 ));
             }
+            ExpectedOutcome::BrowserDownloadCompleted { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "A fresh Chrome download and destination file observation is required".into(),
+                ));
+            }
+            ExpectedOutcome::PdfMatchShown { .. } => {
+                return Err(CoreError::VerificationFailed(
+                    "A fresh visible, highlighted PDF passage observation is required".into(),
+                ));
+            }
+            ExpectedOutcome::ImagePdfCreated { .. } => return crate::image_pdf::observe(proposal, receipt).await,
+            ExpectedOutcome::PdfTablesExported { .. } => return crate::pdf_tables::observe(proposal, receipt).await,
+            ExpectedOutcome::FolderOrganization { .. } => vec![crate::folder_organization::observe(proposal, receipt, None).await?],
             ExpectedOutcome::ApplicationControlValue { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed accessibility-control observation is required".into(),
@@ -527,6 +587,9 @@ impl Observer for DeterministicObserver {
                     path: path.to_string_lossy().into_owned(),
                     sha256: observed_hash,
                 }]
+            }
+            ExpectedOutcome::DocumentRead { path, identity, maximum_bytes } => {
+                vec![crate::document_set::verify_read(path, identity, *maximum_bytes, receipt).await?]
             }
             ExpectedOutcome::FilesCompared {
                 first,
@@ -875,8 +938,13 @@ fn summarize(evidence: &[Evidence]) -> String {
             Evidence::MemorySearch { .. } => "Verified a bounded scoped memory search".into(),
             Evidence::MemoryState { id, digest } => format!("Verified memory {id}: {}", if digest.is_some() { "stored" } else { "forgotten" }),
             Evidence::DevicePreferences { state } => format!("Verified device preference revision {}", state.revision),
+            Evidence::CompanionStorageReceipt { review, .. } => format!(
+                "{} reported verified storage of {} bytes", review.name, review.bytes
+            ),
+            Evidence::AirDropReport { .. } => crate::airdrop::OS_REPORTED.into(),
             Evidence::ScheduleCreated { id,.. } => format!("Verified saved schedule {id}"),
             Evidence::ModelSettings { state } => format!("Verified model settings revision {}",state.revision),
+            Evidence::ConversationView { .. } => "Verified the requested conversation is visible in Sage".into(),
             Evidence::ConversationSearch { .. } => "Verified a bounded conversation metadata search".into(),
             Evidence::ConversationState { state } => format!("Conversation {:?}: pinned={}, archived={}", state.title, state.pinned, state.archived),
             Evidence::ApplicationWindowState {target,state,..} => format!("Verified window in {} is {}",target.identifier,if state.minimized {"minimized"}else{"restored"}),
@@ -893,6 +961,12 @@ fn summarize(evidence: &[Evidence]) -> String {
             Evidence::OpenedUserFolder { target, folder, .. } => format!(
                 "Observed the {folder:?} folder in a visible window of {}", target.identifier
             ),
+            Evidence::OpenedLocalItem { process_id, .. } => format!("Observed the exact local item in signed process {process_id}"),
+            Evidence::BrowserDownloadCompleted { bytes, .. } => format!("Verified a completed Chrome download of {bytes} bytes"),
+            Evidence::PdfMatchShown { page, .. } => format!("Verified the highlighted PDF match on page {page}"),
+            Evidence::ImagePdfCreated { page_count, .. } => format!("Verified the ordered PDF with {page_count} pages"),
+            Evidence::PdfTablesExported { coverage, .. } => format!("Verified {} tables in the saved workbook", coverage.table_count()),
+            Evidence::FolderOrganization { .. } => "Verified the proposed file moves against the folder".into(),
             Evidence::ClosedApplication { target, process_id, .. } => format!(
                 "Verified {} process {} exited normally", target.identifier, process_id),
             Evidence::OpenedBrowserTab { observed_url, .. } => format!("Verified a new browser tab at {observed_url}"),
@@ -946,6 +1020,9 @@ fn summarize(evidence: &[Evidence]) -> String {
             }
             Evidence::FileHash { path, sha256 } => {
                 format!("file hash: {path}, sha256={sha256}")
+            }
+            Evidence::DocumentRead { path, bytes, .. } => {
+                format!("Verified the {bytes} source bytes for {}", path.display())
             }
             Evidence::FilesCompared {
                 first,

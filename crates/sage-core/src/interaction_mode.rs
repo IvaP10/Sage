@@ -44,12 +44,14 @@ impl InteractionMode {
                     | Action::FetchPublic { .. }
                     | Action::InspectApplication { .. }
                     | Action::InspectBrowserPage {}
+                    | Action::WatchBrowserDownload { .. }
                     | Action::ReadFile { .. }
+                    | Action::ReadDocuments { .. }
                     | Action::ListDirectory { .. }
                     | Action::SearchFiles { .. }
                     | Action::CompareFiles { .. }
                     | Action::AskUser { .. }
-            ),
+            ) || matches!(action, Action::OrganizeFolder { organization } if organization.preview),
             Self::Assist | Self::Autonomous => true,
         }
     }
@@ -65,7 +67,10 @@ impl InteractionMode {
                     | "fetch_public"
                     | "inspect_application"
                     | "inspect_browser_page"
+                    | "watch_browser_download"
                     | "read_file"
+                    | "read_documents"
+                    | "organize_folder"
                     | "list_directory"
                     | "search_files"
                     | "compare_files"

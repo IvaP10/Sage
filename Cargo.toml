@@ -19,6 +19,7 @@ members = [
   "crates/sage-upnp-av",
   "crates/sage-peer",
   "crates/sage-companion",
+  "crates/sage-companion-mobile",
   "crates/sage-worker-fd",
 ]
 

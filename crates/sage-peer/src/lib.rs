@@ -240,10 +240,14 @@ impl PairingQr {
     /// native QR renderers. The QR is a pairing secret and should be shown only
     /// for the invitation's short lifetime.
     pub fn to_payload(&self) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.payload_bytes())
+    }
+
+    fn payload_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut bytes = Zeroizing::new(self.offer.body());
         bytes.extend_from_slice(&self.offer.signature);
         bytes.extend_from_slice(self.invitation_secret.as_ref());
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+        bytes
     }
 
     pub fn from_payload(payload: &str) -> PeerResult<Self> {
@@ -255,23 +259,27 @@ impl PairingQr {
                 .decode(payload)
                 .map_err(|_| PeerError::InvalidInput)?,
         );
+        Self::from_payload_bytes(&bytes)
+    }
+
+    fn from_payload_bytes(bytes: &[u8]) -> PeerResult<Self> {
         let expected_bytes = offer_body_len() + 64 + 32;
         if bytes.len() != expected_bytes || !bytes.starts_with(QR_MAGIC) {
             return Err(PeerError::InvalidInput);
         }
         let mut offset = QR_MAGIC.len();
-        let version = read_u16(&bytes, &mut offset)?;
+        let version = read_u16(bytes, &mut offset)?;
         if version != PAIRING_VERSION {
             return Err(PeerError::InvalidInput);
         }
-        let pairing_id = read_array::<16>(&bytes, &mut offset)?;
-        let expires_at_unix_seconds = read_u64(&bytes, &mut offset)?;
-        let inviter_verifying_key = read_array::<32>(&bytes, &mut offset)?;
-        let inviter_ephemeral_key = read_array::<32>(&bytes, &mut offset)?;
-        let inviter_nonce = read_array::<32>(&bytes, &mut offset)?;
-        let invitation_commitment = read_array::<32>(&bytes, &mut offset)?;
-        let signature = read_array::<64>(&bytes, &mut offset)?;
-        let invitation_secret = read_array::<32>(&bytes, &mut offset)?;
+        let pairing_id = read_array::<16>(bytes, &mut offset)?;
+        let expires_at_unix_seconds = read_u64(bytes, &mut offset)?;
+        let inviter_verifying_key = read_array::<32>(bytes, &mut offset)?;
+        let inviter_ephemeral_key = read_array::<32>(bytes, &mut offset)?;
+        let inviter_nonce = read_array::<32>(bytes, &mut offset)?;
+        let invitation_commitment = read_array::<32>(bytes, &mut offset)?;
+        let signature = read_array::<64>(bytes, &mut offset)?;
+        let invitation_secret = read_array::<32>(bytes, &mut offset)?;
         if offset != bytes.len() {
             return Err(PeerError::InvalidInput);
         }
@@ -1378,14 +1386,18 @@ fn read_u64(bytes: &[u8], offset: &mut usize) -> PeerResult<u64> {
 
 mod compute;
 mod compute_transport;
+mod direct_pairing;
 mod discovery;
 mod dispatch_journal;
 mod lease;
 mod pairing_transport;
 mod placement;
+mod reconnect_transport;
 mod task_handoff;
 mod transport;
 mod worker;
+
+pub use direct_pairing::{DIRECT_PAIRING_PREFIX, DirectPairingQr, encode_direct_invitation};
 pub use compute::{
     AssembledJob, AuthorizedPartitionRequest, ComputePlan, ComputeTransferAssembler,
     ComputeTransferEncoder, ComputeTransferExpectation, ComputeTransferKind, ComputeUnitSpec,
@@ -1403,8 +1415,12 @@ pub use lease::{
     LeaseSettlement, PeerLease, PeerLeaseBook, PeerLeaseGrant, PeerLeaseQuotas, PermittedPeerJob,
 };
 pub use pairing_transport::{
-    PairedPeerStream, PairingTransportError, PairingTransportResult, pair_as_initiator,
+    AuthenticatedPeerStream, PairedPeerStream, PairingTransportError, PairingTransportResult,
+    connect_direct_as_responder, pair_as_initiator,
     pair_as_initiator_after_selector, pair_as_responder, pairing_id_from_selector,
+};
+pub use reconnect_transport::{
+    PeerTrustVersion, ReconnectedPeerStream, StoredPeerTrust, reconnect_as_client, reconnect_as_host,
 };
 pub use placement::{
     CAPACITY_SAMPLE_WINDOW, CapacityObservation, CapacitySampler, ComputeResourceSnapshot,

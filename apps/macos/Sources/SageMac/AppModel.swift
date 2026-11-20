@@ -29,6 +29,7 @@ struct SagePeerInvitationRecord: Equatable {
     let operationID: String
     let invitationID: String
     let qrPayload: String
+    let inviterID: String?
     let expiresAtUnixMs: Int64
 }
 
@@ -72,7 +73,9 @@ enum SageInteractionMode: String, CaseIterable, Identifiable {
 final class AppModel {
     let airDropTransfer = AirDropTransferController()
     let companionSharing = SageCompanionSharingState()
+    let companionAvailability = SageCompanionAvailability()
     var companionSharingAvailable: Bool { connectionState == .connected && client.supportsCompanionSessions }
+    var companionReconnectAvailable: Bool { companionSharingAvailable && client.supportsCompanionReconnect }
     private(set) var terminatingForQuit = false
     @ObservationIgnored private var companionEventTask: Task<Void, Never>?
     @ObservationIgnored private var taskSnapshotRevision: UInt64 = 0
@@ -145,7 +148,7 @@ final class AppModel {
     private(set) var resolvingDecision = false
     private var decisionInbox: [String: UserDecision] = [:]
     private var deferredDecisions: Set<String> = []
-    var composerText = ""
+    var composerText = "" { didSet { if oldValue != composerText { invalidateConversationView() } } }
     var taskFolders: [String] = []
     var storageLocked = true
     private(set) var modelConfiguration: Sage_Ipc_V2_ModelConfigurationState?
@@ -159,10 +162,30 @@ final class AppModel {
     var modelSetupAvailable: Bool { connectionState == .connected && client.supportsModelConfiguration }
     private var historyAccess = ProtectedHistoryAccess()
     var isOpeningProtectedHistory: Bool { storageLocked && (historyAccess.isPending || isSubmitting) }
-    var selectedTaskID: String?
-    var selectedConversationID: String?
+    var selectedTaskID: String? { didSet { if oldValue != selectedTaskID { invalidateConversationView() } } }
+    var selectedConversationID: String? {
+        didSet {
+            if oldValue != selectedConversationID {
+                historyRequests.reset()
+                historyRefresh?.reset()
+                loadedHistoryConversationID = nil
+                navigationMetadata = nil
+                messages = []
+                invalidateConversationView()
+            }
+        }
+    }
+    private let conversationNavigation = ConversationNavigationState()
+    private var historyRequests = ConversationHistoryRequests()
+    private var loadedHistoryConversationID: String?
+    private var navigationMetadata: NavigationConversation? {
+        didSet { if oldValue != navigationMetadata { invalidateConversationView() } }
+    }
+    private(set) var conversationRenderRevision = UUID().uuidString.lowercased()
+    @ObservationIgnored private weak var conversationWindow: NSWindow?
+    @ObservationIgnored var onOpenMainConversation: (@MainActor () -> Void)?
     var conversations: [ConversationRecord] = []
-    var messages: [ConversationMessage] = []
+    var messages: [ConversationMessage] = [] { didSet { if oldValue != messages { invalidateConversationView() } } }
     var memories: [MemoryRecord] = []
     var memoryEnabled = true
     var skills: [SkillRecord] = []
@@ -194,6 +217,15 @@ final class AppModel {
     }
     var sagePeerPairingAvailable: Bool {
         connectionState == .connected && client.supportsSagePeerPairing
+    }
+
+    var canJoinSagePeerInvitation: Bool {
+        guard sagePeerPairingAvailable, !peerPairingBusy, !peerPairingQRInput.isEmpty,
+              peerPairingQRInput.utf8.count <= 512 else { return false }
+        if peerPairingQRInput.hasPrefix("sage-direct:") {
+            return client.supportsDirectCompanionPairing
+        }
+        return sagePeerCandidates.contains { $0.id == selectedPeerCandidateID }
     }
     var goalBuilderPresented = false
     var fileStreamCopyPresented = false
@@ -565,6 +597,9 @@ final class AppModel {
                 guard let self, self.started else { return }
                 guard self.client.sessionID == envelope.sessionID else { continue }
                 do {
+                    if try self.companionAvailability.consume(request: envelope.requestID, json: envelope.json, stop: {
+                        [weak self] id in self?.stopCompanionListener(id)
+                    }) { continue }
                     let before = self.companionSharing.liveSessions.count
                     let beforeMutation = self.companionSharing.inboxMutationRevision
                     try self.companionSharing.apply(requestID: envelope.requestID, json: envelope.json)
@@ -593,7 +628,7 @@ final class AppModel {
         }
         client.onAdapterRequest = { [weak self] request in
             guard let self else { return Sage_Ipc_V2_AdapterResult() }
-            return await self.platformAdapter.handle(request)
+            return await self.handleAdapterRequest(request)
         }
         client.onEvent = { [weak self] event in
             Task { @MainActor in self?.consume(event) }
@@ -627,6 +662,7 @@ final class AppModel {
                 self.deviceDirectoryDeadline?.cancel()
                 self.deviceDirectoryStatus = "Reconnect to load your devices."
                 self.companionSharing.disconnected()
+                self.companionAvailability.reset()
                 self.draftActive = !self.composerText.isEmpty
                 self.resetStreamedVoiceState()
                 self.connectionState = .failed(message)
@@ -643,6 +679,9 @@ final class AppModel {
                 self.peerPairingStatus = "Pairing stopped because the local Core connection closed."
                 self.snapshotRefresh?.reset()
                 self.historyRefresh?.reset()
+                self.historyRequests.reset()
+                self.conversationNavigation.reset()
+                self.invalidateConversationView()
                 self.resolvingDecision = false
                 if let goalRequest = self.goalRequest {
                     self.worldModelBusy = false
@@ -698,6 +737,7 @@ final class AppModel {
             && !resolvingDecision
             && tasks.allSatisfy { isFinished($0.status) }
         started = false
+        companionAvailability.reset()
         companionEventTask?.cancel()
         companionEventTask = nil
         client.onCompanionEvent = nil
@@ -1227,6 +1267,43 @@ final class AppModel {
         if let url = companionSharing.savedCopies[item.id] { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
 
+    func toggleCompanionAvailability() {
+        guard companionReconnectAvailable, !terminatingForQuit, !stoppingAllTasks else { return }
+        if companionAvailability.enabled {
+            stopCompanionAvailability()
+            return
+        }
+        guard let request = companionAvailability.begin() else { return }
+        var command = Sage_Ipc_V2_PeerCommand()
+        command.startReconnectListener = Sage_Ipc_V2_PeerReconnectListenerRequest()
+        sendCompanionListenerCommand(command, request: request)
+    }
+
+    private func stopCompanionAvailability() {
+        if let listener = companionAvailability.requestStop() {
+            stopCompanionListener(listener)
+        }
+    }
+
+    private func stopCompanionListener(_ listener: UUID) {
+        guard companionReconnectAvailable else { return }
+        var command = Sage_Ipc_V2_PeerCommand()
+        var stop = Sage_Ipc_V2_PeerReconnectListenerStop()
+        stop.listenerID = listener.uuidString
+        command.stopReconnectListener = stop
+        sendCompanionListenerCommand(command, request: companionAvailability.stoppingRequest())
+    }
+
+    private func sendCompanionListenerCommand(_ command: Sage_Ipc_V2_PeerCommand, request: UUID) {
+        Task {
+            do {
+                try await client.peerPairing(command, requestID: request.uuidString)
+            } catch {
+                companionAvailability.failed(request: request.uuidString, detail: error.localizedDescription)
+            }
+        }
+    }
+
     private func sendCompanion(_ body: [String: Any], sessionID: String?, preparation: Bool = false, transferKey: String? = nil, duringQuit: Bool = false, approving: Bool? = nil, access: String? = nil, destination: String? = nil, inboxQuery: SageCompanionInboxQuery? = nil, inboxMutation: SageCompanionInboxMutation? = nil) {
         guard companionSharingAvailable, !terminatingForQuit || duringQuit else { return }
         let requestID = UUID().uuidString.lowercased()
@@ -1246,6 +1323,7 @@ final class AppModel {
     func drainCompanionsForQuit() async {
         terminatingForQuit = true
         guard companionSharingAvailable else { return }
+        stopCompanionAvailability()
         for session in companionSharing.liveSessions { disconnectCompanion(session.id) }
         if peerPairingBusy { cancelSagePeerPairing() }
         let deadline = Date().addingTimeInterval(10)
@@ -1386,8 +1464,11 @@ final class AppModel {
     }
 
     func stopAllTasks() {
+        conversationNavigation.reset()
+        invalidateConversationView()
         airDropTransfer.requestStop()
         companionSharing.stopRequested()
+        stopCompanionAvailability()
         stopSpokenReply()
         cancelVoiceInput()
         if learningSessionID != nil { stopLearningSession() }
@@ -1529,6 +1610,175 @@ final class AppModel {
         snapshotRefresh?.request(immediate: immediate)
     }
 
+    private func invalidateConversationView() {
+        conversationRenderRevision = UUID().uuidString.lowercased()
+    }
+
+    var selectedConversationTitle: String? {
+        if let metadata = navigationMetadata, metadata.id == selectedConversationID { return metadata.title }
+        return conversations.first(where: { $0.id == selectedConversationID })?.title
+    }
+
+    func setConversationWindow(_ window: NSWindow?) { conversationWindow = window }
+
+    func conversationDidRender(_ revision: String) {
+        guard revision == conversationRenderRevision, loadedHistoryConversationID == selectedConversationID,
+              selectedConversationID != nil, !settingsVisible else { return }
+        conversationNavigation.rendered(revision: revision)
+    }
+
+    private var canNavigateConversation: Bool {
+        connectionState == .connected && !storageLocked && composerText.isEmpty && !isSubmitting
+            && unconfirmedRequest == nil && pendingDecision == nil && editingTaskID == nil
+            && !setup.visible && !goalBuilderPresented && !modelConnectionEditorPresented
+            && !fileStreamCopyPresented && deleteCandidateID == nil && errorMessage == nil
+            && !universalDictationActive && (voiceState == .idle || voiceState == .wakeListening)
+            && !voiceStreamActive
+    }
+
+    private var actualConversationView: ConversationViewData? {
+        guard let id = selectedConversationID, loadedHistoryConversationID == id,
+              let metadata = navigationMetadata, metadata.id == id else { return nil }
+        return ConversationViewData(conversation: metadata, messages: messages)
+    }
+
+    private var conversationIsVisible: Bool {
+        !settingsVisible && NSApplication.shared.isActive && conversationWindow?.isVisible == true
+            && conversationWindow?.isMiniaturized == false && conversationWindow?.isKeyWindow == true
+    }
+
+    private func handleAdapterRequest(_ request: Sage_Ipc_V2_AdapterRequest) async -> Sage_Ipc_V2_AdapterResult {
+        let payload = (try? JSONSerialization.jsonObject(with: Data(request.json.utf8))) as? [String: Any] ?? [:]
+        let action = payload["action"] as? [String: Any] ?? [:]
+        if request.operation == "observe_airdrop_report"
+            || (request.operation == "execute" && action["type"] as? String == "share_with_device") {
+            return await handleAirDropRequest(request, payload: payload)
+        }
+        guard ["prepare_conversation_view", "check_conversation_view", "observe_conversation_view"].contains(request.operation)
+                || (request.operation == "execute" && action["type"] as? String == "open_conversation") else {
+            return await platformAdapter.handle(request)
+        }
+        var result = Sage_Ipc_V2_AdapterResult()
+        result.requestID = request.requestID
+        var dispatched = false
+        func now() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+        let session = client.sessionID
+        do {
+            try Task.checkCancellation()
+            guard ConversationNavigationState.validID(session), connectionState == .connected,
+                  request.expiresAtUnixMs > now(), request.json.utf8.count <= 1024 * 1024,
+                  !request.hasApplicationTarget, !request.hasBrowserTarget else { throw ConversationNavigationError.changed }
+            if request.operation == "prepare_conversation_view" {
+                guard !request.hasGrant, Set(payload.keys) == ["conversation_id", "metadata_digest"],
+                      let id = payload["conversation_id"] as? String, let digest = payload["metadata_digest"] as? String,
+                      onOpenMainConversation != nil else { throw ConversationNavigationError.changed }
+                let anchor = try conversationNavigation.prepare(conversationId: id, digest: digest,
+                    revision: conversationRenderRevision, canNavigate: canNavigateConversation, now: now())
+                result.json = try ConversationNavigationState.encode(anchor)
+            } else {
+                guard let rawAnchor = payload["anchor"] as? [String: Any],
+                      Set(rawAnchor.keys) == ["binding_id", "conversation_id", "metadata_digest", "view_revision", "expires_at_unix_ms"] else { throw ConversationNavigationError.changed }
+                let anchor = try ConversationNavigationState.decode(ConversationViewAnchor.self,
+                    String(decoding: JSONSerialization.data(withJSONObject: rawAnchor), as: UTF8.self))
+                switch request.operation {
+                case "check_conversation_view":
+                    guard !request.hasGrant, Set(payload.keys) == ["anchor"] else { throw ConversationNavigationError.changed }
+                    try conversationNavigation.check(anchor, revision: conversationRenderRevision, canNavigate: canNavigateConversation, now: now())
+                    result.json = try ConversationNavigationState.encode(anchor)
+                case "observe_conversation_view":
+                    guard !request.hasGrant, Set(payload.keys) == ["anchor"] else { throw ConversationNavigationError.changed }
+                    result.json = try ConversationNavigationState.encode(conversationNavigation.observe(anchor,
+                        revision: conversationRenderRevision, actual: actualConversationView, visible: conversationIsVisible, now: now()))
+                case "execute":
+                    let grant = request.grant
+                    guard request.hasGrant, Set(payload.keys) == ["action", "anchor", "view_json"],
+                          Set(action.keys) == ["type", "id", "expected_digest"],
+                          action["id"] as? String == anchor.conversationId,
+                          action["expected_digest"] as? String == anchor.metadataDigest,
+                          case .conversationView(let grantedID) = grant.resource, grantedID == anchor.conversationId,
+                          grant.workerSession == session, grant.domain == "native", grant.policyVersion == 2,
+                          ConversationNavigationState.validID(grant.runID), ConversationNavigationState.validID(grant.actionID),
+                          ConversationNavigationState.validDigest(grant.actionDigest), grant.operations.count == 2,
+                          Set(grant.operations) == ["control", "observe"], let json = payload["view_json"] as? String,
+                          let openWindow = onOpenMainConversation else { throw ConversationNavigationError.changed }
+                    let view = try ConversationViewData.decode(json, conversationId: anchor.conversationId)
+                    try Task.checkCancellation()
+                    guard client.sessionID == session, request.expiresAtUnixMs > now() else { throw ConversationNavigationError.changed }
+                    try conversationNavigation.consume(anchor, revision: conversationRenderRevision, canNavigate: canNavigateConversation,
+                        grantId: grant.grantID, grantExpiry: grant.expiresAtUnixMs, now: now())
+                    // No suspension from the final fence through the actual UI
+                    // transition. Keep the requesting task in its original chat.
+                    dispatched = true
+                    selectedConversationID = view.conversation.id
+                    selectedTaskID = tasks.first(where: { $0.conversationID == view.conversation.id })?.taskID
+                    historyRefresh?.reset()
+                    historyRequests.reset()
+                    messages = view.messages
+                    navigationMetadata = view.conversation
+                    loadedHistoryConversationID = view.conversation.id
+                    settingsVisible = false
+                    draftActive = false
+                    timeline = selectedTaskID.map { timelinesByTaskID.events(for: $0) } ?? []
+                    invalidateConversationView()
+                    try conversationNavigation.commit(anchor, view: view, json: json, revision: conversationRenderRevision, now: now())
+                    openWindow()
+                    let deadline = min(now() + 2_000, request.expiresAtUnixMs, anchor.expiresAtUnixMs, grant.expiresAtUnixMs)
+                    while true {
+                        try Task.checkCancellation()
+                        guard client.sessionID == session, now() < deadline else { throw ConversationNavigationError.changed }
+                        if let observed = try? conversationNavigation.observe(anchor, revision: conversationRenderRevision,
+                            actual: actualConversationView, visible: conversationIsVisible, now: now()) {
+                            result.json = try ConversationNavigationState.encode(observed)
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                default: throw ConversationNavigationError.changed
+                }
+            }
+            result.success = true
+        } catch { result.error = error.localizedDescription }
+        if request.operation == "execute" { result.effectState = dispatched ? .dispatched : .notDispatched }
+        return result
+    }
+
+    private func handleAirDropRequest(_ request: Sage_Ipc_V2_AdapterRequest,
+                                      payload: [String: Any]) async -> Sage_Ipc_V2_AdapterResult {
+        var result = Sage_Ipc_V2_AdapterResult()
+        result.requestID = request.requestID
+        var dispatched = false
+        let session = client.sessionID
+        do {
+            try Task.checkCancellation()
+            guard UUID(uuidString: session) != nil, connectionState == .connected,
+                  !request.hasApplicationTarget, !request.hasBrowserTarget,
+                  request.expiresAtUnixMs > AirDropTaskRequest.now() else { throw AirDropTaskError.changed }
+            let report: AirDropTaskReport
+            if request.operation == "observe_airdrop_report" {
+                guard !request.hasGrant, Set(payload.keys) == ["action_id", "review_digest"],
+                      let id = payload["action_id"] as? String, let actionID = UUID(uuidString: id),
+                      let digest = payload["review_digest"] as? String, AirDropTaskRequest.validDigest(digest) else {
+                    throw AirDropTaskError.changed
+                }
+                report = try airDropTransfer.observeTask(actionID, reviewDigest: digest, session: session)
+            } else {
+                let task = try AirDropTaskRequest.decode(request, payload: payload, session: session,
+                    now: AirDropTaskRequest.now(), profile: SageRuntimePaths.current().dataDirectory)
+                report = try await airDropTransfer.performTask(task) {
+                    try Task.checkCancellation()
+                    guard connectionState == .connected, client.sessionID == session,
+                          AirDropTaskRequest.now() < min(task.deadline, task.grantExpiry) else { throw AirDropTaskError.changed }
+                    dispatched = true
+                }
+                guard client.sessionID == session else { throw AirDropTaskError.uncertain }
+            }
+            result.json = try report.encode()
+            result.success = true
+        } catch { result.error = dispatched ? AirDropTaskError.uncertain.localizedDescription : error.localizedDescription }
+        if request.operation == "execute" { result.effectState = dispatched ? .dispatched : .notDispatched }
+        return result
+    }
+
     private func refreshConversationMessages() {
         guard connectionState == .connected, selectedConversationID != nil else { return }
         if historyRefresh == nil {
@@ -1537,15 +1787,17 @@ final class AppModel {
                 var request = Sage_Ipc_V2_KnowledgeCommand()
                 request.operation = "list"
                 request.conversationID = conversationID
-                try await client.knowledge(request)
+                let requestID = historyRequests.begin(conversationId: conversationID)
+                try await client.knowledge(request, requestID: requestID)
             }, failed: { [weak self] error in
+                self?.historyRequests.reset()
                 self?.refreshNotice = error.localizedDescription
             })
         }
         historyRefresh?.request()
     }
 
-    private func applyKnowledge(_ json: String) {
+    private func applyKnowledge(_ json: String, historyConversationID: String? = nil) {
         guard let data = try? decodeKnowledge(KnowledgeData.self, json) else { return }
         conversations = data.conversations; memories = data.memories; memoryEnabled = data.memoryEnabled
         if let coreMode = SageInteractionMode(rawValue: data.interactionMode) {
@@ -1566,8 +1818,14 @@ final class AppModel {
                 interactionModeStatus = "\(coreMode.label) mode is active."
             }
         }
-        let incoming = data.messages.filter { $0.conversationId == selectedConversationID }
-        if !incoming.isEmpty { messages = incoming }
+        if let historyConversationID, historyConversationID == selectedConversationID,
+           data.messages.allSatisfy({ $0.conversationId == historyConversationID }) {
+            messages = data.messages
+            loadedHistoryConversationID = historyConversationID
+            if let metadata = data.conversations.first(where: { $0.id == historyConversationID }) {
+                navigationMetadata = NavigationConversation(id: metadata.id, title: metadata.title, pinned: metadata.pinned, archived: metadata.archived)
+            }
+        }
     }
 
     func knowledge(_ operation: String, id: String = "", content: String = "", enabled: Bool = true) {
@@ -2273,7 +2531,9 @@ final class AppModel {
                 return
             }
             var peer = Sage_Ipc_V2_PeerCommand()
-            peer.createInvitation = Sage_Ipc_V2_PeerPairingInvitationRequest()
+            var invitation = Sage_Ipc_V2_PeerPairingInvitationRequest()
+            invitation.directCompanion = client.supportsDirectCompanionPairing
+            peer.createInvitation = invitation
             let requestID = UUID().uuidString
             peerPairingRequestIDs.insert(requestID)
             do {
@@ -2287,29 +2547,27 @@ final class AppModel {
     }
 
     func joinSagePeerInvitation() {
-        guard sagePeerPairingAvailable, !peerPairingBusy,
-              let selectedPeerCandidateID,
-              let candidate = sagePeerCandidates.first(where: { $0.id == selectedPeerCandidateID }),
-              peerPairingQRInput.utf8.count <= 512,
-              !peerPairingQRInput.isEmpty else { return }
-        let hex = candidate.id
-        let bytes = stride(from: 0, to: hex.count, by: 2).compactMap { offset -> UInt8? in
-            let start = hex.index(hex.startIndex, offsetBy: offset)
-            let end = hex.index(start, offsetBy: 2)
-            return UInt8(hex[start..<end], radix: 16)
-        }
-        guard bytes.count == 32 else {
-            peerPairingStatus = "The selected discovery identity is malformed. Search again before pairing."
-            return
-        }
+        guard canJoinSagePeerInvitation else { return }
         var request = Sage_Ipc_V2_PeerPairingJoinRequest()
-        request.peerID = Data(bytes)
+        if !peerPairingQRInput.hasPrefix("sage-direct:") {
+            guard let candidate = sagePeerCandidates.first(where: { $0.id == selectedPeerCandidateID }) else { return }
+            let hex = Array(candidate.id.utf8)
+            guard hex.count == 64 else { return }
+            let bytes = stride(from: 0, to: hex.count, by: 2).compactMap { offset in
+                UInt8(String(decoding: hex[offset..<offset + 2], as: UTF8.self), radix: 16)
+            }
+            guard bytes.count == 32 else {
+                peerPairingStatus = "The selected discovery identity is malformed. Search again before pairing."
+                return
+            }
+            request.peerID = Data(bytes)
+        }
         request.qrPayload = peerPairingQRInput
         peerPairingQRInput = ""
         var peer = Sage_Ipc_V2_PeerCommand()
         peer.joinInvitation = request
         peerPairingBusy = true
-        peerPairingStatus = "Checking the invitation against the selected signed peer…"
+        peerPairingStatus = "Checking the signed invitation…"
         let requestID = UUID().uuidString
         peerPairingRequestIDs.insert(requestID)
         Task {
@@ -2745,7 +3003,7 @@ final class AppModel {
                 timeline = timelinesByTaskID.events(for: latest.taskID)
                 refreshConversationMessages()
             }
-            if selectedTaskID == nil, !draftActive {
+            if selectedTaskID == nil, selectedConversationID == nil, !draftActive {
                 selectedTaskID = visibleTasks.first?.taskID
                 let conversationID = visibleTasks.first?.conversationID ?? ""
                 selectedConversationID = conversationID.isEmpty ? nil : conversationID
@@ -2764,7 +3022,7 @@ final class AppModel {
             if task.taskID == selectedTaskID {
                 timeline = timelinesByTaskID.events(for: task.taskID)
             }
-            if selectedTaskID == nil, !draftActive {
+            if selectedTaskID == nil, selectedConversationID == nil, !draftActive {
                 selectedTaskID = task.taskID
             }
             if selectedTaskID == task.taskID, !task.conversationID.isEmpty {
@@ -2775,7 +3033,7 @@ final class AppModel {
             guard agentEvent.kind != "notification" else { return }
             if !agentEvent.taskID.isEmpty {
                 timelinesByTaskID.append(agentEvent, for: agentEvent.taskID)
-                if selectedTaskID == nil, !draftActive {
+                if selectedTaskID == nil, selectedConversationID == nil, !draftActive {
                     selectedTaskID = agentEvent.taskID
                 }
                 if selectedTaskID == agentEvent.taskID {
@@ -2802,6 +3060,7 @@ final class AppModel {
             decisionInbox[decision.id] = decision
             showNextDecision()
         case .error(let error):
+            if companionAvailability.failed(request: error.requestID, detail: error.message) { return }
             if companionSharing.requests[error.requestID.lowercased()] != nil {
                 companionSharing.failed(error.requestID, detail: error.message)
                 return
@@ -2882,8 +3141,9 @@ final class AppModel {
             if error.taskID.isEmpty { errorMessage = error.message }
             requestSnapshot()
         case .knowledgeState(let state):
-            historyRefresh?.received()
-            applyKnowledge(state.json)
+            let matches = historyRequests.accept(requestId: state.requestID, conversationId: state.conversationID, selectedId: selectedConversationID)
+            if matches { historyRefresh?.received() }
+            applyKnowledge(state.json, historyConversationID: matches ? state.conversationID : nil)
         case .workflowState(let state):
             if let data = try? decodeKnowledge(WorkflowData.self, state.json) {
                 skills = data.skills; workflows = data.workflows; schedules = data.schedules
@@ -3148,6 +3408,9 @@ final class AppModel {
                     operationID: state.operationID,
                     invitationID: state.invitationID,
                     qrPayload: state.qrPayload,
+                    inviterID: state.peerID.count == 32
+                        ? state.peerID.map { String(format: "%02x", $0) }.joined()
+                        : nil,
                     expiresAtUnixMs: state.expiresAtUnixMs
                 )
                 peerPairingStatus = state.detail

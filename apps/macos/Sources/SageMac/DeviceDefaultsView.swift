@@ -8,7 +8,7 @@ struct DeviceDefaultsView: View {
     @State private var route = "airdrop"
     @State private var recipientHint = ""
     @State private var peerID = ""
-    @State private var defaultForSharing = true
+    @State private var defaultForSharing = false
     @State private var reviewedRevision: UInt64?
     @State private var reloading = false
 
@@ -113,7 +113,7 @@ struct DeviceDefaultsView: View {
         reviewedRevision = model.deviceDirectory?.revision
         guard let device = model.deviceDirectory?.devices.first(where: { $0.id == id }) else {
             if id != "new" { selectedID = "new" }
-            name = ""; recipientHint = ""; peerID = ""; defaultForSharing = true
+            name = ""; recipientHint = ""; peerID = ""; defaultForSharing = false
             return
         }
         deviceKind = device.deviceKind

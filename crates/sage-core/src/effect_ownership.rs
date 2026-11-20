@@ -49,6 +49,44 @@ impl Footprint {
                 .or_insert(access);
         };
         match (&prepared.intent.proposal.action, &prepared.target) {
+            (Action::ComposeImagePdf { .. }, PreparedTarget::ImagePdf { review }) => {
+                for image in &review.images {
+                    add(format!("file-identity:{}", image.stamp.identity_key()), Access::Shared);
+                }
+                add(file_key(&review.destination, None), Access::Exclusive);
+                add(add_parent_namespace(&review.destination)?, Access::Shared);
+            }
+            (Action::ExportPdfTables { .. }, PreparedTarget::PdfTables { review }) => {
+                add(format!("file-identity:{}", review.stamp.identity_key()), Access::Shared);
+                add(file_key(&review.destination, None), Access::Exclusive);
+                add(add_parent_namespace(&review.destination)?, Access::Shared);
+            }
+            (Action::ShowPdfMatch { .. }, PreparedTarget::PdfNavigation { review }) => {
+                add("desktop:foreground".into(), Access::Exclusive);
+                add(format!("file-identity:{}", review.stamp.identity_key()), Access::Shared);
+            }
+            (Action::WatchBrowserDownload { .. }, PreparedTarget::BrowserDownload { review }) => {
+                add(review.lock_key(), Access::Shared);
+                add(file_key(&review.canonical_path, None), Access::Shared);
+            }
+            (Action::OpenLocalItem { path, .. }, PreparedTarget::LocalItemOpen { review }) if path == &review.path => {
+                // Focus must settle in the exact app while its selected item is stable.
+                add("desktop:foreground".into(), Access::Exclusive);
+                add(format!("application:{}", review.application.identifier), Access::Exclusive);
+                add(format!("file-identity:{}", review.stamp.identity_key()), Access::Shared);
+            }
+            (Action::ShareWithDevice { .. }, PreparedTarget::AirDropShare { .. }) => {
+                add("sage:airdrop".into(), Access::Exclusive);
+                add("sage:devices".into(), Access::Shared);
+            }
+            (Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. }, PreparedTarget::CompanionShare { review }) => {
+                add(format!("companion:{}", review.session_id), Access::Exclusive);
+                add("sage:devices".into(), Access::Shared);
+            }
+            (Action::OpenConversation { .. }, PreparedTarget::SageState {key}) if key=="conversation_view" => {
+                add("sage:conversation_view".into(),Access::Exclusive);
+                add("sage:conversations".into(),Access::Shared);
+            }
             (action, PreparedTarget::SageState { key }) if crate::memory_control::is_control(action) && key == crate::memory_control::RESOURCE_KEY => {
                 add("sage:memories".into(), if crate::memory_control::is_read(action) { Access::Shared } else { Access::Exclusive });
             }
@@ -57,6 +95,9 @@ impl Footprint {
             }
             (Action::CreateSchedule { .. },PreparedTarget::SageState { key }) if key=="schedules" => {
                 add("sage:schedules".into(),Access::Exclusive);
+            }
+            (Action::OrganizeFolder { organization }, PreparedTarget::FolderOrganization { root }) if root == &organization.root => {
+                add(namespace_key(root), Access::Exclusive);
             }
             (action, PreparedTarget::SageState { key })
                 if crate::model_control::is_control(action) && key == "models" =>

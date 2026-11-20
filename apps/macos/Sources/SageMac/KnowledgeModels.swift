@@ -15,7 +15,7 @@ struct ConversationRecord: Decodable, Identifiable {
     }
 }
 
-struct ConversationMessage: Decodable, Identifiable {
+struct ConversationMessage: Decodable, Identifiable, Equatable, Sendable {
     let id: String
     let conversationId: String
     let taskId: String?

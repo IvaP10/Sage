@@ -1,6 +1,6 @@
 # Sage device companions
 
-Updated 30 October 2026. This is the implementation boundary and next integration design, not a claim that an iPhone app or remote-control service is already running.
+Updated 18 November 2026. This records the sharing and pairing implementation, including the iPhone companion source. Physical-device acceptance and remote Mac control remain open.
 
 The user requested a lightweight companion, similar in purpose to the browser extension, on an iPhone and other Macs. Sage should ask for the device once and optionally remember a sharing default to resolve later references such as “my iPhone.” The user subsequently declined a default for their supplied device. Its saved records are retained with the default flag cleared; no replacement was selected. Names and default choices are per-user data, never product constants. Heavy distributed compute remains excluded; lightweight Mac control is part of the requested scope. No second Mac is available for live tests.
 
@@ -36,6 +36,14 @@ The session driver shares one inbox quota across connected peers, runs blocking 
 
 The macOS client now negotiates this feature. **File → Share with paired device…** presents current connections, exact prepared offers, separate sender/receiver review, Stop and connection closure. Queue acknowledgements and complete byte progress never become success. Receipt presentation requires the exact locally approved offer, size and hash; a declined offer cannot become a received item. Names come from the user's saved directory, while the connection and every offer remain bound to a cryptographic identity. The bounded recent-transfer view is separate from the new persisted inbox.
 
+The pairing window can create a direct invitation with a signed private IPv4 address and port. Both values are bound to a pairing transcript that expires after 60 seconds. Core listens on that exact local address for this invitation alone, so QR creation and joining do not need a multicast announcement. A Mac with the updated companion protocol can scan or paste the direct QR without selecting a discovery result. Older invitations still use the selected signed discovery candidate. The joining device checks the invitation and waits for the local fingerprint confirmation before connecting. Both devices then compare the same authentication code. Sharing still requires review of the exact offer on each side, and the saved default device is a separate choice.
+
+The iPhone companion uses the same direct invitation and the same shared transfer protocol. Both clients show their signing fingerprints during the review. The iPhone app uses TCP unicast and asks for local network access when connecting. [iPhone project and build instructions](../apps/ios/README.md) [Apple local network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+
+On 18 November, two isolated clients authenticated through the production native protocol and paired over TCP on this Mac's private interface. They compared the same code, reviewed an HTTPS link and a file spanning multiple chunks, and verified the receiver's stored content and exported copy. Both device directories had an unset iPhone default. Tests also reject altered endpoints and invitations delivered to another listener. Denying the inviter returns before a connection starts.
+
+An earlier signed native preview displayed the direct QR and accepted its pasted value without discovery. The receiver then crashed during SwiftUI accessibility traversal of the confirmation view. The follow-up exposes the full fingerprint and code as ordinary accessible text. The user asked to leave the screen alone before the native retest reached confirmation. Passing background protocol tests establish the pairing and delivery path. Confirmation in the visible UI, reconnect after relaunch and physical iPhone delivery still need verification.
+
 **Received items** lists committed records without requiring an old live session. Pages contain at most 16 whole offers and source identities; a revision binds the entire committed index. Next/Previous requests reject a changed index instead of combining inconsistent pages. Expiry of the original transfer offer does not make an already received item inaccessible. Listing is metadata, and does not establish that the bytes are still intact.
 
 **Remove** moves an exact reviewed item to **Recently deleted**. Its bytes still count against the inbox quota and cannot be opened or exported until restored. **Restore** rechecks the stored offer, approval and content before returning it. **Delete permanently…** requires a separate native confirmation and removes only that reviewed item's inbox payload and metadata. It retains an opaque replay tombstone and does not remove exported copies or claim physical-media erasure. Durable purge intent lets recovery finish interrupted deletion without restoring deleted content. State changes require the current item state and review digest, and stale receipt events cannot restore an item the user removed.
@@ -46,7 +54,7 @@ The macOS client now negotiates this feature. **File → Share with paired devic
 
 | Device | Intended lightweight companion | Supported control boundary |
 |---|---|---|
-| iPhone/iPad | Native app, share extension and App Intents | Receive/send selected files and links; display the inbox; expose actions owned by Sage; integrate supported user-configured system actions. It cannot freely inspect or operate every other app. |
+| iPhone | Native companion source. Share extension and App Intents remain open. | Receive and send selected files and HTTPS links during a reviewed session. Review received links and export verified file copies. |
 | Mac | Native adapter and broker client without a local model requirement | Advertise supported typed operations, then run them through the existing target preparation, scope, approval, cancellation and verification path on that Mac. Pairing alone grants no desktop access. |
 
 Apple's [iPhone Mirroring](https://support.apple.com/en-us/120421) is a separate possible desktop control surface for a nearby iPhone. It uses the Mac's keyboard and pointer with Apple's authentication and device requirements. It does not add unrestricted cross-app privileges to the iPhone companion. The app is installed here, but the observed window required the user's Touch ID or Mac login; no phone UI operation has been tested through Sage.
@@ -55,12 +63,11 @@ Apple documents the [iOS app sandbox](https://support.apple.com/guide/security/s
 
 ## Remaining integration
 
-1. Qualify the new macOS review interface and shutdown drain through the native app. Add the small iPhone bridge using the same authenticated pairing and encrypted framing. Do not introduce a parallel unauthenticated HTTP command server. The iPhone QR must include a bounded connection hint as well as the signed, expiring invitation; the hint is never an identity.
-2. Integrate the iPhone identity and pairwise trust with its protected store and complete both code confirmations. Add an authenticated fresh-session handshake for reconnects. Core and the macOS client can retain a newly paired stream; reconnecting after closure still requires a new pairing flow.
-3. Wire the shared transfer core's capability negotiation, exact reviews and file/link receipts into the iPhone client. Remote content remains data. No executable commands or arbitrary paths are accepted from a received link or file.
-4. Bind its private inbox, quotas, expiry, replay fences, cancellation settlement and readback to native app storage protection. Qualify the persisted inbox and remove/restore/delete interface; add long-term tombstone maintenance, durable transfer history and export crash recovery. Report partial or disconnected transfers explicitly. No automatic switch between AirDrop, a companion, or another recipient after failure.
-5. Connect explicit share requests to the exact saved paired identity and prepared content. Resolve ambiguous “this” references before release. Consult the receiver's current capabilities; a saved preference is not a lease. Mac controls remain subject to the receiving Mac's broker and native OS permissions.
-6. Build and install the native iPhone app, exercise first pairing, relaunch/reconnect, default routing, file and link delivery, wrong-peer rejection, revocation, Stop, disconnects and receiver readback. The current Mac has only Command Line Tools, so an iOS SDK, signing setup and full Xcode are still required for that acceptance.
+1. Exercise both reviews, active transfers and shutdown in the visible macOS app.
+2. Build and sign the iPhone app in full Xcode. Verify camera and local network permissions, Bonjour after relaunch, file picker behavior, file protection, disconnects, receiver readback and physical delivery on an iPhone.
+3. Expose paired-identity revocation controls in the native interfaces. Core already closes the affected session and rejects the revoked credential when the underlying trust is removed.
+4. Qualify inbox management and add maintenance for replay records, durable transfer history and recovery for interrupted exports. The iPhone exposes readback and export, and macOS additionally supports remove, restore and delete.
+5. Qualify current-item sharing against real Finder selections, document windows and browser pages. Exercise the AirDrop task and its callback on a physical iPhone. Improve 2B planning for references and saved devices. Target-Mac controls require the receiving Mac's broker and native OS permissions.
 
 ## Current evidence
 
@@ -83,7 +90,7 @@ Apple's [local-network privacy guidance](https://developer.apple.com/documentati
 
 After the inbox-opening fix, the final source built and passed strict package signature verification. Its isolated preview cold-launched, opened **Share with paired device**, refreshed its actual Core session list and quit normally. Both its UI and idle Core exited. The 73-byte source fixture retained its exact SHA-256. This verifies idle shutdown; paired-connection and active-export quit acceptance remain separate from the host tests and are still open.
 
-The iPhone companion, automatic AirDrop recipient selection, authenticated reconnects and remote Mac control remain unfinished.
+Automatic AirDrop recipient selection and remote Mac control remain unfinished.
 
 ## Persisted inbox checkpoint
 
@@ -124,3 +131,61 @@ In the updated native preview, the actual selected `qwen3.5:2b-q4_K_M` model com
 The editor's concurrency check used a separate, explicitly identified storage fixture in the isolated development profile. It advanced the same one-record directory to revision 2 while a native draft remained open. Opening the sharing window refreshed the directory, and the editor preserved the old draft, displayed a reload warning and disabled Save. Reload loaded the newer values. A native reviewed save then updated the same record to revision 3 without duplication; the name, AirDrop hint, default and usable editor survived cold relaunch. Both the preview and its idle Core exited on normal Quit. No production app was replaced, no device was contacted, and the 2B model was unloaded while retaining its installed files.
 
 Current evidence is recorded in `device-preference-controls-2026-10-30.json` in the local feature-skills evaluation cache. On the user's subsequent instruction, both matching development profiles had only their default flag cleared through the public Core command with revision comparison and independent readback. A cold reopen confirmed neither record was a default; their names, routes and IDs were retained. Successful real-model device-preference mutation, conversational transfer dispatch, protected inbox storage and the iPhone companion remain unfinished.
+
+## iPhone companion source and headless acceptance
+
+The SwiftUI companion scans or pastes a direct invitation, shows the Mac and phone fingerprints, and waits for the matching code. It presents file and HTTPS link reviews, a persistent inbox, verified link review and file export through Files. The Rust bridge snapshots the exact file selected in the iPhone file picker and verifies incoming bytes before handing off an export. The phone's app takes no device name or default from the QR.
+
+The bridge test paired with the macOS peer over this Mac's private TCP interface. It rejected a wrong pairing review before dialing and rejected a reused first-step token at the code step. Files and HTTPS links transferred in each direction. The test checked exact offer digests, byte-identical exported files, the pinned file after the original changed, receiver readback, Stop and inbox reopening. A separate Swift executable linked the actual Rust library and decoded correlated inbox and invalid-invitation responses.
+
+The Rust 1.89 build produced ARM64 archives for iOS 17 and the iOS simulator. Mach-O inspection confirmed each platform and deployment target. The Swift bridge, model and storage code passed macOS type checking. The visible SwiftUI code was parsed and the project metadata validated. Core passed 761 tests and a separate private-interface IPC test. Peer and companion passed 99 tests, with one benchmark ignored. The signed macOS development package matches the source and passes strict signature verification. Verification ran in the background.
+
+The iOS SDK and simulator tooling are unavailable with this Mac's Command Line Tools. The complete iPhone app still needs to be linked, signed, installed and tested on a phone. The camera, Local Network prompt, Data Protection enforcement and Files behavior remain unverified on iOS. The macOS confirmation view also needs a visual retest when screen interaction is in scope.
+
+## Reconnect to a paired Mac
+
+The Mac can listen for connections from paired devices when the user chooses **Allow paired connections**. Sage advertises its private IPv4 endpoint over Bonjour. The iPhone lists trusted Macs from its own protected storage and looks up the selected one. The advertised name and address are routing hints. Before either side enables sharing, the reconnect proves possession of the stored pairing root and verifies both devices' signing identities with a fresh ephemeral exchange. The connection establishes new traffic keys and leaves the original trust record intact.
+
+Core binds the listener and sessions to their authenticated native owner. It compares the exact current trust record during session attachment and again when the user issues sharing commands. Closing the listener, losing its owner, or using global Stop cancels pending connections. Revocation closes an active session and prevents reconnect using that trust. Each file or link still needs a fresh transfer review. Users choose defaults in the device directory.
+
+The 18 November headless test used the native Mac IPC commands to start the listener, reconnected with the original stored trust over this Mac's private TCP interface and transferred a reviewed link through the new session. It also checked wrong-owner Stop, revocation, and global Stop during an incomplete handshake. The mobile bridge reopened its inbox, loaded the saved Mac, reconnected without a pairing prompt and verified a transfer. Separate protocol tests rejected an unknown peer, the wrong pairing secret, a replayed proof and a frame from an earlier session.
+
+Core passed 761 tests and the separate private-interface test. Peer and companion passed 101 tests, and the mobile bridge passed both checks. The Swift listener state check, iOS 17 ARM64 archives and source-matched macOS package signature passed. Live Bonjour discovery and physical iPhone delivery remain unverified. These tests ran in the background.
+
+## Share from chat or voice
+
+The planner can request one HTTPS link or one file through `share_with_device`. It specifies a saved device ID or the saved default for the requested device type. For a paired route, Core resolves that entry to one live authenticated session. Users select their own device names and opt in to a default. If the selected device is unavailable, the share stops before any offer is sent. Earlier saved paired-share actions can still run.
+
+A file needs a selected read folder so Sage can hash it for review. The sender's task approval shows the recipient fingerprint, exact source, byte count and SHA-256. After approval, Core rechecks the directory and session. It sends files from a private snapshot whose bytes match the approval. The receiver reviews the offer and sends a storage receipt after verifying the stored bytes. The task uses that authenticated receipt as its evidence. Stop signals the task-owned transfer, and a delivery without a confirmed receipt is tracked as uncertain.
+
+The manual paired sharing picker keeps a deliberate device selection and uses a saved default only when it resolves unambiguously. The AirDrop workflow continues to use the macOS system chooser.
+
+At the 18 November checkpoint, the selected `qwen3.5:2b-q4_K_M` model completed three HTTPS-link requests with isolated paired receivers on this Mac. Each run received and read back the exact link, verified the authenticated receipt and finished with one action. Early runs revealed two planner problems. One continued after receiving a confirmed transfer, and another mixed fields from different recipient variants. Follow-up response schemas now give the answer branch first after verified work while keeping other callable operations available. Structural feedback names the allowed fields when an object includes undeclared ones.
+
+Scripted broker checks transferred a multichunk file and rejected a missing scope, changed content, a changed device default and a receiver decline. Stop during receiver review prevented further sending. The pending review can remain visible until it expires or the session closes.
+
+The signed macOS development package for that checkpoint matches source `37242973`. The iOS build wrapper selects Cargo and rustc from the workspace’s Rustup toolchain. Both ARM64 iOS 17 archive targets built. These checks ran in the background.
+
+## Share the current item
+
+For a fresh foreground request such as “Share this to my iPhone,” Sage asks the native client for the current item's path or HTTPS address before planning. The adapter accepts exact metadata for a saved document, one selected Finder file or the top-level web page. The read uses no document body, selected text, clipboard or screenshot. Apps excluded from context observation remain excluded here.
+
+The planner learns the captured item type. Core retains the exact source and checks the native session, foreground process and item again before showing the sender review and before dispatch. An exposed unsaved-edit flag blocks the source. Files still need a selected read folder and are sent from the exact reviewed snapshot. If the item or foreground app changes, Sage asks for a fresh request. A saved or resumed task cannot bind to a new foreground item.
+
+Headless broker checks delivered the supplied current-file and current-link fixtures, rejected a changed item before offering it to the receiver, and blocked an unrequested foreground read. The real 2B planner completed one of three bare-reference trials with a synthetic native observation. Another delivered the link and then requested more input or review. The third produced a different review and the fixture withheld approval. The exact-link regression passed. Core passed 767 tests and the separate private-interface check. The source-matched signed macOS package and standalone Swift metadata parser passed. Live Finder and browser observation and physical iPhone delivery remain open.
+
+## AirDrop from chat
+
+Sage uses the saved route for the requested device. An explicit AirDrop request can also let the user choose a recipient without a saved entry. The sender review shows the exact item and, when a device is saved, its display name for the picker. After approval, the Sage app calls macOS AirDrop. The user chooses the recipient in the system picker. Core checks the saved route, native session and current reference again before sending the item to the adapter.
+
+An unambiguous device-type reference can use a default that the user already enabled for that type. When a resolved current item is the only established source, Sage binds both the item and destination to the tool arguments before asking the planner to request a review. A separate file or address needs exact user input or evidence from a verified lookup. Explicit file and page references limit which item type Sage can capture.
+
+AirDrop files are copied from an authorized source into private staging and verified against the reviewed byte count and SHA-256. The native adapter rechecks its copy before release. A successful AppKit callback is read back for the same action, grant review and item. Sage records the OS report and leaves the recipient unverified. If the callback is missing or Stop arrives after dispatch, the run remains uncertain and requires checking the recipient before a new attempt.
+
+Sage rejects an identical second transfer within the same task before showing another review.
+
+Normal settlement removes the staged file. An abrupt process exit can leave a private staging copy.
+
+At the 19 November `2ce5d85` checkpoint, Core and the Swift state check passed against simulated system sharing events. The selected 2B model completed one of two exact-link AirDrop trials and an authenticated paired-link trial on this Mac. It asked for information already captured in all three bare-reference trials. The exact-link failure proposed a public fetch, which the fixture withheld approval for. Core passed 774 tests and the separate private-interface check. Strict workspace Clippy and the source-matched signed macOS development package passed. Actual AirDrop and physical iPhone receipt remain unverified.
+
+At `d0ac062`, Sage loads the sharing definition when it has prepared the relevant arguments from the explicit route and saved device or the captured current item. Other definitions remain discoverable. Using the selected 2B model, three bare-reference and two exact-link trials reached the correct review, performed one simulated macOS handoff and recorded its exact callback. A separate paired-link trial verified the receiver's stored bytes over a private connection on this Mac. Core passed 775 tests and the private-interface IPC test. Strict workspace Clippy and the source-matched signed development package passed. The checks ran in the background. The system picker, live Finder or browser capture, and physical iPhone receipt still require acceptance.

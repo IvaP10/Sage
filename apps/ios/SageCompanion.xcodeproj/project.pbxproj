@@ -1,0 +1,173 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        B75000000000000000000001 = {
+            isa = PBXProject;
+            attributes = {
+                LastUpgradeCheck = 1600;
+                TargetAttributes = {
+                    B75000000000000000000002 = {
+                        SystemCapabilities = {
+                            com.apple.DataProtection = {enabled = 1;};
+                        };
+                    };
+                };
+            };
+            buildConfigurationList = B75000000000000000000020;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            hasScannedForEncodings = 0;
+            knownRegions = (en, Base);
+            mainGroup = B75000000000000000000003;
+            productRefGroup = B75000000000000000000004;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (B75000000000000000000002);
+        };
+        B75000000000000000000002 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = B75000000000000000000021;
+            buildPhases = (
+                B75000000000000000000006,
+                B75000000000000000000007,
+                B75000000000000000000008,
+            );
+            buildRules = ();
+            dependencies = ();
+            name = SageCompanion;
+            productName = "Sage Companion";
+            productReference = B75000000000000000000005;
+            productType = "com.apple.product-type.application";
+        };
+        B75000000000000000000003 = {
+            isa = PBXGroup;
+            children = (
+                B75000000000000000000009,
+                B7500000000000000000000A,
+                B75000000000000000000004,
+            );
+            sourceTree = "<group>";
+        };
+        B75000000000000000000004 = {
+            isa = PBXGroup;
+            children = (B75000000000000000000005);
+            name = Products;
+            sourceTree = "<group>";
+        };
+        B75000000000000000000005 = {
+            isa = PBXFileReference;
+            explicitFileType = wrapper.application;
+            includeInIndex = 0;
+            path = "Sage Companion.app";
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        B75000000000000000000006 = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            name = "Build Swift companion's Rust library";
+            outputPaths = ("$(TARGET_TEMP_DIR)/libsage_companion_mobile.a");
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/sh;
+            shellScript = "exec /bin/sh \"$SRCROOT/build-rust.sh\"";
+        };
+        B75000000000000000000007 = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (
+                B75000000000000000000018, B75000000000000000000019,
+                B7500000000000000000001A, B7500000000000000000001B,
+                B7500000000000000000001C, B7500000000000000000001D,
+                B75000000000000000000028,
+            );
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B75000000000000000000008 = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B75000000000000000000009 = {
+            isa = PBXGroup;
+            children = (
+                B75000000000000000000010, B75000000000000000000011,
+                B75000000000000000000012, B75000000000000000000013,
+                B75000000000000000000014, B75000000000000000000015,
+                B75000000000000000000027,
+            );
+            path = Sources;
+            sourceTree = "<group>";
+        };
+        B7500000000000000000000A = {
+            isa = PBXGroup;
+            children = (B75000000000000000000016, B75000000000000000000017);
+            path = Resources;
+            sourceTree = "<group>";
+        };
+        B75000000000000000000010 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SageCompanionApp.swift; sourceTree = "<group>"; };
+        B75000000000000000000011 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionModel.swift; sourceTree = "<group>"; };
+        B75000000000000000000012 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeBridge.swift; sourceTree = "<group>"; };
+        B75000000000000000000013 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateStorage.swift; sourceTree = "<group>"; };
+        B75000000000000000000014 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileSelection.swift; sourceTree = "<group>"; };
+        B75000000000000000000015 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePickers.swift; sourceTree = "<group>"; };
+        B75000000000000000000016 = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+        B75000000000000000000017 = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SageCompanion.entitlements; sourceTree = "<group>"; };
+        B75000000000000000000018 = { isa = PBXBuildFile; fileRef = B75000000000000000000010; };
+        B75000000000000000000019 = { isa = PBXBuildFile; fileRef = B75000000000000000000011; };
+        B7500000000000000000001A = { isa = PBXBuildFile; fileRef = B75000000000000000000012; };
+        B7500000000000000000001B = { isa = PBXBuildFile; fileRef = B75000000000000000000013; };
+        B7500000000000000000001C = { isa = PBXBuildFile; fileRef = B75000000000000000000014; };
+        B7500000000000000000001D = { isa = PBXBuildFile; fileRef = B75000000000000000000015; };
+        B75000000000000000000020 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (B75000000000000000000022, B75000000000000000000023);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        B75000000000000000000021 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (B75000000000000000000024, B75000000000000000000025);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        B75000000000000000000022 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { CLANG_ENABLE_MODULES = YES; SDKROOT = iphoneos; };
+            name = Debug;
+        };
+        B75000000000000000000023 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { CLANG_ENABLE_MODULES = YES; SDKROOT = iphoneos; };
+            name = Release;
+        };
+        B75000000000000000000024 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = B75000000000000000000026;
+            buildSettings = {
+                DEBUG_INFORMATION_FORMAT = dwarf;
+                ONLY_ACTIVE_ARCH = YES;
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+            };
+            name = Debug;
+        };
+        B75000000000000000000025 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = B75000000000000000000026;
+            buildSettings = {
+                DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+                SWIFT_COMPILATION_MODE = wholemodule;
+            };
+            name = Release;
+        };
+        B75000000000000000000026 = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Companion.xcconfig; sourceTree = SOURCE_ROOT; };
+        B75000000000000000000027 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionDiscovery.swift; sourceTree = "<group>"; };
+        B75000000000000000000028 = { isa = PBXBuildFile; fileRef = B75000000000000000000027; };
+    };
+    rootObject = B75000000000000000000001;
+}

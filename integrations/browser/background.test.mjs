@@ -4,9 +4,14 @@ import test from "node:test";
 import vm from "node:vm";
 import { createHash, randomUUID, webcrypto } from "node:crypto";
 
+const moduleSource = (await readFile(new URL("download-watch.js", import.meta.url), "utf8")).replace(/^export /gm, "");
 const source = (await readFile(new URL("background.js", import.meta.url), "utf8"))
-  .replaceAll("export async function", "async function")
-  .replaceAll("export function", "function");
+  .replace(/^import .*from "\.\/download-watch\.js";/m, () => `
+    const { downloadHistoryFeature, downloadTypeFilterFeature, downloadWatchFeature, isDownloadWatchRequest, handleDownloadWatch } = (() => {
+      ${moduleSource}
+      return { downloadHistoryFeature, downloadTypeFilterFeature, downloadWatchFeature, isDownloadWatchRequest, handleDownloadWatch };
+    })();`)
+  .replace(/^export /gm, "");
 
 function pageOperationChrome(event) {
   return {
@@ -19,6 +24,7 @@ function pageOperationChrome(event) {
 test("companion has no host-wide content access and declares URL metadata only for tab readback", async () => {
   const manifest = JSON.parse(await readFile(new URL("manifest.json", import.meta.url), "utf8"));
   assert.deepEqual([...manifest.permissions].sort(), ["activeTab", "alarms", "bookmarks", "nativeMessaging", "scripting", "sessions", "tabs"]);
+  assert.deepEqual(manifest.optional_permissions, ["downloads"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.optional_host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
@@ -97,6 +103,11 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
   let createdWindowCount = 0, tabCreateCalls = 0, invalidCreatedWindow = false, readbackWindowOverride;
   const domOperations = [];
   const textFindQueries = [];
+  const downloadQueries = [];
+  let downloadAccess = false, downloadItems = [], nextDownload, clockAdvance = 0;
+  class BrowserDate extends Date {
+    static now() { return Date.now() + clockAdvance; }
+  }
   let activationAnchor, activationClicks = 0, activationVisible = false;
   let searchDestination = "https://example.com/search?q=rust+tutorials";
   const referencePayloads = [];
@@ -208,6 +219,34 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
     action: { onClicked: event("clicked"), async setBadgeText() {}, async setTitle() {} },
     runtime: { onStartup: event("startup"), onInstalled: event("installed"), connectNative() { return port; } },
     alarms: { onAlarm: event("alarm"), async clear() {}, async create() {} },
+    permissions: {
+      onRemoved: event("permissionRemoved"),
+      async contains(query) {
+        assert.deepEqual(Array.from(query.permissions), ["downloads"]);
+        return downloadAccess;
+      },
+    },
+    downloads: {
+      async search(query) {
+        assert.equal(downloadAccess, true, "a download query requires the opt-in permission");
+        assert.equal(query.limit, query.endedBefore === undefined ? 2 : 25, "download queries are bounded");
+        downloadQueries.push(structuredClone(query));
+        const barrier = nextDownload; nextDownload = undefined; if (barrier) await barrier();
+        const matches = downloadItems.filter(item =>
+          (query.id === undefined || item.id === query.id)
+          && (query.state === undefined || item.state === query.state)
+          && (query.danger === undefined || item.danger === query.danger)
+          && (query.exists === undefined || item.exists === query.exists)
+          && (query.endedAfter === undefined || Date.parse(item.endTime) > Date.parse(query.endedAfter))
+          && (query.endedBefore === undefined || Date.parse(item.endTime) < Date.parse(query.endedBefore))
+          && (query.filenameRegex === undefined || new RegExp(query.filenameRegex, "u").test(item.filename)));
+        if (query.orderBy) {
+          assert.deepEqual(Array.from(query.orderBy), ["-endTime"]);
+          matches.sort((left, right) => Date.parse(right.endTime) - Date.parse(left.endTime));
+        }
+        return matches.slice(0, query.limit).map(item => ({ ...item }));
+      },
+    },
     scripting: { async executeScript(request) {
       const barrier = nextIdentity; nextIdentity = undefined; if (barrier) await barrier();
       if (request.args?.[1] === "reference") {
@@ -297,7 +336,7 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
       return [{ frameId: 0, documentId: document, result: { url: tab.url, origin: new URL(tab.url).origin } }];
     } },
   };
-  vm.runInNewContext(source, { chrome, URL, Date, TextEncoder, performance, setTimeout, clearTimeout });
+  vm.runInNewContext(source, { chrome, URL, Date: BrowserDate, TextEncoder, crypto: webcrypto, performance, setTimeout, clearTimeout });
   if (pair) await listeners.clicked(tab);
   function waitFor(id, operation = "result") {
     return new Promise((resolve, reject) => {
@@ -307,7 +346,7 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
   }
   function start(operation, payload = {}, id = randomUUID()) {
     const response = waitFor(id);
-    listeners.message({ request_id: id, operation, payload, expires_at_unix_ms: Date.now() + 5000 });
+    listeners.message({ request_id: id, operation, payload, expires_at_unix_ms: BrowserDate.now() + 5000 });
     return { id, response };
   }
   function barrier(install) {
@@ -325,6 +364,15 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
     get tabCreateCalls() { return tabCreateCalls; },
     get bookmarkCreations() { return bookmarkCreations; },
     get restoredTabCount() { return restoredTabCount; },
+    downloadQueries,
+    setDownloads(items) { downloadItems = items; },
+    setDownloadAccess(allowed) {
+      const removed = downloadAccess && !allowed;
+      downloadAccess = allowed;
+      if (removed) listeners.permissionRemoved({ permissions: ["downloads"] });
+    },
+    advanceClock(milliseconds) { clockAdvance += milliseconds; },
+    holdDownloadQuery() { return barrier(value => { nextDownload = value; }); },
     invalidateCreatedWindow() { invalidCreatedWindow = true; },
     setReadbackWindow(value) { readbackWindowOverride = value; },
     setCreatedAddress(value) { createdAddressOverride = value; },
@@ -344,7 +392,7 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
     async request(operation, payload = {}) { return start(operation, payload).response; },
     async cancel(id) {
       const response = waitFor(id, "cancel_ack");
-      listeners.message({ request_id: id, operation: "cancel", expires_at_unix_ms: Date.now() + 5000 });
+      listeners.message({ request_id: id, operation: "cancel", expires_at_unix_ms: BrowserDate.now() + 5000 });
       return response;
     },
   };
@@ -360,6 +408,352 @@ function browserOpenGrant(url, id = "browser-open-once") {
     resource: { kind: "browser_origin", origin: url.startsWith("chrome://") ? url : new URL(url).origin },
     operations: url.startsWith("chrome://") ? ["control"] : ["control", "network"] };
 }
+
+function downloadFixture(overrides = {}) {
+  return {
+    id: 13,
+    filename: "/Users/Fixture/Downloads/Notes (review)+[two].txt",
+    startTime: new Date(Date.now() - 60_000).toISOString(),
+    danger: "safe",
+    state: "in_progress",
+    incognito: false,
+    url: "https://example.com/private-token",
+    referrer: "https://example.com/private-page",
+    exists: true,
+    ...overrides,
+  };
+}
+
+function finishedDownload(item, bytes = 314) {
+  return { ...item, state: "complete", endTime: new Date(Date.now() - 500).toISOString(), fileSize: bytes };
+}
+
+async function prepareDownload(b, selector = { kind: "active" }) {
+  return b.request("prepare_download_watch", { selector });
+}
+
+function approvedDownload(anchor, waitSeconds = 5, expiry = Date.now() + 300_000) {
+  const workerSession = randomUUID();
+  const reviewJson = JSON.stringify({
+    browser_session: workerSession,
+    anchor,
+    canonical_path: anchor.path,
+    parent_identity: "13:79",
+    wait_seconds: waitSeconds,
+    prepared_file_sha256: null,
+  });
+  return {
+    action: { type: "watch_browser_download" },
+    review_json: reviewJson,
+    capability: {
+      id: randomUUID(),
+      task_id: randomUUID(),
+      action_id: randomUUID(),
+      action_digest: digest("fixture action"),
+      worker_session: workerSession,
+      policy_version: 2,
+      domain: "browser",
+      expires_at: new Date(expiry).toISOString(),
+      operations: ["observe"],
+      resource: { kind: "browser_download", review_digest: digest(reviewJson) },
+      remaining_uses: 0,
+      revoked: false,
+    },
+  };
+}
+
+function sampleDownload(approval, final = false) {
+  return {
+    lease_id: approval.capability.id,
+    review_digest: approval.capability.resource.review_digest,
+    final_readback: final,
+  };
+}
+
+function approvedHistory(root, from, before) {
+  const { capability } = approvedDownload({ path: root });
+  const scope = JSON.stringify({
+    root, extension: "pdf", from_unix_ms: from, before_unix_ms: before,
+    browser_session: capability.worker_session,
+  });
+  return {
+    action: { type: "read_download_history" },
+    scope_json: scope,
+    capability: { ...capability, domain: "native", operations: ["read", "observe"],
+      resource: { kind: "browser_download", review_digest: digest(scope) } },
+  };
+}
+
+test("approved download history uses exact completion times and returns only scoped public metadata", async () => {
+  const b = await browser({ pair: false });
+  const root = "/Users/Fixture/Scope [x]+";
+  const from = Date.now() - 30_000, before = from + 15_000;
+  const item = { ...finishedDownload(downloadFixture({ filename: root + "/Paper.PDF", incognito: false })),
+    endTime: new Date(from).toISOString() };
+  b.setDownloads([
+    item,
+    { ...item, id: 14, filename: root + "/Too late.pdf", endTime: new Date(before).toISOString() },
+    { ...item, id: 15, filename: root + "/Nested/Item.pdf" },
+    { ...item, id: 16, filename: root + "/Private.pdf", incognito: true },
+    { ...item, id: 17, filename: root + "/Flagged.pdf", danger: "accepted" },
+  ]);
+  const approved = approvedHistory(root, from, before);
+  assert.match((await b.request("execute", approved)).error, /Allow Downloads/);
+  b.setDownloadAccess(true);
+  assert.match((await b.request("execute", { ...approved, scope_json: approved.scope_json.replace("pdf", "txt") })).error, /scope changed/);
+  assert.equal(b.downloadQueries.length, 0);
+  const listed = await b.request("execute", approved);
+  assert.equal(listed.success, true, listed.error);
+  assert.equal(listed.effect_state, "not_dispatched");
+  assert.equal(JSON.stringify(listed.data.records), JSON.stringify([{
+    id: item.id, started_at_unix_ms: Date.parse(item.startTime), path: item.filename,
+    finished_at_unix_ms: from, bytes: item.fileSize,
+  }]));
+  assert.equal(b.downloadQueries[0].endedBefore, new Date(before).toISOString());
+  assert.equal(b.downloadQueries[0].endedAfter, new Date(from - 1).toISOString());
+  const lease = { lease_id: listed.data.lease_id, scope_sha256: approved.capability.resource.review_digest };
+  assert.equal((await b.request("execute", approved)).success, false);
+  assert.deepEqual((await b.request("observe_download_history", lease)).data, listed.data);
+  assert.equal((await b.request("observe_download_history", lease)).success, false);
+  assert.equal(b.downloadQueries.length, 2);
+  assert.equal(b.tabCreateCalls, 0);
+  assert.equal(b.mutations, 0);
+});
+
+test("download history refuses truncated queries and retires permissions during readback", async () => {
+  const b = await browser({ pair: false });
+  b.setDownloadAccess(true);
+  const root = "/Users/Fixture/Downloads";
+  const from = Date.now() - 5000, before = Date.now();
+  const items = Array.from({ length: 25 }, (_, id) => finishedDownload(downloadFixture({
+    id, filename: root + "/Paper " + id + ".pdf", incognito: false,
+  })));
+  b.setDownloads(items);
+  assert.match((await b.request("execute", approvedHistory(root, from, before))).error, /Too many/);
+  b.setDownloads([items[0]]);
+  const approved = approvedHistory(root, from, before);
+  assert.equal((await b.request("execute", approved)).success, true);
+  const held = b.holdDownloadQuery();
+  const pending = b.start("observe_download_history", {
+    lease_id: approved.capability.id, scope_sha256: approved.capability.resource.review_digest,
+  });
+  await held.ready;
+  b.setDownloadAccess(false);
+  held.release();
+  assert.match((await pending.response).error, /download access changed/);
+});
+
+test("an unpaired worker queries downloads only after optional access and returns just the reviewed target", async () => {
+  const b = await browser({ pair: false });
+  const item = downloadFixture();
+  b.setDownloads([item]);
+  assert.equal((await b.request("download_watch_readiness")).data.allowed, false);
+  assert.match((await prepareDownload(b)).error, /Allow Downloads/);
+  assert.equal(b.downloadQueries.length, 0);
+  b.setDownloadAccess(true);
+  assert.equal((await b.request("download_watch_readiness")).data.allowed, true);
+  const prepared = await prepareDownload(b);
+  assert.equal(prepared.success, true, prepared.error);
+  assert.equal(JSON.stringify(prepared.data), JSON.stringify({
+    anchor: { id: item.id, started_at_unix_ms: Date.parse(item.startTime), path: item.filename },
+    sample: { state: "in_progress" },
+  }));
+  assert.deepEqual(b.downloadQueries, [{ state: "in_progress", limit: 2 }]);
+  assert.equal(b.tabCreateCalls, 0);
+  assert.equal(b.mutations, 0);
+  assert.equal(b.referenceReads, 0);
+});
+
+test("download selectors reject ambiguous transfers, preserve literal filenames and sort completion time", async () => {
+  const b = await browser({ pair: false });
+  b.setDownloadAccess(true);
+  const item = downloadFixture();
+  const other = downloadFixture({ id: 14, filename: "/Users/Fixture/Downloads/Another.txt" });
+  b.setDownloads([item, other]);
+  assert.match((await prepareDownload(b)).error, /Several Chrome downloads/);
+  const file = { kind: "file_name", name: "Notes (review)+[two].txt" };
+  const exact = await prepareDownload(b, file);
+  assert.equal(exact.data.anchor.path, item.filename, exact.error);
+  assert.match((await prepareDownload(b, { kind: "file_name", name: "../Notes.txt" })).error, /exact file name/);
+  b.setDownloads([item, { ...item, id: 15, filename: "/Users/Fixture/Desktop/Notes (review)+[two].txt" }]);
+  assert.match((await prepareDownload(b, file)).error, /Several Chrome downloads/);
+  assert.match((await prepareDownload(b, { kind: "file_name", name: "Missing.txt" })).error, /no eligible download/);
+
+  const newer = finishedDownload(item);
+  const older = { ...finishedDownload(other), endTime: new Date(Date.now() - 30_000).toISOString() };
+  const latest = { kind: "latest_completed" };
+  b.setDownloads([older, newer, downloadFixture({ id: 16 })]);
+  assert.equal((await prepareDownload(b, latest)).data.anchor.id, newer.id);
+  b.setDownloads([older, { ...newer, endTime: older.endTime }]);
+  assert.match((await prepareDownload(b, latest)).error, /Several Chrome downloads/);
+});
+
+test("latest matching downloads narrow Chrome's query and never skip the most recent matching record", async () => {
+  const b = await browser({ pair: false });
+  b.setDownloadAccess(true);
+  const root = "/Users/Fixture/Downloads/";
+  const now = Date.now();
+  const item = (id, name, seconds, overrides = {}) => ({ ...finishedDownload(downloadFixture({
+    id, filename: root + name,
+  })), endTime: new Date(now - seconds * 1000).toISOString(), ...overrides });
+  const older = item(20, "Older.pdf", 20);
+  const latest = item(10, "Notes.DOCX", 10);
+  const newer = item(15, "Newer.zip", 5);
+  const hidden = item(25, ".hidden.pdf", 2);
+  const selector = { kind: "latest_matching", extensions: ["pdf", "docx"] };
+  b.setDownloads([older, newer, latest, hidden]);
+  const result = await prepareDownload(b, selector);
+  assert.equal(result.data?.anchor.id, latest.id, result.error);
+  assert.equal(result.data?.sample.finished_at_unix_ms, Date.parse(latest.endTime));
+  assert.equal(Object.hasOwn(result.data, "url"), false);
+  assert.equal(b.downloadQueries.length, 1);
+  assert.equal(b.downloadQueries[0].limit, 2);
+  assert.deepEqual(b.downloadQueries[0].orderBy, ["-endTime"]);
+  assert.ok(!new RegExp(b.downloadQueries[0].filenameRegex).test(newer.filename));
+  b.setDownloads([older, { ...latest, endTime: older.endTime }]);
+  assert.match((await prepareDownload(b, selector)).error, /Several Chrome downloads/);
+  for (const [overrides, error] of [
+    [{ danger: "file" }, /flagged/],
+    [{ exists: false }, /no complete local file/],
+    [{ incognito: true }, /regular Chrome profile/],
+  ]) {
+    b.setDownloads([older, { ...latest, ...overrides }]);
+    assert.match((await prepareDownload(b, selector)).error, error);
+  }
+  const count = b.downloadQueries.length;
+  for (const extensions of [[], ["pdf", "pdf"], ["P+DF"], ["pdf|zip"], [true]]) {
+    assert.match((await prepareDownload(b, { ...selector, extensions })).error, /lowercase/);
+  }
+  assert.equal(b.downloadQueries.length, count);
+});
+
+test("one exact observe grant and two separate completed reads are required for final download readback", async () => {
+  const b = await browser({ pair: false });
+  b.setDownloadAccess(true);
+  const item = downloadFixture();
+  b.setDownloads([item]);
+  const prepared = await prepareDownload(b);
+  const approval = approvedDownload(prepared.data.anchor);
+  const invalid = structuredClone(approval);
+  invalid.capability.operations.push("control");
+  const changedReview = { ...approval, review_json: approval.review_json.replace("13:79", "13:80") };
+  assert.equal((await b.request("execute", invalid)).success, false);
+  assert.equal((await b.request("execute", changedReview)).success, false);
+  assert.equal(b.downloadQueries.length, 1, "invalid approvals cannot query the bound download");
+  assert.equal((await b.request("recheck_download_watch", { anchor: prepared.data.anchor })).data.current, true);
+  const opened = await b.request("execute", approval);
+  assert.equal(opened.success, true, opened.error);
+  assert.equal(opened.data.lease_id, approval.capability.id);
+  assert.equal(opened.effect_state, "not_dispatched");
+  assert.equal((await b.request("execute", approval)).success, false);
+  assert.equal((await b.request("observe_download_watch", sampleDownload(approval, true))).success, false);
+  assert.equal((await b.request("observe_download_watch", sampleDownload(approval))).data.state, "in_progress");
+  const complete = finishedDownload(item);
+  b.setDownloads([complete]);
+  const sample = await b.request("observe_download_watch", sampleDownload(approval));
+  assert.equal(sample.data.state, "complete");
+  assert.equal(sample.data.bytes, complete.fileSize);
+  const beforeFinal = b.downloadQueries.length;
+  const final = await b.request("observe_download_watch", sampleDownload(approval, true));
+  assert.equal(final.success, true, final.error);
+  assert.deepEqual(final.data, sample.data);
+  assert.equal(b.downloadQueries.length, beforeFinal + 1);
+  assert.equal(b.downloadQueries.slice(1).every(query => query.id === item.id), true);
+  assert.equal((await b.request("observe_download_watch", sampleDownload(approval, true))).success, false);
+  assert.equal(b.tabCreateCalls, 0);
+  assert.equal(b.mutations, 0);
+});
+
+test("download leases retire on interruption, a flagged file, changed identity or a missing destination", async () => {
+  const outcomes = [
+    [{ state: "interrupted" }, /interrupted/],
+    [{ danger: "accepted" }, /flagged/],
+    [{ filename: "/Users/Fixture/Downloads/Different.txt" }, /destination changed/],
+    [{ startTime: new Date(Date.now() - 20_000).toISOString() }, /destination changed/],
+    [{ state: "complete", exists: false, endTime: new Date().toISOString(), fileSize: 12 }, /no complete local file/],
+  ];
+  for (const [changes, error] of outcomes) {
+    const b = await browser({ pair: false });
+    b.setDownloadAccess(true);
+    const item = downloadFixture();
+    b.setDownloads([item]);
+    const prepared = await prepareDownload(b);
+    const approval = approvedDownload(prepared.data.anchor);
+    assert.equal((await b.request("execute", approval)).success, true);
+    b.setDownloads([{ ...item, ...changes }]);
+    const observed = await b.request("observe_download_watch", sampleDownload(approval));
+    assert.equal(observed.success, false);
+    assert.match(observed.error, error);
+    b.setDownloads([item]);
+    assert.match((await b.request("observe_download_watch", sampleDownload(approval))).error, /expired or is unavailable/);
+  }
+});
+
+test("final download verification rejects a replaced sample and cannot be replayed", async () => {
+  const b = await browser({ pair: false });
+  b.setDownloadAccess(true);
+  const item = finishedDownload(downloadFixture());
+  b.setDownloads([item]);
+  const prepared = await prepareDownload(b, { kind: "latest_completed" });
+  const approval = approvedDownload(prepared.data.anchor);
+  assert.equal((await b.request("execute", approval)).success, true);
+  assert.equal((await b.request("observe_download_watch", sampleDownload(approval))).success, true);
+  b.setDownloads([{ ...item, fileSize: item.fileSize + 1 }]);
+  const final = await b.request("observe_download_watch", sampleDownload(approval, true));
+  assert.match(final.error, /changed during verification/);
+  b.setDownloads([item]);
+  assert.equal((await b.request("observe_download_watch", sampleDownload(approval, true))).success, false);
+});
+
+test("expired download grants and leases cannot admit new samples", async () => {
+  const b = await browser({ pair: false });
+  b.setDownloadAccess(true);
+  b.setDownloads([downloadFixture()]);
+  const prepared = await prepareDownload(b);
+  const expired = approvedDownload(prepared.data.anchor, 1, Date.now() - 1000);
+  assert.equal((await b.request("execute", expired)).success, false);
+  assert.equal(b.downloadQueries.length, 1);
+  const expiring = approvedDownload(prepared.data.anchor, 1, Date.now() + 3000);
+  const held = b.holdDownloadQuery();
+  const starting = b.start("execute", expiring);
+  await held.ready;
+  b.advanceClock(3500);
+  held.release();
+  assert.match((await starting.response).error, /grant expired/);
+  const approval = approvedDownload(prepared.data.anchor, 1);
+  assert.equal((await b.request("execute", approval)).success, true);
+  b.advanceClock(10_000);
+  const before = b.downloadQueries.length;
+  assert.match((await b.request("observe_download_watch", sampleDownload(approval))).error, /expired/);
+  assert.equal(b.downloadQueries.length, before);
+});
+
+test("Stop and Chrome permission removal settle in-flight download reads without releasing a sample", async () => {
+  for (const revoked of [false, true]) {
+    const b = await browser({ pair: false });
+    b.setDownloadAccess(true);
+    const item = downloadFixture();
+    b.setDownloads([item]);
+    const prepared = await prepareDownload(b);
+    const approval = approvedDownload(prepared.data.anchor);
+    assert.equal((await b.request("execute", approval)).success, true);
+    b.setDownloads([finishedDownload(item)]);
+    const held = b.holdDownloadQuery();
+    const pending = b.start("observe_download_watch", sampleDownload(approval));
+    await held.ready;
+    if (revoked) {
+      b.setDownloadAccess(false);
+      b.setDownloadAccess(true);
+    } else {
+      assert.equal((await b.cancel(pending.id)).operation, "cancel_ack");
+    }
+    held.release();
+    const result = await pending.response;
+    assert.equal(result.success, false);
+    assert.match(result.error, revoked ? /download access changed/ : /cancelled/);
+    assert.equal((await b.request("observe_download_watch", sampleDownload(approval))).success, false);
+  }
+});
 
 test("approved new-tab open creates once and verifies the exact Chrome tab without reading an existing page", async () => {
   const b = await browser({ pair: false });

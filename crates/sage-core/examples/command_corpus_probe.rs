@@ -160,7 +160,7 @@ async fn main() -> Result<()> {
                         UntrustedContext {source:"authorized_file_roots".into(),content:r#"{"roots":[],"unavailable":true,"reason":"No current task scope"}"#.into()},
                         UntrustedContext {source:"personalization_hints".into(),content:r#"{"interaction_mode":"assist"}"#.into()},
                     ],
-                }, results:Vec::new(), previous_calls:Vec::new(), destination:None,
+                }, results:Vec::new(), previous_calls:Vec::new(), user_clarifications:Vec::new(), destination:None,
             };
             loop {
                 let selected = if use_fallback {
@@ -255,6 +255,12 @@ async fn main() -> Result<()> {
                             native_toggle: true,
                             browser_tab_opening: true,
                             native_inspection: true,
+                            conversation_navigation: true,
+                            local_item_opening: true,
+                            pdf_navigation: true,
+                            image_pdf: true,
+                            pdf_tables: true,
+                            browser_download_watch: true,
                             browser_dom: true,
                         };
                         for node in &graph.nodes {

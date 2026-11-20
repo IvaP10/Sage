@@ -13,12 +13,14 @@ use std::{
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
     time::timeout,
 };
 
 use crate::{
-    DeviceIdentity, PairingAcknowledgement, PairingConfirmation, PairingOutcome, PairingQr,
-    PairingResponse, PeerError, PeerResult, PendingInitiator, PublicPeerIdentity,
+    DeviceIdentity, DirectPairingQr, PairingAcknowledgement, PairingConfirmation, PairingOutcome,
+    PairingQr, PairingResponse, PeerError, PeerId, PeerResult, PeerSecureChannel, PendingInitiator,
+    PublicPeerIdentity,
 };
 
 const LENGTH_BYTES: usize = 2;
@@ -59,6 +61,26 @@ pub struct PairedPeerStream<S> {
 impl<S> PairedPeerStream<S> {
     pub fn into_parts(self) -> (PairingOutcome, S) {
         (self.outcome, self.stream)
+    }
+}
+
+/// An exact authenticated peer connection holding traffic keys only.
+/// The application protocol applies its own authorization after this step.
+pub struct AuthenticatedPeerStream<S> {
+    pub local: PeerId,
+    pub peer: PublicPeerIdentity,
+    pub channel: PeerSecureChannel,
+    pub stream: S,
+}
+
+impl<S> From<PairedPeerStream<S>> for AuthenticatedPeerStream<S> {
+    fn from(paired: PairedPeerStream<S>) -> Self {
+        Self {
+            local: paired.outcome.local_peer_id,
+            peer: paired.outcome.trusted_peer,
+            channel: paired.outcome.channel,
+            stream: paired.stream,
+        }
     }
 }
 
@@ -176,6 +198,45 @@ where
     Ok(PairedPeerStream { outcome, stream })
 }
 
+/// Follow only the signed endpoint and only after the local user confirms
+/// the exact inviter. Used by companion clients that do not run discovery.
+pub async fn connect_direct_as_responder<F, Fut, G, FutG>(
+    invitation: DirectPairingQr,
+    identity: &DeviceIdentity,
+    io_timeout: Duration,
+    confirm_inviter: F,
+    confirm_code: G,
+) -> PairingTransportResult<PairedPeerStream<TcpStream>>
+where
+    F: FnOnce(PublicPeerIdentity) -> Fut,
+    Fut: Future<Output = bool>,
+    G: FnOnce(PublicPeerIdentity, String) -> FutG,
+    FutG: Future<Output = bool>,
+{
+    validate_timeout(io_timeout)?;
+    let address = invitation.address();
+    let qr = invitation.into_qr();
+    let inviter = qr.verified_inviter(unix_time_seconds()?)?;
+    if inviter.peer_id() == identity.peer_id() || !confirm_inviter(inviter).await {
+        return Err(PairingTransportError::Rejected);
+    }
+    // A code can expire while the user reviews the invitation. Do not dial it
+    // after expiry, and let the pairing transcript check the lifetime again.
+    qr.verified_inviter(unix_time_seconds()?)?;
+    let stream = timeout(io_timeout, TcpStream::connect(address))
+        .await
+        .map_err(|_| PairingTransportError::TimedOut)??;
+    pair_as_responder(
+        stream,
+        qr,
+        identity,
+        io_timeout,
+        |observed| std::future::ready(observed == inviter),
+        confirm_code,
+    )
+    .await
+}
+
 /// Decode the fixed, non-secret TCP selector sent before the pairing frames.
 /// It lets a listener route a connection to the exact pending QR invitation;
 /// it establishes no identity or authority by itself.
@@ -216,7 +277,7 @@ async fn receive_pairing_selector<S: AsyncRead + Unpin>(
     pairing_id_from_selector(&selector).map_err(PairingTransportError::Peer)
 }
 
-fn validate_timeout(duration: Duration) -> PairingTransportResult<()> {
+pub(crate) fn validate_timeout(duration: Duration) -> PairingTransportResult<()> {
     if !(MIN_PAIRING_IO_TIMEOUT..=MAX_PAIRING_IO_TIMEOUT).contains(&duration) {
         return Err(PairingTransportError::InvalidTimeout);
     }
@@ -266,7 +327,7 @@ async fn receive_frame<S: AsyncRead + Unpin>(
     Ok(frame)
 }
 
-fn unix_time_seconds() -> PeerResult<u64> {
+pub(crate) fn unix_time_seconds() -> PeerResult<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| PeerError::DiscoveryClock)?

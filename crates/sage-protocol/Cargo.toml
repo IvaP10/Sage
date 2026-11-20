@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 prost.workspace = true
+serde.workspace = true
 zeroize.workspace = true
 
 [build-dependencies]

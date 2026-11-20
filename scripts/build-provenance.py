@@ -10,11 +10,15 @@ import subprocess
 
 def runtime_sources(root):
     files = {root / "Cargo.toml", root / "Cargo.lock", root / "apps/macos/Package.swift"}
-    for directory in ["crates", "proto", "apps/macos/Sources", "integrations/browser", "assets"]:
+    for directory in ["crates", "proto", "apps/macos/Sources", "apps/ios/Bridge", "apps/ios/Sources",
+                      "apps/ios/Resources", "apps/ios/SageCompanion.xcodeproj", "integrations/browser", "assets"]:
         files.update(path for path in (root / directory).rglob("*") if path.is_file())
     files.update(path for path in (root / "apps/macos").glob("*") if path.suffix in [".plist", ".entitlements"])
+    files.update(root / "apps" / "ios" / name for name in ["build-rust.sh", "Companion.xcconfig"])
     files.update(root / "scripts" / name for name in ["package-macos.sh", "check-macos-signing.sh", "with-build-cache.sh", "install-browser-host.py", "build-provenance.py"])
-    return sorted(path for path in files if path.is_file() and "__pycache__" not in path.parts)
+    return sorted(path for path in files if path.is_file()
+                  and not {"__pycache__", "xcuserdata"}.intersection(path.parts)
+                  and path.name != ".DS_Store")
 
 
 def fingerprint(root):

@@ -207,7 +207,7 @@ pub(crate) fn validate(action: &Action) -> CoreResult<()> {
     }
 }
 
-fn read_state(db: &rusqlite::Connection, id: Uuid) -> CoreResult<ConversationState> {
+pub(crate) fn read_state(db: &rusqlite::Connection, id: Uuid) -> CoreResult<ConversationState> {
     db.query_row(
         "SELECT id,title,pinned,archived FROM conversations WHERE id=?1",
         params![id.to_string()],

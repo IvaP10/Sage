@@ -25,10 +25,26 @@ pub use outgoing::{OutgoingTransfer, VerifiedDelivery};
 pub use protocol::{
     AcceptedTransfer, AuthenticatedPacket, Capabilities, ContentKind, MAX_CHUNK_BYTES,
     MAX_FILE_BYTES, MAX_LINK_BYTES, MAX_OFFER_SECONDS, Packet, Rejection, TransferId,
-    TransferOffer, TransferReceipt,
+    TransferOffer, TransferReceipt, validate_https_link,
 };
-pub use session::{SessionEvent, SessionHandle, SessionPhase, SharedInbox, spawn_session};
+pub use session::{
+    ReviewedContent, ReviewedSend, SessionEvent, SessionHandle, SessionPhase, ShareSource,
+    SharedInbox, spawn_session,
+};
 pub use transport::{receive_packet, send_packet, send_packet_with_control};
+
+pub const BONJOUR_SERVICE_TYPE: &str = "_sage-companion._tcp";
+
+/// A discoverable name for a listener. The complete peer trust record is
+/// checked by the reconnect handshake, regardless of any advertised name.
+pub fn companion_service_name(peer: sage_peer::PeerId) -> String {
+    use std::fmt::Write;
+    let mut name = String::from("sage-");
+    for byte in &peer.as_bytes()[..16] {
+        write!(name, "{byte:02x}").expect("formatting a string cannot fail");
+    }
+    name
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompanionError {
@@ -60,6 +76,10 @@ pub enum CompanionError {
     ContentMismatch,
     #[error("companion transfer was cancelled")]
     Cancelled,
+    #[error("receiver ended the companion transfer ({0:?})")]
+    Rejected(Rejection),
+    #[error("companion transfer ended before the receiver confirmed whether it stored the item")]
+    UncertainDelivery,
     #[error("companion stream closed before the transfer completed")]
     UnexpectedEof,
     #[error(transparent)]

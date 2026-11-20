@@ -18,6 +18,7 @@ calamine.workspace = true
 getrandom.workspace = true
 libc.workspace = true
 sage-host-memory = { path = "../sage-host-memory" }
+sage-protocol = { path = "../sage-protocol" }
 pdf-extract.workspace = true
 quick-xml.workspace = true
 serde.workspace = true

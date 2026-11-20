@@ -1,13 +1,14 @@
 //! Durable user decisions. A response commits before a waiting executor receives
 //! it; a restart invalidates outstanding authority and retains the record.
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::contracts::ApprovalRecord;
-use crate::domain::{Task, TaskStatus};
+use crate::contracts::{ApprovalRecord, Verdict};
+use crate::domain::{Action, ActionStatus, Task, TaskStatus};
 use crate::events::{CoreEvent, CoreEventKind};
+use crate::model::UserClarification;
 use crate::storage::{LocalStore, write_event, write_task};
 use crate::{CoreError, CoreResult};
 
@@ -109,7 +110,112 @@ impl DecisionResolution {
     }
 }
 
+pub(crate) fn question_key(question: &str) -> String {
+    question
+        .trim()
+        .trim_end_matches(['?', '!', '.', ':'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 impl LocalStore {
+    pub(crate) fn approved_proposal(&self, proposal: &crate::domain::ActionProposal) -> CoreResult<bool> {
+        let digest = crate::policy::approval_digest(proposal)?;
+        self.with_connection(|db| {
+            let approved = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM decisions
+                  WHERE task_id=?1 AND action_id=?2 AND state='approved'
+                    AND resolved_at < expires_at
+                    AND json_extract(payload_json,'$.digest')=?3
+                    AND json_extract(payload_json,'$.kind')='approval'
+                    AND NOT EXISTS(SELECT 1 FROM retired_task_data WHERE task_id=?1))",
+                params![proposal.task_id.to_string(), proposal.id.to_string(), digest],
+                |row| row.get(0),
+            )?;
+            Ok(approved)
+        })
+    }
+
+    /// Only an exact, resolved native decision can supply user input. Text
+    /// returned by other tools, copied history and unsettled questions stay
+    /// ordinary evidence even if they resemble an answer.
+    pub(crate) fn user_clarifications(&self, task: &Task) -> CoreResult<Vec<UserClarification>> {
+        let candidates = task
+            .tool_results
+            .iter()
+            .filter_map(|result| {
+                if result.tool != "ask_user"
+                    || result.verdict != Verdict::Confirmed
+                    || result.label.scope_id != task.id
+                    || !task.action_is_current(result.action_id)
+                    || result.output["user_answered"] != true
+                {
+                    return None;
+                }
+                let action = task.actions.get(&result.action_id)?;
+                if action.status != ActionStatus::Succeeded
+                    || action.proposal.id != result.action_id
+                    || action.proposal.task_id != task.id
+                {
+                    return None;
+                }
+                let Action::AskUser { question } = &action.proposal.action else {
+                    return None;
+                };
+                Some((
+                    result.action_id,
+                    question,
+                    result.output["answer"].as_str()?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_connection(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT payload_json,resolution_json FROM decisions
+                 WHERE task_id=?1 AND action_id=?2 AND state='answered'
+                   AND NOT EXISTS(SELECT 1 FROM retired_task_data WHERE task_id=?1)
+                 ORDER BY resolved_at DESC,id DESC LIMIT 1",
+            )?;
+            let mut clarifications = Vec::new();
+            let mut included = std::collections::BTreeSet::new();
+            for (action_id, question, answer) in candidates {
+                let row = query
+                    .query_row(params![task.id.to_string(), action_id.to_string()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()?;
+                let Some((record, resolution)) = row else {
+                    continue;
+                };
+                let DecisionRecord::Question(record) = serde_json::from_str(&record)? else {
+                    continue;
+                };
+                let DecisionResolution::Answered(resolution) = serde_json::from_str(&resolution)?
+                else {
+                    continue;
+                };
+                if record.task_id == task.id
+                    && record.action_id == action_id
+                    && record.question == *question
+                    && resolution == answer
+                    && included.insert(action_id)
+                {
+                    clarifications.push(UserClarification {
+                        action_id,
+                        question: question.clone(),
+                        answer: resolution,
+                    });
+                }
+            }
+            Ok(clarifications)
+        })
+    }
+
     pub(crate) fn open_decision(
         &self,
         task: &mut Task,

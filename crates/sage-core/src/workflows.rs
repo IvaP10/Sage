@@ -259,6 +259,10 @@ pub struct Schedule {
     pub request: String,
     pub conversation_id: Uuid,
     pub workflow_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_plan: Option<crate::intent::CompiledIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) organization_scope: Option<crate::folder_organization::ScheduleScope>,
     pub trigger: Trigger,
     pub enabled: bool,
     pub next_run_at: DateTime<Utc>,
@@ -546,6 +550,10 @@ impl LocalStore {
             goal: task.goal.clone().unwrap_or_else(|| name.clone()),
             nodes: task
                 .current_actions()
+                .filter(|(_, state)| {
+                    !crate::folder_organization::is_member(&state.proposal)
+                        && !crate::folder_organization::is_same_run_preview_application(&state.proposal)
+                })
                 .map(|(id, state)| ActionNode {
                     proposal: state.proposal.clone(),
                     depends_on: task.dependencies.get(id).cloned().unwrap_or_default(),
@@ -554,6 +562,30 @@ impl LocalStore {
         };
         for node in &mut graph.nodes {
             crate::plan_bindings::clear_materialized_content(&mut node.proposal)?;
+            crate::folder_organization::clear_preparation(&mut node.proposal);
+            node.proposal.metadata.remove(crate::document_set::MEMBER);
+            if node.proposal.metadata.remove(crate::directory_relocation::REVIEW).is_some() {
+                node.proposal.metadata.remove(crate::local_item_open::REVIEW);
+                node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
+            }
+            if matches!(node.proposal.action, crate::domain::Action::WatchBrowserDownload { .. }) {
+                node.proposal.metadata.remove(crate::browser_download::REVIEW);
+                node.proposal.target_resource = crate::resources::target_resource(&node.proposal.action);
+                node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
+            }
+            if matches!(node.proposal.action, crate::domain::Action::ShowPdfMatch { .. }) {
+                node.proposal.metadata.remove(crate::pdf_navigation::REVIEW);
+                node.proposal.target_resource = crate::resources::target_resource(&node.proposal.action);
+                node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
+            }
+            if matches!(node.proposal.action, crate::domain::Action::ComposeImagePdf { .. }) {
+                node.proposal.metadata.remove(crate::image_pdf::REVIEW);
+                node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
+            }
+            if matches!(node.proposal.action, crate::domain::Action::ExportPdfTables { .. }) {
+                node.proposal.metadata.remove(crate::pdf_tables::REVIEW);
+                node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
+            }
         }
         // Reject secrets in action payloads too; a skill is persistent reusable data.
         let serialized = serde_json::to_string(&graph)?;
@@ -1216,6 +1248,8 @@ mod v2_tests {
             request: "Review a document".into(),
             conversation_id: Uuid::new_v4(),
             workflow_id: None,
+            file_plan: None,
+            organization_scope: None,
             trigger: Trigger::Interval { seconds: 60 },
             enabled: true,
             next_run_at: Utc::now() - Duration::seconds(1),

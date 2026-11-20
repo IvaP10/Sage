@@ -10,6 +10,8 @@ pub(crate) const MAX_TURN_BYTES: usize = 256 * 1024;
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_READ_BATCH: usize = 8;
 pub(crate) const MAX_PLAN_ACTIONS: usize = 32;
+pub(crate) const QUESTION_TURN_REQUIRED: &str =
+    "Ask one question in its own turn and wait for the reply before proposing other actions.";
 pub(crate) const INDEPENDENT_READ_TOOLS: &[&str] =
     sage_inference_protocol::QWEN35_INDEPENDENT_READ_TOOL_KINDS;
 
@@ -124,11 +126,21 @@ pub(crate) fn previous_tool_calls(task: &crate::domain::Task) -> CoreResult<Vec<
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserClarification {
+    pub action_id: Uuid,
+    pub question: String,
+    pub answer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnContext {
     pub planning: PlanningContext,
     pub results: Vec<crate::contracts::ToolResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_calls: Vec<PreviousToolCall>,
+    /// Exact answers correlated by Core with durable authenticated decisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_clarifications: Vec<UserClarification>,
     pub destination: Option<String>,
 }
 
@@ -540,7 +552,15 @@ pub fn is_safe_action_deferral(answer: &str) -> bool {
 /// Reject browser operations that do not match the surface and operation the
 /// user requested before a plan reaches preparation or execution.
 pub fn guard_browser_plan(request: &str, turn: ModelTurn) -> ModelTurn {
-    let turn = guard_named_application_plan(request, turn);
+    guard_browser_plan_with_resolution(request, turn, false)
+}
+
+pub(crate) fn guard_browser_plan_with_resolution(
+    request: &str,
+    turn: ModelTurn,
+    literal_application_target_absent: bool,
+) -> ModelTurn {
+    let turn = guard_named_application_plan_with_resolution(request, turn, literal_application_target_absent);
     let ModelTurn::Actions(graph) = turn else {
         return turn;
     };
@@ -559,7 +579,21 @@ pub fn guard_browser_plan(request: &str, turn: ModelTurn) -> ModelTurn {
 /// another operation or target just because its schema is
 /// valid. This also protects model-only probes and non-HTTP providers.
 pub fn guard_named_application_plan(request: &str, turn: ModelTurn) -> ModelTurn {
+    guard_named_application_plan_with_resolution(request, turn, false)
+}
+
+pub(crate) fn guard_named_application_plan_with_resolution(
+    request: &str,
+    turn: ModelTurn,
+    literal_application_target_absent: bool,
+) -> ModelTurn {
     use crate::domain::Action;
+    // Set only by Core after a native name lookup. Text from the user, tools or
+    // the model cannot declare an installed-app request to be a different kind
+    // of object. Model-only probes without native evidence retain the guard.
+    if literal_application_target_absent {
+        return turn;
+    }
     let ModelTurn::Actions(graph) = &turn else {
         return turn;
     };
@@ -964,6 +998,9 @@ fn validate_draft_shape(draft: &DraftPlan) -> CoreResult<()> {
             "Expected one answer or a bounded action plan with an empty answer".into(),
         ));
     }
+    if draft.actions.len() > 1 && draft.actions.iter().any(|action| action.kind == "ask_user") {
+        return Err(CoreError::Model(QUESTION_TURN_REQUIRED.into()));
+    }
     let explicit = draft
         .actions
         .iter()
@@ -1043,6 +1080,14 @@ fn draft_to_graph_with_ids(
             &depends_on,
         )?;
         let action = action_from_draft(draft_action.kind, draft_action.payload)?;
+        if let crate::domain::Action::SearchFiles { query, filter, max_results, .. } = &action
+            && let Some(issue) = crate::execution::search::argument_issue(query, filter.as_ref(), *max_results)
+        {
+            return Err(CoreError::ModelArguments(crate::model_arguments::ArgumentFeedback {
+                tool: action_kind,
+                issues: vec![issue],
+            }));
+        }
         crate::features::validate_enabled(&action).map_err(|error| {
             CoreError::Model(format!(
                 "Model action `{action_kind}` failed Sage feature validation: {error}"
