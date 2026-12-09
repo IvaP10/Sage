@@ -3,6 +3,9 @@ import CryptoKit
 import Darwin
 import Foundation
 import PDFKit
+#if !SAGE_OCR_STANDALONE
+import SageDocumentOCR
+#endif
 
 enum PDFNavigationError: LocalizedError {
     case invalidReview, changed, unavailable, invalidPDF, encrypted, noText, noMatch, limit, notVisible
@@ -31,16 +34,29 @@ struct PDFNavigationReview: Decodable, Sendable {
     let occurrence: Int
     let nativeSession: String
     let semantic: Bool?
+    let searchScans: Bool?
 
     enum CodingKeys: String, CodingKey {
         case path, stamp, query, occurrence, semantic, nativeSession = "native_session"
+        case searchScans = "search_scans"
+    }
+
+    init(path: String, stamp: LocalItemStamp, query: String, occurrence: Int,
+         nativeSession: String, semantic: Bool?, searchScans: Bool? = nil) {
+        self.path = path
+        self.stamp = stamp
+        self.query = query
+        self.occurrence = occurrence
+        self.nativeSession = nativeSession
+        self.semantic = semantic
+        self.searchScans = searchScans
     }
 
     static func authorize(
         _ request: Sage_Ipc_V2_AdapterRequest,
         payload: [String: Any],
         now: Int64
-    ) throws -> (review: Self, digest: String, passage: PDFNavigationPassage?) {
+    ) throws -> (review: Self, digest: String, passage: PDFNavigationPassage?, location: PDFLocatedMatch?) {
         let grant = request.grant
         guard request.operation == "execute", request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
               request.expiresAtUnixMs > now, grant.expiresAtUnixMs > now,
@@ -68,8 +84,17 @@ struct PDFNavigationReview: Decodable, Sendable {
         } else {
             passage = nil
         }
+        let location: PDFLocatedMatch?
+        if review.searchScans == true {
+            reviewKeys.insert("search_scans")
+            payloadKeys.insert("located_match")
+            location = try PDFLocatedMatch.decode(payload["located_match"])
+        } else {
+            location = nil
+        }
         guard Set(object.keys) == reviewKeys, Set(payload.keys) == payloadKeys else { throw PDFNavigationError.invalidReview }
-        return (review, approved, passage)
+        try review.validateTarget(passage: passage, location: location)
+        return (review, approved, passage, location)
     }
 
     static func validID(_ value: String) -> Bool {
@@ -83,9 +108,24 @@ struct PDFNavigationReview: Decodable, Sendable {
               let bytes = stamp.file?.bytes, bytes > 0, bytes <= UInt64(Self.maximumBytes),
               !query.isEmpty, query.utf8.count <= 256, (1...100).contains(occurrence),
               semantic == nil || (semantic == true && occurrence == 1 && bytes <= 16 * 1024 * 1024),
+              searchScans == nil || searchScans == true,
               query.trimmingCharacters(in: .whitespacesAndNewlines) == query,
               !query.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               Self.validID(nativeSession) else { throw PDFNavigationError.invalidReview }
+    }
+
+    func validateTarget(passage: PDFNavigationPassage?, location: PDFLocatedMatch?) throws {
+        guard (semantic == true) == (passage != nil), (searchScans == true) == (location != nil) else {
+            throw PDFNavigationError.invalidReview
+        }
+        if let location {
+            guard location.isValid, location.occurrenceOnPage <= occurrence else { throw PDFNavigationError.invalidReview }
+            if let passage {
+                guard location.page == passage.passage.page, location.sourceSHA256 == passage.sourceSHA256 else {
+                    throw PDFNavigationError.invalidReview
+                }
+            }
+        }
     }
 
     func verifyCurrentFile() throws {
@@ -167,6 +207,19 @@ struct PDFNavigationReview: Decodable, Sendable {
     }
 }
 
+extension PDFLocatedMatch {
+    static func decode(_ value: Any?) throws -> Self {
+        guard let object = value as? [String: Any],
+              Set(object.keys) == ["page", "occurrence_on_page", "source_sha256", "regions"],
+              let regions = object["regions"] as? [[String: Any]],
+              regions.count <= 16,
+              regions.allSatisfy({ Set($0.keys) == ["left", "top", "right", "bottom"] }),
+              let result = try? JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: object)),
+              result.isValid else { throw PDFNavigationError.invalidReview }
+        return result
+    }
+}
+
 struct PDFNavigationPassage: Decodable, Sendable {
     struct Passage: Decodable, Sendable {
         let page: Int
@@ -197,38 +250,61 @@ struct PDFNavigationPassage: Decodable, Sendable {
 // UI owns them exclusively. The worker never publishes the document mid-search.
 struct PDFNavigationMatch: @unchecked Sendable {
     static let maximumPages = 1_000
-    private static let maximumPageCharacters = 256 * 1024
-    private static let maximumDocumentCharacters = 4 * 1024 * 1024
-    private static let searchOptions: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-    private static let locale = Locale(identifier: "en_US_POSIX")
+
+    enum Highlight {
+        case text(PDFSelection)
+        case scan(PDFLocatedMatch)
+    }
 
     let document: PDFDocument
     let page: PDFPage
-    let selection: PDFSelection
+    let highlight: Highlight
     let receipt: PDFNavigationSelection
 
-    static func search(review: PDFNavigationReview, passage: PDFNavigationPassage? = nil, deadline: Int64) throws -> Self {
-        guard (review.semantic == true) == (passage != nil) else { throw PDFNavigationError.invalidReview }
+    var selection: PDFSelection? {
+        if case .text(let selection) = highlight { return selection }
+        return nil
+    }
+
+    static func search(
+        review: PDFNavigationReview, passage: PDFNavigationPassage? = nil,
+        location: PDFLocatedMatch? = nil, deadline: Int64
+    ) throws -> Self {
+        try review.validateTarget(passage: passage, location: location)
         let bytes = try review.snapshot(deadline: deadline)
-        if let passage {
+        if let expected = location?.sourceSHA256 ?? passage?.sourceSHA256 {
             let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            guard digest == passage.sourceSHA256 else { throw PDFNavigationError.changed }
+            guard digest == expected else { throw PDFNavigationError.changed }
         }
         guard bytes.starts(with: Data("%PDF-".utf8)), let document = PDFDocument(data: bytes) else {
             throw PDFNavigationError.invalidPDF
         }
         guard !document.isEncrypted, !document.isLocked else { throw PDFNavigationError.encrypted }
         guard (1...maximumPages).contains(document.pageCount) else { throw PDFNavigationError.limit }
+
+        if let location, !location.regions.isEmpty {
+            guard location.page <= document.pageCount, let page = document.page(at: location.page - 1),
+                  page.numberOfCharacters <= PDFTextMatcher.maximumPageCharacters,
+                  page.string?.contains(where: { !$0.isWhitespace }) != true,
+                  let ref = page.pageRef, PDFCropTransform(ref) != nil else {
+                throw PDFNavigationError.invalidPDF
+            }
+            try review.verifyCurrentFile()
+            try PDFNavigationReview.requireTime(deadline)
+            let receipt = PDFNavigationSelection(page: location.page, sha256: location.highlightDigest(observed: location.regions))
+            return Self(document: document, page: page, highlight: .scan(location), receipt: receipt)
+        }
+
         let phrase = passage?.passage.text ?? review.query
-        let tokens = phrase.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard let first = tokens.first else { throw PDFNavigationError.invalidReview }
+        guard let matcher = PDFTextMatcher(phrase: phrase) else { throw PDFNavigationError.invalidReview }
         let pages: Range<Int>
-        if let page = passage?.passage.page {
+        if let page = location?.page ?? passage?.passage.page {
             guard (1...document.pageCount).contains(page) else { throw PDFNavigationError.noMatch }
             pages = (page - 1)..<page
         } else {
             pages = 0..<document.pageCount
         }
+        let occurrence = location?.occurrenceOnPage ?? review.occurrence
         var matches = 0
         var searchable = false
         var totalCharacters = 0
@@ -236,61 +312,78 @@ struct PDFNavigationMatch: @unchecked Sendable {
             try PDFNavigationReview.requireTime(deadline)
             guard let page = document.page(at: index) else { throw PDFNavigationError.invalidPDF }
             let pageCharacters = page.numberOfCharacters
-            guard pageCharacters <= maximumPageCharacters else { throw PDFNavigationError.limit }
+            guard pageCharacters <= PDFTextMatcher.maximumPageCharacters else { throw PDFNavigationError.limit }
             guard let pageText = page.string, pageText.contains(where: { !$0.isWhitespace }) else { continue }
             let text = pageText as NSString
             totalCharacters += text.length
-            guard text.length <= maximumPageCharacters, totalCharacters <= maximumDocumentCharacters else {
-                throw PDFNavigationError.limit
-            }
+            guard text.length <= PDFTextMatcher.maximumPageCharacters,
+                  totalCharacters <= PDFTextMatcher.maximumDocumentCharacters else { throw PDFNavigationError.limit }
             searchable = true
             var cursor = 0
-            while cursor < text.length {
+            while let range = matcher.nextMatch(in: text, cursor: &cursor) {
                 try PDFNavigationReview.requireTime(deadline)
-                let firstRange = text.range(of: first, options: searchOptions,
-                                            range: NSRange(location: cursor, length: text.length - cursor), locale: locale)
-                guard firstRange.location != NSNotFound, firstRange.length > 0 else { break }
-                cursor = NSMaxRange(firstRange)
-                guard let range = phraseRange(in: text, beginning: firstRange, remaining: tokens.dropFirst()) else { continue }
-                cursor = NSMaxRange(range)
                 matches += 1
-                if matches == review.occurrence {
+                if matches == occurrence {
                     guard NSMaxRange(range) <= pageCharacters,
                           let selection = page.selection(for: range),
                           let receipt = PDFNavigationSelection.read(document: document, page: page, selection: selection),
                           receipt.page == index + 1,
-                          let selected = selection.string,
-                          normalized(selected).compare(normalized(phrase), options: searchOptions, locale: locale) == .orderedSame else {
+                          let selected = selection.string, matcher.matches(selected) else {
                         throw PDFNavigationError.invalidPDF
                     }
                     try review.verifyCurrentFile()
                     try PDFNavigationReview.requireTime(deadline)
-                    return Self(document: document, page: page, selection: selection, receipt: receipt)
+                    return Self(document: document, page: page, highlight: .text(selection), receipt: receipt)
                 }
             }
         }
         throw searchable ? PDFNavigationError.noMatch : PDFNavigationError.noText
     }
+}
 
-    private static func normalized(_ text: String) -> String {
-        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+/// The viewer owns these transient annotations. Their readback uses the actual
+/// page and bounds after insertion, including the displayed crop and rotation.
+struct PDFNavigationScanHighlight {
+    let location: PDFLocatedMatch
+    let annotations: [PDFAnnotation]
+    let color: NSColor
+
+    static func install(_ location: PDFLocatedMatch, on page: PDFPage, color: NSColor) throws -> Self {
+        guard location.isValid, !location.regions.isEmpty, let reference = page.pageRef,
+              let transform = PDFCropTransform(reference) else { throw PDFNavigationError.invalidPDF }
+        let annotations = try location.regions.map { region in
+            let bounds = transform.pageBounds(of: region)
+            guard transform.region(of: bounds) == region else { throw PDFNavigationError.invalidPDF }
+            let mark = PDFAnnotation(bounds: bounds, forType: .square, withProperties: nil)
+            let border = PDFBorder()
+            border.lineWidth = 0
+            mark.border = border
+            mark.color = .clear
+            mark.interiorColor = color
+            mark.shouldDisplay = true
+            mark.shouldPrint = false
+            return mark
+        }
+        for mark in annotations { page.addAnnotation(mark) }
+        return Self(location: location, annotations: annotations, color: color)
     }
 
-    private static func phraseRange(in text: NSString, beginning: NSRange, remaining: ArraySlice<String>) -> NSRange? {
-        var end = NSMaxRange(beginning)
-        for token in remaining {
-            let delimiter = end
-            while end < text.length, let scalar = Unicode.Scalar(text.character(at: end)),
-                  CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                end += 1
-            }
-            guard end > delimiter && end < text.length else { return nil }
-            let next = text.range(of: token, options: [.anchored, .caseInsensitive, .diacriticInsensitive],
-                                  range: NSRange(location: end, length: text.length - end), locale: locale)
-            guard next.location == end, next.length > 0 else { return nil }
-            end = NSMaxRange(next)
+    func read(document: PDFDocument, page: PDFPage) -> PDFNavigationSelection? {
+        guard page.document === document, document.index(for: page) == location.page - 1, page.displaysAnnotations,
+              let reference = page.pageRef, let transform = PDFCropTransform(reference),
+              annotations.count == location.regions.count else { return nil }
+        let attached = page.annotations
+        var regions: [PDFScanRegion] = []
+        for mark in annotations {
+            guard attached.contains(where: { $0 === mark }), mark.shouldDisplay,
+                  let subtype = mark.type,
+                  (subtype.hasPrefix("/") ? subtype : "/" + subtype) == PDFAnnotationSubtype.square.rawValue,
+                  mark.interiorColor == color,
+                  let region = transform.region(of: mark.bounds) else { return nil }
+            regions.append(region)
         }
-        return NSRange(location: beginning.location, length: end - beginning.location)
+        guard regions == location.regions else { return nil }
+        return PDFNavigationSelection(page: location.page, sha256: location.highlightDigest(observed: regions))
     }
 }
 
@@ -327,6 +420,7 @@ struct PDFNavigationSelection: Equatable, Sendable {
 final class PDFNavigationController: NSObject, NSWindowDelegate, PDFViewDelegate {
     nonisolated static let feature = "pdf_navigation_v1"
     nonisolated static let passageFeature = "pdf_passage_navigation_v1"
+    nonisolated static let scanFeature = "pdf_ocr_navigation_v1"
 
     private struct Binding {
         let id: String
@@ -336,6 +430,7 @@ final class PDFNavigationController: NSObject, NSWindowDelegate, PDFViewDelegate
         let receipt: PDFNavigationSelection
         let window: NSWindow
         let viewer: PDFView
+        let scan: PDFNavigationScanHighlight?
 
         func response(observed: Bool) -> [String: Any] {
             var result: [String: Any] = [
@@ -363,7 +458,7 @@ final class PDFNavigationController: NSObject, NSWindowDelegate, PDFViewDelegate
         willDispatch: () -> Void
     ) async throws -> [String: Any] {
         let now = PDFNavigationReview.now()
-        let (review, digest, passage) = try PDFNavigationReview.authorize(request, payload: payload, now: now)
+        let (review, digest, passage, location) = try PDFNavigationReview.authorize(request, payload: payload, now: now)
         let grant = request.grant
         usedGrants = usedGrants.filter { $0.value > now }
         guard !searching, usedGrants.count < 256, usedGrants[grant.grantID] == nil else {
@@ -374,7 +469,7 @@ final class PDFNavigationController: NSObject, NSWindowDelegate, PDFViewDelegate
         searching = true
         defer { searching = false }
         let worker = Task.detached(priority: .userInitiated) {
-            try PDFNavigationMatch.search(review: review, passage: passage, deadline: deadline)
+            try PDFNavigationMatch.search(review: review, passage: passage, location: location, deadline: deadline)
         }
         let prepared = try await withTaskCancellationHandler {
             try await worker.value
@@ -389,8 +484,21 @@ final class PDFNavigationController: NSObject, NSWindowDelegate, PDFViewDelegate
         view.displayBox = .cropBox
         view.autoScales = true
         view.document = prepared.document
-        prepared.selection.color = highlight
-        view.highlightedSelections = [prepared.selection]
+        let scan: PDFNavigationScanHighlight?
+        switch prepared.highlight {
+        case .text(let selection):
+            selection.color = highlight
+            view.highlightedSelections = [selection]
+            scan = nil
+        case .scan(let location):
+            let overlay = try PDFNavigationScanHighlight.install(
+                location, on: prepared.page, color: highlight.withAlphaComponent(0.32)
+            )
+            guard overlay.read(document: prepared.document, page: prepared.page) == prepared.receipt else {
+                throw PDFNavigationError.notVisible
+            }
+            scan = overlay
+        }
         try PDFNavigationReview.requireTime(deadline)
 
         let window = NSWindow(contentRect: view.frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -402,10 +510,14 @@ final class PDFNavigationController: NSObject, NSWindowDelegate, PDFViewDelegate
         window.contentView = view
         window.center()
         view.layoutDocumentView()
-        view.go(to: prepared.selection)
+        if let selection = prepared.selection {
+            view.go(to: selection)
+        } else if let first = scan?.annotations.first {
+            view.go(to: first.bounds, on: prepared.page)
+        }
         try PDFNavigationReview.requireTime(deadline)
         let binding = Binding(id: UUID().uuidString.lowercased(), digest: digest, review: review, document: prepared.document,
-                              receipt: prepared.receipt, window: window, viewer: view)
+                              receipt: prepared.receipt, window: window, viewer: view, scan: scan)
         let previous = current?.window
         willDispatch()
         current = binding
@@ -450,8 +562,12 @@ final class PDFNavigationController: NSObject, NSWindowDelegate, PDFViewDelegate
     private func visibleMatch(in binding: Binding) -> Bool {
         let view = binding.viewer
         guard frontmostPDF(binding),
-              let page = view.currentPage, view.visiblePages.contains(where: { $0 === page }),
-              let selections = view.highlightedSelections, selections.count == 1,
+              let page = view.currentPage, view.visiblePages.contains(where: { $0 === page }) else { return false }
+        if let scan = binding.scan {
+            return scan.read(document: binding.document, page: page) == binding.receipt
+                && scan.annotations.allSatisfy { view.visibleRect.intersects(view.convert($0.bounds, from: page)) }
+        }
+        guard let selections = view.highlightedSelections, selections.count == 1,
               let selection = selections.first, selection.color == highlight,
               PDFNavigationSelection.read(document: binding.document, page: page, selection: selection) == binding.receipt else {
             return false

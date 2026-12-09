@@ -5,7 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 #[cfg(feature = "qwen35-model-generate")]
 use std::time::Duration;
-use std::{collections::BTreeMap, fs::File};
+use std::{collections::BTreeMap, fs::File, sync::Arc};
 
 use ed25519_dalek::VerifyingKey;
 #[cfg(feature = "qwen35-model-load")]
@@ -25,11 +25,14 @@ use sage_inference_protocol::{
     sha256_hex,
 };
 use sage_model_package::{
-    QWEN35_PACKAGE_ARTIFACTS, Qwen35PackageManifest, VerifiedPackageArtifact,
-    VerifiedQwen35Package, application_trusted_qwen35_package_keys,
+    QWEN35_GGUF_ARTIFACT, QWEN35_GGUF_PROJECTOR_ARTIFACT, QWEN35_PACKAGE_ARTIFACTS,
+    Qwen35PackageManifest, Qwen35PackageProfile,
+    VerifiedPackageArtifact, VerifiedQwen35Package, application_trusted_qwen35_package_keys,
+    gguf::DigestBoundGguf,
 };
 #[cfg(feature = "qwen35-model-load")]
 use sage_qwen35_runtime::{
+    gguf::GgufCompute,
     loader::{
         Qwen35CandidateLoadOptions, Qwen35PackageIndexExt, VerifiedQwen35Config,
         VerifiedQwen35ImageProcessor, VerifiedQwen35TextWeights, VerifiedQwen35Tokenizer,
@@ -64,15 +67,83 @@ struct WorkerSession {
     completed_generation: Option<CompletedQwen35Generation>,
 }
 
-#[derive(Debug)]
 struct WorkerVerifiedQwen35Package {
     package: VerifiedQwen35Package,
-    artifacts: Vec<VerifiedPackageArtifact<File>>,
+    artifacts: VerifiedWeights,
+}
+
+enum VerifiedWeights {
+    Safetensors(Vec<VerifiedPackageArtifact<File>>),
+    Gguf {
+        text: Arc<DigestBoundGguf>,
+        vision: Option<Arc<DigestBoundGguf>>,
+    },
+}
+
+impl VerifiedWeights {
+    fn byte_count(&self) -> u64 {
+        match self {
+            Self::Safetensors(files) => files.iter().map(VerifiedPackageArtifact::bytes).sum(),
+            Self::Gguf { text, vision } => text.byte_length()
+                + vision.as_ref().map_or(0, |weights| weights.byte_length()),
+        }
+    }
+}
+
+#[cfg(feature = "qwen35-model-load")]
+enum CandidateModel {
+    Multimodal(Box<sage_qwen35_runtime::loader::Qwen35CandidateModel>),
+    Gguf {
+        text: Box<sage_qwen35_runtime::gguf::Qwen35GgufTextModel>,
+        vision: Option<Box<sage_qwen35_runtime::gguf::vision::Qwen35GgufVision>>,
+    },
+}
+
+#[cfg(feature = "qwen35-model-load")]
+impl CandidateModel {
+    fn has_vocabulary(&self) -> bool {
+        match self {
+            Self::Multimodal(model) => model.tokenizer().vocabulary_size() > 0,
+            Self::Gguf { text, vision } => {
+                text.tokenizer.vocabulary_size() > 0
+                    && (vision.is_none() || text.tokenizer.token_id("<|image_pad|>").is_some())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "qwen35-model-generate")]
+impl CandidateModel {
+    fn tokenizer(&self) -> &sage_qwen_tokenizer::Qwen35Tokenizer {
+        match self {
+            Self::Multimodal(model) => model.tokenizer(),
+            Self::Gguf { text, .. } => &text.tokenizer,
+        }
+    }
+
+    fn decoder_and_tokenizer_mut(
+        &mut self,
+    ) -> (
+        &mut sage_qwen35_runtime::qwen35::Qwen35TextDecoder,
+        &sage_qwen_tokenizer::Qwen35Tokenizer,
+    ) {
+        match self {
+            Self::Multimodal(model) => model.decoder_and_tokenizer_mut(),
+            Self::Gguf { text, .. } => (&mut text.decoder, &text.tokenizer),
+        }
+    }
+
+    fn vision_projector(&self) -> Option<&sage_qwen35_runtime::gguf::vision::Qwen35GgufVision> {
+        match self {
+            Self::Gguf { vision, .. } => vision.as_deref(),
+            Self::Multimodal(_) => None,
+        }
+    }
 }
 
 #[cfg(feature = "qwen35-model-load")]
 struct WorkerLoadedQwen35Candidate {
-    _model: sage_qwen35_runtime::loader::Qwen35CandidateModel,
+    _model: CandidateModel,
     manifest_sha256: String,
     checkpoint_revision: String,
     maximum_context_tokens: u32,
@@ -90,6 +161,8 @@ struct PendingQwen35Generation {
     schema: Vec<u8>,
     system_message: Vec<u8>,
     user_message: Vec<u8>,
+    visual_image: Option<sage_inference_protocol::Qwen35RgbShape>,
+    image_rgb_base64: zeroize::Zeroizing<Vec<u8>>,
 }
 
 #[cfg(feature = "qwen35-model-generate")]
@@ -262,7 +335,7 @@ fn handle_request_inner<W: Write>(
                 return Err("worker challenge must be 32 lowercase-hex bytes".into());
             }
             let package_verify_available = !trusted_keys.is_empty()
-                && available_artifacts.len() == QWEN35_PACKAGE_ARTIFACT_COUNT;
+                && matches!(available_artifacts.len(), 1 | 2 | QWEN35_PACKAGE_ARTIFACT_COUNT);
             let candidate_load_available =
                 cfg!(feature = "qwen35-model-load") && package_verify_available;
             let qwen35_generate_available =
@@ -394,11 +467,10 @@ fn handle_request_inner<W: Write>(
                 .features
                 .contains(&WorkerFeature::Qwen35PackageVerifyV1)
                 || trusted_keys.is_empty()
-                || session.artifacts.len() != QWEN35_PACKAGE_ARTIFACT_COUNT
-                || artifact_slots != [0, 1, 2, 3, 4, 5]
                 || manifest_json.is_empty()
                 || manifest_json.len() > MAX_FRAME_BYTES
                 || session.verified_qwen35.is_some()
+                || session.candidate_is_loaded()
             {
                 return Err(
                     "Qwen package verification is unnegotiated or outside its bounds".into(),
@@ -406,20 +478,58 @@ fn handle_request_inner<W: Write>(
             }
             let manifest = serde_json::from_str::<Qwen35PackageManifest>(&manifest_json)?;
             let package = manifest.verify_signature(trusted_keys)?;
-            let mut verified_artifacts = Vec::with_capacity(QWEN35_PACKAGE_ARTIFACT_COUNT);
-            let mut receipts = Vec::with_capacity(QWEN35_PACKAGE_ARTIFACT_COUNT);
-            for (name, slot) in QWEN35_PACKAGE_ARTIFACTS.into_iter().zip(artifact_slots) {
-                let artifact = session.artifacts[usize::from(slot)]
-                    .take()
-                    .ok_or("Qwen package artifact slot was already consumed")?;
-                let verified = package.verify_owned_artifact(name, artifact)?;
-                receipts.push(VerifiedPackageArtifactReceipt {
-                    name: verified.name().to_owned(),
-                    bytes: verified.bytes(),
-                    sha256: verified.sha256().to_owned(),
-                });
-                verified_artifacts.push(verified);
+            let names = package.profile().artifact_names();
+            if names.len() != session.artifacts.len()
+                || !artifact_slots.iter().copied().eq(0..names.len() as u8)
+                || session.artifacts.iter().any(Option::is_none)
+            {
+                return Err("Qwen package slots do not match the signed model profile".into());
             }
+            let (verified_artifacts, receipts) = match package.profile() {
+                Qwen35PackageProfile::PinnedSafetensors => {
+                    let mut verified = Vec::with_capacity(names.len());
+                    let mut receipts = Vec::with_capacity(names.len());
+                    for (&name, artifact) in names.iter().zip(&mut session.artifacts) {
+                        let artifact = artifact
+                            .take()
+                            .ok_or("Qwen package artifact slot was already consumed")?;
+                        let retained = package.verify_owned_artifact(name, artifact)?;
+                        receipts.push(VerifiedPackageArtifactReceipt {
+                            name: retained.name().to_owned(),
+                            bytes: retained.bytes(),
+                            sha256: retained.sha256().to_owned(),
+                        });
+                        verified.push(retained);
+                    }
+                    (VerifiedWeights::Safetensors(verified), receipts)
+                }
+                Qwen35PackageProfile::TextGguf | Qwen35PackageProfile::VisionGguf => {
+                    let artifact = session.artifacts[0]
+                        .take()
+                        .ok_or("GGUF model handle is missing")?;
+                    let retained = package.open_gguf(artifact)?;
+                    let mut receipts = vec![VerifiedPackageArtifactReceipt {
+                        name: QWEN35_GGUF_ARTIFACT.into(),
+                        bytes: retained.byte_length(),
+                        sha256: package.checkpoint_revision().to_owned(),
+                    }];
+                    let vision = if package.profile() == Qwen35PackageProfile::VisionGguf {
+                        let artifact = session.artifacts[1]
+                            .take()
+                            .ok_or("GGUF vision projector handle is missing")?;
+                        let projector = package.open_gguf_projector(artifact)?;
+                        receipts.push(VerifiedPackageArtifactReceipt {
+                            name: QWEN35_GGUF_PROJECTOR_ARTIFACT.into(),
+                            bytes: projector.byte_length(),
+                            sha256: manifest.artifacts[QWEN35_GGUF_PROJECTOR_ARTIFACT].clone(),
+                        });
+                        Some(projector)
+                    } else {
+                        None
+                    };
+                    (VerifiedWeights::Gguf { text: retained, vision }, receipts)
+                }
+            };
             let manifest_sha256 = package.manifest_sha256().to_owned();
             let key_id = package.key_id().to_owned();
             let checkpoint_revision = package.checkpoint_revision().to_owned();
@@ -502,6 +612,7 @@ fn handle_request_inner<W: Write>(
             schema_bytes,
             system_message_bytes,
             user_message_bytes,
+            visual_image,
             payload_sha256,
         } => {
             if protocol_version != PROTOCOL_VERSION {
@@ -537,6 +648,14 @@ fn handle_request_inner<W: Write>(
                         "Qwen generation request is unnegotiated or outside its bounds".into(),
                     );
                 }
+                let image_bytes = if let Some(shape) = visual_image {
+                    if session.loaded_qwen35.as_ref().and_then(|loaded| loaded._model.vision_projector()).is_none() {
+                        return Err("The loaded Qwen model has no signed vision projector".into());
+                    }
+                    shape.base64_bytes().ok_or("Qwen visual prompt shape exceeds its limit")?
+                } else {
+                    0
+                };
                 session.pending_generation = Some(PendingQwen35Generation {
                     generation_id: generation_id.clone(),
                     maximum_new_tokens,
@@ -547,6 +666,8 @@ fn handle_request_inner<W: Write>(
                     schema: Vec::with_capacity(schema_bytes),
                     system_message: Vec::with_capacity(system_message_bytes),
                     user_message: Vec::with_capacity(user_message_bytes),
+                    visual_image,
+                    image_rgb_base64: zeroize::Zeroizing::new(Vec::with_capacity(image_bytes)),
                 });
                 session.next_sequence = sequence
                     .checked_add(1)
@@ -568,6 +689,7 @@ fn handle_request_inner<W: Write>(
                     schema_bytes,
                     system_message_bytes,
                     user_message_bytes,
+                    visual_image,
                     payload_sha256,
                 );
                 Err("Qwen generation is not compiled into this worker".into())
@@ -703,7 +825,7 @@ impl WorkerSession {
     fn readiness(&self) -> WorkerReadiness {
         #[cfg(feature = "qwen35-model-load")]
         if self.loaded_qwen35.as_ref().is_some_and(|loaded| {
-            loaded.checkpoint_revision == sage_model_package::QWEN35_CHECKPOINT_REVISION
+            loaded._model.has_vocabulary()
                 && loaded.maximum_context_tokens == QWEN35_ADMITTED_CONTEXT_TOKENS
                 && loaded.estimated_memory_bytes > 0
                 && loaded.estimated_memory_bytes <= LOCAL_COMPUTE_BUDGET
@@ -711,11 +833,7 @@ impl WorkerSession {
             return WorkerReadiness::CandidateLoadedModelNotAdmitted;
         }
         match self.verified_qwen35.as_ref() {
-            Some(verified)
-                if verified.artifacts.len() == QWEN35_PACKAGE_ARTIFACT_COUNT
-                    && verified.package.checkpoint_revision()
-                        == sage_model_package::QWEN35_CHECKPOINT_REVISION =>
-            {
+            Some(verified) if verified.artifacts.byte_count() > 0 => {
                 WorkerReadiness::PackageVerifiedModelNotAdmitted
             }
             _ => WorkerReadiness::ModelNotAdmitted,
@@ -751,6 +869,10 @@ fn append_qwen35_prompt_chunk(
             (&mut pending.system_message, pending.expected_system_bytes)
         }
         Qwen35PromptField::UserMessage => (&mut pending.user_message, pending.expected_user_bytes),
+        Qwen35PromptField::ImageRgbBase64 => (
+            &mut *pending.image_rgb_base64,
+            pending.visual_image.and_then(|shape| shape.base64_bytes()).unwrap_or(0),
+        ),
     };
     let next_len = destination
         .len()
@@ -768,15 +890,20 @@ fn validate_pending_qwen35_generation(
     pending: &PendingQwen35Generation,
     generation_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (image_bytes, digest) = if let Some(shape) = pending.visual_image {
+        let image_bytes = shape.base64_bytes().ok_or("Invalid Qwen image shape")?;
+        (image_bytes, sage_inference_protocol::qwen35_visual_payload_sha256(
+            &pending.schema, &pending.system_message, &pending.user_message, shape, &pending.image_rgb_base64,
+        ))
+    } else {
+        (0, qwen35_generation_payload_sha256(&pending.schema, &pending.system_message, &pending.user_message))
+    };
     if pending.generation_id != generation_id
         || pending.schema.len() != pending.expected_schema_bytes
         || pending.system_message.len() != pending.expected_system_bytes
         || pending.user_message.len() != pending.expected_user_bytes
-        || qwen35_generation_payload_sha256(
-            &pending.schema,
-            &pending.system_message,
-            &pending.user_message,
-        ) != pending.expected_payload_sha256
+        || pending.image_rgb_base64.len() != image_bytes
+        || digest != pending.expected_payload_sha256
     {
         return Err("Qwen prompt payload is incomplete or failed its digest".into());
     }
@@ -801,21 +928,93 @@ fn generate_qwen35_candidate<W: Write>(
         return Err("Qwen output schema must be a JSON object".into());
     }
     let embedded_schema = format!("\n\nClosed output schema:\n{schema_json}");
-    if !system_message.ends_with(&embedded_schema) {
-        return Err("Qwen system prompt does not carry the transmitted output schema".into());
-    }
+    let evidence_schema = format!(
+        "{}{schema_json}",
+        sage_inference_protocol::QWEN35_RECORD_SCHEMA_SEPARATOR
+    );
+    let (system_instructions, evidence) =
+        if let Some(system) = system_message.strip_suffix(&embedded_schema) {
+            (system, false)
+        } else if let Some(system) = system_message.strip_suffix(&evidence_schema) {
+            (system, true)
+        } else {
+            return Err("Qwen system prompt does not carry the transmitted output schema".into());
+        };
     let maximum_context = usize::try_from(loaded.maximum_context_tokens)?;
     let messages = [
         ChatMessage {
             role: ChatRole::System,
-            content: &system_message,
+            content: match &loaded._model {
+                CandidateModel::Gguf { .. } => system_instructions,
+                CandidateModel::Multimodal(_) => &system_message,
+            },
         },
         ChatMessage {
             role: ChatRole::User,
             content: &user_message,
         },
     ];
-    let token_ids = loaded._model.tokenizer().encode_chat(&messages, true)?;
+    let visual = if let Some(shape) = pending.visual_image {
+        use base64::Engine;
+        use sage_qwen35_runtime::{gguf::vision::MAX_IMAGE_TOKENS, qwen35_vision::Qwen35RgbImage};
+
+        if !evidence {
+            return Err("Qwen visual input requires a closed evidence record".into());
+        }
+        let projector = loaded._model.vision_projector().ok_or("Missing loaded Qwen vision projector")?;
+        let pixels = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.decode(&*pending.image_rgb_base64)?,
+        );
+        if Some(pixels.len()) != shape.byte_count() {
+            return Err("Qwen visual input does not match its declared RGB shape".into());
+        }
+        Some(projector.encode_rgb(Qwen35RgbImage {
+            width: usize::from(shape.width),
+            height: usize::from(shape.height),
+            pixels: &pixels,
+        }, MAX_IMAGE_TOKENS)?)
+    } else {
+        None
+    };
+    let (token_ids, system_prefix, visual_positions) = if let Some(image) = &visual {
+        let tokenizer = loaded._model.tokenizer();
+        let (mut tokens, spans) = tokenizer.encode_chat_with_images(
+            &messages, &[image.encoding.token_count()], false,
+        )?;
+        tokens.extend(tokenizer.encode_chat_without_reasoning(&[])?);
+        let [span] = spans.as_slice() else { return Err("Qwen visual token span is missing".into()); };
+        let positions = sage_qwen35_runtime::loader::multimodal_prompt_positions(
+            tokens.len(), &spans, &[image.grid],
+        )?;
+        (tokens, 0, Some((*span, positions)))
+    } else {
+        match &loaded._model {
+            CandidateModel::Multimodal(model) => (model.tokenizer().encode_chat(&messages, true)?, 0, None),
+            CandidateModel::Gguf { text, .. } => {
+                let tokens = text.tokenizer.encode_chat_without_reasoning(&messages)?;
+                let prefix = text.tokenizer.encode_chat(&messages[..1], false)?;
+                let reusable = if prefix.len()
+                    <= sage_qwen35_runtime::qwen35::RETAINED_SYSTEM_PREFIX_LIMIT
+                    && tokens.starts_with(&prefix)
+                    && prefix.len() < tokens.len()
+                {
+                    prefix.len()
+                } else {
+                    0
+                };
+                (tokens, reusable, None)
+            }
+        }
+    };
+    #[cfg(feature = "sandbox-probe")]
+    let diagnostics_started = std::time::Instant::now();
+    #[cfg(feature = "sandbox-probe")]
+    eprintln!(
+        "synthesized turn: input_tokens={} reusable_system_tokens={} output_limit={}",
+        token_ids.len(),
+        system_prefix,
+        pending.maximum_new_tokens
+    );
     let reserved = token_ids
         .len()
         .checked_add(usize::from(pending.maximum_new_tokens))
@@ -869,20 +1068,47 @@ fn generate_qwen35_candidate<W: Write>(
             }
         };
         let mut cancelled = || preview_write_failed.get();
-        let generated = sage_constrained_generation::generation::generate_schema_greedy(
-            decoder,
-            tokenizer,
-            &token_ids,
-            sage_constrained_generation::generation::SchemaGenerationOptions {
-                schema: &schema,
-                independent_read_kinds: QWEN35_INDEPENDENT_READ_TOOL_KINDS,
-                end_of_turn_token_id,
-                maximum_new_tokens: usize::from(pending.maximum_new_tokens),
-                validate_complete: valid_json_document,
-                answer_update: &mut answer_update,
-                cancelled: &mut cancelled,
-            },
-        );
+        let options = sage_constrained_generation::generation::SchemaGenerationOptions {
+            schema: &schema,
+            independent_read_kinds: QWEN35_INDEPENDENT_READ_TOOL_KINDS,
+            end_of_turn_token_id,
+            maximum_new_tokens: usize::from(pending.maximum_new_tokens),
+            validate_complete: valid_json_document,
+            answer_update: &mut answer_update,
+            cancelled: &mut cancelled,
+        };
+        let generated = if let (Some(image), Some((span, positions))) = (&visual, &visual_positions) {
+            use sage_qwen35_runtime::qwen35::{Qwen35EmbeddedPrompt, Qwen35EmbeddedSpan};
+
+            let token_id = tokenizer.token_id("<|image_pad|>").ok_or("Missing Qwen image token")?;
+            let spans = [Qwen35EmbeddedSpan {
+                token_start: span.token_start,
+                token_id,
+                positions: &positions[span.token_start..span.vision_end],
+                embeddings: image.encoding.values(),
+            }];
+            sage_constrained_generation::generation::generate_evidence_with_embedded_prompt(
+                decoder, tokenizer,
+                &Qwen35EmbeddedPrompt { token_ids: &token_ids, positions, spans: &spans },
+                options,
+            )
+        } else if evidence {
+            sage_constrained_generation::generation::generate_evidence_greedy(
+                decoder,
+                tokenizer,
+                &token_ids,
+                system_prefix,
+                options,
+            )
+        } else {
+            sage_constrained_generation::generation::generate_schema_greedy_with_system_prefix(
+                decoder,
+                tokenizer,
+                &token_ids,
+                system_prefix,
+                options,
+            )
+        };
         (generated, preview_write_error)
     };
     if let Some(error) = preview_write_error {
@@ -898,9 +1124,21 @@ fn generate_qwen35_candidate<W: Write>(
             &pending_preview,
         )?;
     }
-    generated.map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()).into()
-    })
+    #[cfg(feature = "sandbox-probe")]
+    eprintln!(
+        "synthesized turn settled: elapsed_ms={} result_bytes={}",
+        diagnostics_started.elapsed().as_millis(),
+        generated.as_ref().map_or(0, String::len)
+    );
+    let generated =
+        generated.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if evidence {
+        return Ok(
+            serde_json::json!({"actions":[],"answer":generated,"goal":"Analyze local evidence"})
+                .to_string(),
+        );
+    }
+    Ok(generated)
 }
 
 #[cfg(feature = "qwen35-model-generate")]
@@ -1028,6 +1266,41 @@ fn load_qwen35_candidate(
     verified: WorkerVerifiedQwen35Package,
 ) -> Result<WorkerLoadedQwen35Candidate, Box<dyn std::error::Error>> {
     let WorkerVerifiedQwen35Package { package, artifacts } = verified;
+    let artifacts = match artifacts {
+        VerifiedWeights::Gguf { text, vision } => {
+            let compute = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                GgufCompute::Metal
+            } else {
+                GgufCompute::Cpu
+            };
+            let candidate = sage_qwen35_runtime::gguf::Qwen35GgufTextModel::from_verified_weights(
+                text,
+                QWEN35_ADMITTED_CONTEXT_TOKENS as usize,
+                compute,
+            )?;
+            if vision.is_some()
+                && candidate.decoder.hidden_size() != sage_qwen35_runtime::gguf::vision::TEXT_WIDTH
+            {
+                return Err("The signed vision projector cannot be paired with this decoder".into());
+            }
+            let estimated_memory_bytes = candidate.memory_envelope().total()?
+                + vision.as_ref().map_or(0, |weights| weights.byte_length() + 96 * 1024 * 1024);
+            if estimated_memory_bytes > LOCAL_COMPUTE_BUDGET {
+                return Err("Qwen GGUF candidate exceeds the model memory bound".into());
+            }
+            let vision = vision.map(|weights| {
+                sage_qwen35_runtime::gguf::vision::Qwen35GgufVision::from_verified_weights(weights, compute).map(Box::new)
+            }).transpose()?;
+            return Ok(WorkerLoadedQwen35Candidate {
+                _model: CandidateModel::Gguf { text: Box::new(candidate), vision },
+                manifest_sha256: package.manifest_sha256().to_owned(),
+                checkpoint_revision: package.checkpoint_revision().to_owned(),
+                maximum_context_tokens: QWEN35_ADMITTED_CONTEXT_TOKENS,
+                estimated_memory_bytes,
+            });
+        }
+        VerifiedWeights::Safetensors(files) => files,
+    };
     if artifacts.len() != QWEN35_PACKAGE_ARTIFACT_COUNT
         || package.checkpoint_revision() != sage_model_package::QWEN35_CHECKPOINT_REVISION
     {
@@ -1103,7 +1376,7 @@ fn load_qwen35_candidate(
         )?;
 
     Ok(WorkerLoadedQwen35Candidate {
-        _model: candidate,
+        _model: CandidateModel::Multimodal(Box::new(candidate)),
         manifest_sha256: package.manifest_sha256().to_owned(),
         checkpoint_revision: package.checkpoint_revision().to_owned(),
         maximum_context_tokens: QWEN35_ADMITTED_CONTEXT_TOKENS,
@@ -1302,6 +1575,8 @@ mod tests {
                 schema: Vec::with_capacity(2),
                 system_message: Vec::with_capacity(4),
                 user_message: Vec::with_capacity(3),
+                visual_image: None,
+                image_rgb_base64: zeroize::Zeroizing::new(Vec::new()),
             }),
             completed_generation: None,
         };
@@ -1368,6 +1643,8 @@ mod tests {
             schema,
             system_message,
             user_message,
+            visual_image: None,
+            image_rgb_base64: zeroize::Zeroizing::new(Vec::new()),
         };
         validate_pending_qwen35_generation(&valid, &generation_id).unwrap();
         valid.user_message[0] = b'x';
@@ -1688,7 +1965,7 @@ mod tests {
             challenge: challenge.into(),
             sequence: 1,
             manifest_json: serde_json::to_string(&manifest).unwrap(),
-            artifact_slots: [0, 1, 2, 3, 4, 5],
+            artifact_slots: vec![0, 1, 2, 3, 4, 5],
         };
         let response =
             handle_request(request, &mut session, &mut artifacts, &trusted_keys).unwrap();
@@ -1808,7 +2085,7 @@ mod tests {
                     challenge: challenge.into(),
                     sequence: 1,
                     manifest_json: serde_json::to_string(&manifest).unwrap(),
-                    artifact_slots: [0, 1, 2, 3, 4, 5],
+                    artifact_slots: vec![0, 1, 2, 3, 4, 5],
                 },
                 &mut session,
                 &mut artifacts,
@@ -1826,7 +2103,7 @@ mod tests {
                     challenge: challenge.into(),
                     sequence: 1,
                     manifest_json: serde_json::to_string(&manifest).unwrap(),
-                    artifact_slots: [5, 4, 3, 2, 1, 0],
+                    artifact_slots: vec![5, 4, 3, 2, 1, 0],
                 },
                 &mut session,
                 &mut artifacts,

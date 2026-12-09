@@ -8,18 +8,17 @@ use crate::{
     CoreError, CoreResult,
     contracts::{ToolResult, Verdict},
     domain::{Action, ActionGraph, Task},
-    image_pdf::VerifiedImagePdf,
     model::PlanningContext,
     model_arguments::{ArgumentFeedback, ArgumentIssue},
+    pdf_assembly::{self, MERGE_TOOL, VerifiedPdf},
 };
 
-pub(crate) struct OrderedImages {
-    images: Vec<PathBuf>,
-    destination: PathBuf,
+pub(crate) struct OrderedSources {
+    action: Action,
     open_result: bool,
 }
 
-impl OrderedImages {
+impl OrderedSources {
     fn parse(request: &str) -> Option<Self> {
         let unquoted = crate::share_reference::unquoted_text(request);
         let normalized = unquoted
@@ -40,11 +39,15 @@ impl OrderedImages {
         for word in sources.split(|character: char| character.is_whitespace() || character == ',') {
             match word {
                 "quoted_text" => source_count += 1,
-                "" | "the" | "images" | "and" | "then" | "followed" | "by" => {}
+                "" | "the" | "images" | "pdfs" | "documents" | "files" | "and" | "then"
+                | "followed" | "by" => {}
                 _ => return None,
             }
         }
-        let output = output.strip_prefix("a pdf at ").unwrap_or(output);
+        let output = ["a pdf at ", "one pdf at ", "a new pdf at "]
+            .into_iter()
+            .find_map(|prefix| output.strip_prefix(prefix))
+            .unwrap_or(output);
         let tail = output.strip_prefix("quoted_text")?.trim();
         let open_result = match tail {
             "" => false,
@@ -66,14 +69,24 @@ impl OrderedImages {
         if paths.len() != source_count {
             return None;
         }
-        crate::image_pdf::validate(&Action::ComposeImagePdf {
-            images: paths.clone().into(),
-            destination: destination.clone(),
-        })
-        .ok()?;
+        let action = if paths.iter().all(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        }) {
+            Action::MergePdfDocuments {
+                documents: paths,
+                destination,
+            }
+        } else {
+            Action::ComposeImagePdf {
+                images: paths.into(),
+                destination,
+            }
+        };
+        pdf_assembly::validate(&action).ok()?;
         Some(Self {
-            images: paths,
-            destination,
+            action,
             open_result,
         })
     }
@@ -87,12 +100,13 @@ impl OrderedImages {
             return None;
         }
         let requested = Self::parse(&task.request)?;
+        let (property, paths, destination) = requested.operands();
         let tool = planning
             .available_tools
             .iter_mut()
-            .find(|tool| tool.name == "compose_image_pdf")?;
-        tool.input_schema["properties"]["images"]["const"] = json!(requested.images);
-        tool.input_schema["properties"]["destination"]["const"] = json!(requested.destination);
+            .find(|tool| tool.name == requested.action.kind())?;
+        tool.input_schema["properties"][property]["const"] = json!(paths);
+        tool.input_schema["properties"]["destination"]["const"] = json!(destination);
         if task.actions.is_empty()
             && planning
                 .current_state
@@ -100,30 +114,83 @@ impl OrderedImages {
                 .is_none()
         {
             planning.current_state[crate::tool_discovery::PREPARED_SCHEMA] =
-                json!("compose_image_pdf");
+                json!(requested.action.kind());
         }
         Some(requested)
     }
 
-    pub(crate) fn validate_proposals(&self, graph: &ActionGraph) -> CoreResult<()> {
-        for node in &graph.nodes {
-            let Action::ComposeImagePdf {
+    fn operands(&self) -> (&'static str, &[PathBuf], &PathBuf) {
+        match &self.action {
+            Action::ComposeImagePdf {
                 images,
                 destination,
-            } = &node.proposal.action
-            else {
-                continue;
+            } => ("images", images.paths().unwrap_or_default(), destination),
+            Action::MergePdfDocuments {
+                documents,
+                destination,
+            } => ("documents", documents, destination),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn validate_proposals(&self, graph: &ActionGraph, task: &Task) -> CoreResult<()> {
+        let (property, paths, destination) = self.operands();
+        let tool = self.action.kind();
+        for node in &graph.nodes {
+            let (proposed, output) = match &node.proposal.action {
+                Action::ComposeImagePdf {
+                    images,
+                    destination,
+                } if property == "images" => (images.paths(), destination),
+                Action::MergePdfDocuments {
+                    documents,
+                    destination,
+                } if property == "documents" => (Some(documents.as_slice()), destination),
+                Action::AskUser { .. } => continue,
+                Action::OpenLocalItem { path, application }
+                    if self.open_result && tool == MERGE_TOOL =>
+                {
+                    let bound = if let Some((source, _)) = verified_source(task) {
+                        path == &source.path
+                    } else {
+                        crate::plan_bindings::path_prerequisite(&node.proposal)?.is_some_and(|id| {
+                            graph.nodes.iter().any(|prior| {
+                                prior.proposal.id == id && prior.proposal.action == self.action
+                            })
+                        })
+                    };
+                    if !bound || application.is_some() {
+                        return Err(argument(
+                            "open_local_item",
+                            "/path",
+                            "Use the verified PDF merge as the file prerequisite and its registered handler.",
+                        ));
+                    }
+                    continue;
+                }
+                _ if tool == MERGE_TOOL => {
+                    return Err(argument(
+                        tool,
+                        "/",
+                        "Use the reviewed PDF merge and only open it when the user requests that step.",
+                    ));
+                }
+                _ => continue,
             };
-            if images.paths() != Some(self.images.as_slice()) {
+            if proposed != Some(paths) {
                 return Err(argument(
-                    "compose_image_pdf",
-                    "/images",
-                    "Use the exact list in the requested order.",
+                    tool,
+                    if property == "documents" {
+                        "/documents"
+                    } else {
+                        "/images"
+                    },
+                    "Use the exact source list in the requested order.",
                 ));
             }
-            if destination != &self.destination {
+            if destination != output {
                 return Err(argument(
-                    "compose_image_pdf",
+                    tool,
                     "/destination",
                     "Use the exact PDF destination already supplied.",
                 ));
@@ -143,9 +210,9 @@ fn argument(tool: &str, path: &str, problem: &str) -> CoreError {
     })
 }
 
-pub(crate) fn verified_source(task: &Task) -> Option<(VerifiedImagePdf, &ToolResult)> {
+pub(crate) fn verified_source(task: &Task) -> Option<(VerifiedPdf, &ToolResult)> {
     let mut results = task.tool_results.iter().filter(|result| {
-        result.tool == "compose_image_pdf"
+        matches!(result.tool.as_str(), "compose_image_pdf" | MERGE_TOOL)
             && result.verdict == Verdict::Confirmed
             && result.label.scope_id == task.id
             && task.action_is_current(result.action_id)
@@ -155,27 +222,26 @@ pub(crate) fn verified_source(task: &Task) -> Option<(VerifiedImagePdf, &ToolRes
         return None;
     }
     let state = task.actions.get(&result.action_id)?;
-    if state.status != crate::domain::ActionStatus::Succeeded {
+    if state.status != crate::domain::ActionStatus::Succeeded
+        || state.proposal.action.kind() != result.tool
+    {
         return None;
     }
     Some((
-        VerifiedImagePdf::from_verified(&state.proposal, &result.output).ok()?,
+        VerifiedPdf::from_verified(&state.proposal, &result.output).ok()?,
         result,
     ))
 }
 
 fn open_result(request: &str) -> Option<bool> {
-    OrderedImages::parse(request)
+    OrderedSources::parse(request)
         .map(|request| request.open_result)
         .or_else(|| {
             crate::finder_image_pdf::Request::parse(request).map(|request| request.open_result)
         })
 }
 
-pub(crate) fn describe_open(
-    task: &Task,
-    planning: &mut PlanningContext,
-) -> Option<VerifiedImagePdf> {
+pub(crate) fn describe_open(task: &Task, planning: &mut PlanningContext) -> Option<VerifiedPdf> {
     if task.actions.len() != 1 || !open_result(&task.request)? {
         return None;
     }
@@ -197,7 +263,7 @@ pub(crate) fn describe_open(
     Some(source)
 }
 
-pub(crate) fn validate_open(graph: &ActionGraph, source: &VerifiedImagePdf) -> CoreResult<()> {
+pub(crate) fn validate_open(graph: &ActionGraph, source: &VerifiedPdf) -> CoreResult<()> {
     if graph.nodes.iter().any(|node| matches!(&node.proposal.action,
         Action::OpenLocalItem { path, application } if path != &source.path || application.is_some()))
     {
@@ -211,6 +277,21 @@ pub(crate) fn completion(task: &Task) -> Option<String> {
     let open = open_result(&task.request)?;
     let (source, result) = verified_source(task)?;
     if !open {
+        if let Some(counts) = &source.source_page_counts {
+            return (task
+                .current_actions()
+                .filter(|(_, state)| !matches!(state.proposal.action, Action::AskUser { .. }))
+                .count()
+                == 1)
+                .then(|| {
+                    format!(
+                        "Merged {} PDFs into {}. Verified all {} pages in order.",
+                        counts.len(),
+                        source.path.display(),
+                        source.page_count
+                    )
+                });
+        }
         return (task.actions.len() == 1).then(|| result.summary.clone());
     }
     let opened = task.actions.len() == 2 && task.tool_results.iter().any(|opened| {
@@ -234,7 +315,7 @@ pub(crate) fn unfulfilled(task: &Task) -> Option<&'static str> {
         return None;
     }
     if verified_source(task).is_none() {
-        return Some("Sage did not verify an assembled PDF for the requested images.");
+        return Some("Sage could not verify a PDF for the requested source files.");
     }
     open.then_some("Sage created and checked the PDF. Opening it was not verified.")
 }
@@ -246,23 +327,47 @@ mod tests {
     #[test]
     fn a_literal_sequence_never_reorders_paths_or_assumes_missing_choices() {
         let request = "Combine \"/work/g.png\" and \"/work/a.jpg\" and \"/work/g.png\" into \"/work/new.pdf\" and open it.";
-        let parsed = OrderedImages::parse(request).unwrap();
+        let parsed = OrderedSources::parse(request).unwrap();
+        let (_, paths, destination) = parsed.operands();
         assert_eq!(
-            parsed.images,
+            paths,
             [
                 PathBuf::from("/work/g.png"),
                 "/work/a.jpg".into(),
                 "/work/g.png".into()
             ]
         );
-        assert_eq!(parsed.destination, PathBuf::from("/work/new.pdf"));
+        assert_eq!(destination, &PathBuf::from("/work/new.pdf"));
         assert!(parsed.open_result);
         for ambiguous in [
             request.replace(" into ", " in reverse order into "),
             request.replace("/work/new.pdf", "new.pdf"),
             request.replace("and open it.", "and send it to someone."),
         ] {
-            assert!(OrderedImages::parse(&ambiguous).is_none(), "{ambiguous}");
+            assert!(OrderedSources::parse(&ambiguous).is_none(), "{ambiguous}");
         }
+    }
+
+    #[test]
+    fn explicit_pdf_operands_bind_an_ordered_merge_and_separate_open_intent() {
+        let request = "Merge the PDFs \"/work/Zeta.PDF\", followed by \"/work/Alpha.pdf\" into a new PDF at \"/work/combined.pdf\".";
+        let parsed = OrderedSources::parse(request).unwrap();
+        assert_eq!(
+            parsed.action,
+            Action::MergePdfDocuments {
+                documents: vec!["/work/Zeta.PDF".into(), "/work/Alpha.pdf".into()],
+                destination: "/work/combined.pdf".into(),
+            }
+        );
+        assert!(!parsed.open_result);
+        assert!(
+            OrderedSources::parse(&request.replace(".pdf\".", ".pdf\" then open the result."))
+                .unwrap()
+                .open_result
+        );
+        assert!(OrderedSources::parse(&request.replace("Alpha.pdf", "Alpha.png")).is_none());
+        assert!(
+            OrderedSources::parse(&request.replace(" into ", " in reverse order into ")).is_none()
+        );
     }
 }

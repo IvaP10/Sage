@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod pdf_merge;
 pub mod pdf_tables;
 
 pub mod sage {

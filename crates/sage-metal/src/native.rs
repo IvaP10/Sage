@@ -4,6 +4,8 @@ use std::slice;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroize;
 
+use crate::{KQUANT_BATCH_LIMIT, KQuantEncoding};
+
 const Q4_METAL_BATCH_TILE_DEFAULT: usize = 4;
 const Q4_METAL_BATCH_TILE_SIZES: [usize; 3] = [1, 2, 4];
 
@@ -50,11 +52,28 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn sage_metal_kquant_prepare(context: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn sage_metal_kquant_project(
+        context: *mut c_void,
+        weights: *mut c_void,
+        input: *mut c_void,
+        output: *mut c_void,
+        indices: *mut c_void,
+        rows: u32,
+        columns: u32,
+        block_bytes: u32,
+        results: u32,
+        indexed: u32,
+        batches: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
 }
 
 #[derive(Debug)]
 pub struct MetalContext {
     raw: NonNull<c_void>,
+    kquant: OnceLock<Result<(), String>>,
 }
 
 // Apple documents MTLCommandQueue as thread-safe. The device and pipeline are
@@ -83,6 +102,129 @@ pub struct MetalQ4Workspace {
     batch_tile_size: usize,
 }
 
+#[derive(Debug)]
+pub struct MetalKQuantWorkspace {
+    input: MetalBuffer,
+    output: MetalBuffer,
+    indices: MetalBuffer,
+    row_ids: Vec<u32>,
+}
+
+impl MetalKQuantWorkspace {
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_into(
+        &mut self,
+        weights: &MetalBuffer,
+        encoding: KQuantEncoding,
+        rows: usize,
+        columns: usize,
+        selection: Option<&[usize]>,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), String> {
+        self.project_tiles(
+            weights, encoding, rows, columns, 1, selection, input, output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_batch_into(
+        &mut self,
+        weights: &MetalBuffer,
+        encoding: KQuantEncoding,
+        rows: usize,
+        columns: usize,
+        batch: usize,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), String> {
+        self.project_tiles(weights, encoding, rows, columns, batch, None, input, output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_tiles(
+        &mut self,
+        weights: &MetalBuffer,
+        encoding: KQuantEncoding,
+        rows: usize,
+        columns: usize,
+        batch: usize,
+        selection: Option<&[usize]>,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), String> {
+        let result = (|| {
+            let block_bytes = encoding.block_bytes();
+            if !(1..=KQUANT_BATCH_LIMIT).contains(&batch) {
+                return Err("GGUF Metal batch size is invalid".into());
+            }
+            let results = output.len() / batch;
+            if !(1..=262_144).contains(&rows)
+                || !(1..=16_384).contains(&columns)
+                || !columns.is_multiple_of(256)
+                || columns * batch != input.len()
+                || input.iter().any(|v| !v.is_finite())
+                || results == 0
+                || results > rows
+                || !output.len().is_multiple_of(batch)
+                || rows * (columns / 256) * block_bytes != weights.byte_len()
+                || !Arc::ptr_eq(&weights.context, &self.input.context)
+            {
+                return Err("GGUF Metal projection geometry or input is invalid".into());
+            }
+            if let Some(selected) = selection {
+                if selected.len() != results || selected.iter().any(|&row| row >= rows) {
+                    return Err("GGUF Metal projection row is out of bounds".into());
+                }
+                self.row_ids.extend(selected.iter().map(|&row| row as u32));
+                self.indices.write_prefix(&self.row_ids)?;
+            }
+            self.input.write_prefix(input)?;
+            let mut error = [0_i8; 512];
+            // SAFETY: The context and buffers live through the synchronous
+            // dispatch. The workspace owns exclusive I/O buffers and all
+            // shader indices were checked against these dimensions.
+            let status = unsafe {
+                sage_metal_kquant_project(
+                    weights.context.raw.as_ptr(),
+                    weights.raw.as_ptr(),
+                    self.input.raw.as_ptr(),
+                    self.output.raw.as_ptr(),
+                    self.indices.raw.as_ptr(),
+                    rows as u32,
+                    columns as u32,
+                    block_bytes as u32,
+                    results as u32,
+                    u32::from(selection.is_some()),
+                    batch as u32,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            if status != 0 {
+                return Err(error_message(&error, "GGUF Metal projection failed"));
+            }
+            self.output.copy_f32_prefix(output)?;
+            if output.iter().any(|v| !v.is_finite()) {
+                return Err("GGUF Metal projection returned a non-finite result".into());
+            }
+            Ok(())
+        })();
+        self.input
+            .clear_prefix(input.len().saturating_mul(size_of::<f32>()));
+        self.output
+            .clear_prefix(output.len().saturating_mul(size_of::<f32>()));
+        self.indices
+            .clear_prefix(self.row_ids.len().saturating_mul(size_of::<u32>()));
+        self.row_ids.as_mut_slice().zeroize();
+        self.row_ids.clear();
+        if result.is_err() {
+            output.fill(0.);
+        }
+        result
+    }
+}
+
 impl MetalQ4Workspace {
     fn clear(&mut self) {
         self.input.clear();
@@ -108,7 +250,12 @@ impl MetalContext {
         // The native function returns one retained Objective-C reference.
         let raw = unsafe { sage_metal_context_create(error.as_mut_ptr(), error.len()) };
         NonNull::new(raw)
-            .map(|raw| Arc::new(Self { raw }))
+            .map(|raw| {
+                Arc::new(Self {
+                    raw,
+                    kquant: OnceLock::new(),
+                })
+            })
             .ok_or_else(|| error_message(&error, "Metal device or Q4 pipeline is unavailable"))
     }
 
@@ -201,6 +348,37 @@ impl MetalContext {
         columns: usize,
     ) -> Result<MetalQ4Workspace, String> {
         self.q4_batch_workspace(rows, columns, 1)
+    }
+
+    pub fn kquant_workspace(
+        self: &Arc<Self>,
+        max_rows: usize,
+        max_columns: usize,
+    ) -> Result<MetalKQuantWorkspace, String> {
+        if !(1..=262_144).contains(&max_rows) || !(1..=16_384).contains(&max_columns) {
+            return Err("GGUF Metal workspace geometry exceeds the supported bounds".into());
+        }
+        self.kquant
+            .get_or_init(|| {
+                let mut error = [0_i8; 512];
+                // SAFETY: The retained context lives while the one-time
+                // initialization publishes the pipeline.
+                let status = unsafe {
+                    sage_metal_kquant_prepare(self.raw.as_ptr(), error.as_mut_ptr(), error.len())
+                };
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(error_message(&error, "GGUF Metal pipeline is unavailable"))
+                }
+            })
+            .clone()?;
+        Ok(MetalKQuantWorkspace {
+            input: self.buffer_with_length(max_columns * KQUANT_BATCH_LIMIT * size_of::<f32>())?,
+            output: self.buffer_with_length(max_rows * KQUANT_BATCH_LIMIT * size_of::<f32>())?,
+            indices: self.buffer_with_length(max_rows * size_of::<u32>())?,
+            row_ids: Vec::with_capacity(max_rows),
+        })
     }
 
     /// Allocate a reusable workspace for one exact Q4 matrix shape and batch.
@@ -522,11 +700,18 @@ impl MetalBuffer {
     }
 
     fn write_f32s(&mut self, values: &[f32]) -> Result<(), String> {
+        if std::mem::size_of_val(values) != self.byte_len {
+            return Err("Metal activation buffer has an unexpected length".into());
+        }
+        self.write_prefix(values)
+    }
+
+    fn write_prefix<T: Copy>(&mut self, values: &[T]) -> Result<(), String> {
         let byte_length = values
             .len()
-            .checked_mul(std::mem::size_of::<f32>())
+            .checked_mul(std::mem::size_of::<T>())
             .ok_or_else(|| "Metal activation byte length overflow".to_owned())?;
-        if byte_length != self.byte_len {
+        if byte_length > self.byte_len {
             return Err("Metal activation buffer has an unexpected length".into());
         }
         let contents = unsafe { sage_metal_buffer_contents_mut(self.raw.as_ptr()) };
@@ -542,11 +727,18 @@ impl MetalBuffer {
     }
 
     fn copy_f32s(&self, output: &mut [f32]) -> Result<(), String> {
+        if std::mem::size_of_val(output) != self.byte_len {
+            return Err("Metal output buffer has an unexpected length".into());
+        }
+        self.copy_f32_prefix(output)
+    }
+
+    fn copy_f32_prefix(&self, output: &mut [f32]) -> Result<(), String> {
         let byte_length = output
             .len()
             .checked_mul(std::mem::size_of::<f32>())
             .ok_or_else(|| "Metal output byte length overflow".to_owned())?;
-        if byte_length != self.byte_len {
+        if byte_length > self.byte_len {
             return Err("Metal output buffer has an unexpected length".into());
         }
         let contents = unsafe { sage_metal_buffer_contents(self.raw.as_ptr()) };
@@ -566,13 +758,17 @@ impl MetalBuffer {
     }
 
     fn clear(&mut self) {
+        self.clear_prefix(self.byte_len);
+    }
+
+    fn clear_prefix(&mut self, byte_length: usize) {
         let contents = unsafe { sage_metal_buffer_contents_mut(self.raw.as_ptr()) };
         if contents.is_null() {
             return;
         }
         // The allocation was zero-initialized at creation and is exclusively
         // borrowed while no command buffer is in flight.
-        let bytes = unsafe { slice::from_raw_parts_mut(contents, self.byte_len) };
+        let bytes = unsafe { slice::from_raw_parts_mut(contents, byte_length.min(self.byte_len)) };
         bytes.zeroize();
     }
 }
@@ -606,7 +802,7 @@ fn error_message(buffer: &[i8], fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::MetalContext;
+    use super::{KQUANT_BATCH_LIMIT, KQuantEncoding, MetalContext};
 
     #[test]
     #[ignore = "requires a Metal-capable Apple GPU"]
@@ -718,6 +914,40 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == 0)
         );
+    }
+
+    #[test]
+    #[ignore = "requires a Metal-capable Apple GPU"]
+    fn bf16_projection_fills_every_row_of_the_supported_batch() {
+        let context = MetalContext::shared().expect("Metal device");
+        let rows = 2;
+        let columns = 256;
+        let batch = KQUANT_BATCH_LIMIT;
+        let weights = [-2.0_f32, 0.5]
+            .into_iter()
+            .flat_map(|value| {
+                let packed = ((value.to_bits() >> 16) as u16).to_le_bytes();
+                std::iter::repeat_n(packed, columns).flatten()
+            })
+            .collect::<Vec<_>>();
+        let input = (1..=batch)
+            .flat_map(|value| std::iter::repeat_n(value as f32, columns))
+            .collect::<Vec<_>>();
+        let weights = context.buffer(&weights).expect("packed BF16 weights");
+        let mut workspace = context.kquant_workspace(rows, columns).expect("workspace");
+        let mut output = vec![0.0; rows * batch];
+        workspace
+            .project_batch_into(
+                &weights, KQuantEncoding::Bf16, rows, columns, batch, &input, &mut output,
+            )
+            .expect("BF16 batch projection");
+        for (index, values) in output.chunks_exact(rows).enumerate() {
+            let sum = (columns * (index + 1)) as f32;
+            assert_eq!(values, [-2.0 * sum, 0.5 * sum]);
+        }
+        for buffer in [&workspace.input, &workspace.output] {
+            assert!(buffer.as_bytes().unwrap().iter().all(|byte| *byte == 0));
+        }
     }
 
     #[test]

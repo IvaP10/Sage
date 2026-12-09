@@ -80,8 +80,15 @@ impl VerifiedAction {
         crate::folder_organization::verify_output(proposal, receipt, observation)?;
         crate::browser_download::verify_output(proposal, receipt, observation)?;
         crate::pdf_navigation::verify_output(proposal, receipt, observation)?;
-        crate::image_pdf::verify_output(proposal, receipt, observation)?;
+        crate::pdf_assembly::verify_output(proposal, receipt, observation)?;
         crate::pdf_tables::verify_output(proposal, receipt, observation)?;
+        if matches!(proposal.action, crate::domain::Action::ReviewDocumentCollection { .. }) {
+            crate::document_review::verify_output(proposal, receipt, observation)?;
+        }
+        crate::browser_form::verify_output(proposal, receipt, observation)?;
+        if matches!(proposal.action, crate::domain::Action::FindApplicationCapabilities { .. }) {
+            crate::application_capabilities::verify_output(proposal, receipt, observation)?;
+        }
         if let crate::domain::Action::ListDirectory {
             path,
             page_size,
@@ -110,10 +117,20 @@ impl VerifiedAction {
                 ));
             }
         }
+        let editor_output;
         let observed_output = match proposal.action {
+            crate::domain::Action::ResearchPublic { .. } => {
+                let report = &receipt.transient_data["report"];
+                crate::public_research::verify_output(observation, report)?;
+                report
+            }
             crate::domain::Action::WatchBrowserDownload { .. } => &receipt.transient_data["completion"],
             crate::domain::Action::OrganizeFolder { .. } => crate::folder_organization::output(proposal, receipt),
             crate::domain::Action::ShowPdfMatch { .. } => &receipt.transient_data["public_result"],
+            crate::domain::Action::SetEditorLineWrap { enabled, .. } => {
+                editor_output = json!({"enabled":enabled,"layout_verified":crate::editor_line_wrap::layout_verified(&proposal.expected_outcome, observation)});
+                &editor_output
+            }
             _ => &receipt.transient_data,
         };
         let (output, artifact) = if mode == VerificationMode::Execution {
@@ -122,7 +139,11 @@ impl VerifiedAction {
             (observed_output.clone(), None)
         };
         let summary = redact_for_persistence(
-            if crate::directory_relocation::previous_path(proposal)?.is_some() {
+            if crate::browser_form::is_form(&proposal.action)
+                || matches!(proposal.action, crate::domain::Action::InsertDocumentImage { .. })
+                || matches!(proposal.action, crate::domain::Action::SetEditorLineWrap { .. })
+                || crate::directory_relocation::previous_path(proposal)?.is_some()
+            {
                 &observation.summary
             } else {
                 &receipt.summary
@@ -651,8 +672,20 @@ impl LocalStore {
                 return Err(CoreError::InvalidAction("Committed verification cannot be replaced by interruption".into()).into());
             }
             let read_only_failure = match proposal.action {
+                crate::domain::Action::FindApplicationCapabilities { .. } => {
+                    Some("Installed app capability lookup ended before the evidence could be verified.")
+                }
                 crate::domain::Action::WatchBrowserDownload { .. } => {
                     Some("Chrome download observation ended before completion could be verified.")
+                }
+                crate::domain::Action::SaveWorkSession { .. } => {
+                    Some("Workspace capture ended before the verified snapshot was stored.")
+                }
+                crate::domain::Action::InspectFileActivity { .. } => {
+                    Some("File activity ended before the report was verified.")
+                }
+                crate::domain::Action::InspectStoredData {} => {
+                    Some("The stored data inventory ended before verification.")
                 }
                 crate::domain::Action::OrganizeFolder { .. } => {
                     Some("Folder planning ended before verification.")
@@ -728,6 +761,7 @@ impl LocalStore {
     ) -> CoreResult<(Task, CoreEvent)> {
         let proposal = &change.task.actions[&change.record.action_id].proposal;
         let is_procedure_action = procedure_action_binding(proposal)?.is_some();
+        let is_work_session = matches!(proposal.action, crate::domain::Action::SaveWorkSession { .. });
         if let Some(checkpoint) = checkpoint.as_ref() {
             validate_procedure_action_checkpoint(proposal, change.task.id, Some(checkpoint))?;
         }
@@ -735,6 +769,11 @@ impl LocalStore {
             let transaction = db.transaction()?;
             let retired: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM retired_task_data WHERE task_id=?1)",
                 [change.task.id.to_string()], |row| row.get(0))?;
+            if is_work_session && (retired || transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM excluded_context_messages e JOIN conversation_tasks c USING(message_id) WHERE c.task_id=?1)",
+                [change.task.id.to_string()], |row| row.get::<_, bool>(0))?) {
+                return Err(CoreError::VerificationFailed("The working-session source was removed before the snapshot was stored.".into()).into());
+            }
             if is_procedure_action && !retired && checkpoint.is_none() {
                 return Err(CoreError::VerificationFailed(
                     "Procedure action has no durable checkpoint".into(),

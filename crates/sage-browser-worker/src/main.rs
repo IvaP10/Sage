@@ -94,6 +94,13 @@ async fn read_extension_hello<I: AsyncRead + Unpin>(input: &mut I) -> HostResult
         | [sage_core::browser_download::HISTORY_FEATURE, sage_core::browser_download::FILTER_FEATURE, sage_core::browser_download::FEATURE, "browser_tab_opening_v2"]
         | [sage_core::browser_download::HISTORY_FEATURE, sage_core::browser_download::FEATURE, "browser_tab_opening_v2"] =>
             Ok(features.into_iter().map(str::to_owned).collect()),
+        [sage_core::browser_download::HISTORY_FEATURE, sage_core::browser_download::FILTER_FEATURE,
+            sage_core::browser_download::FEATURE, sage_core::browser_form::FEATURE, "browser_tab_opening_v2"] =>
+            Ok(features.into_iter().map(str::to_owned).collect()),
+        [sage_core::browser_download::HISTORY_FEATURE, sage_core::browser_download::FILTER_FEATURE,
+            sage_core::browser_download::FEATURE, sage_core::browser_form::FEATURE,
+            sage_core::workspace_capture::BROWSER_FEATURE, "browser_tab_opening_v2"] =>
+            Ok(features.into_iter().map(str::to_owned).collect()),
         _ => Err("Unsupported Chrome companion features".into()),
     }
 }
@@ -389,6 +396,21 @@ mod profile_tests {
                 sage_core::browser_download::HISTORY_FEATURE,
                 sage_core::browser_download::FILTER_FEATURE,
                 sage_core::browser_download::FEATURE,
+                "browser_tab_opening_v2",
+            ],
+            vec![
+                sage_core::browser_download::HISTORY_FEATURE,
+                sage_core::browser_download::FILTER_FEATURE,
+                sage_core::browser_download::FEATURE,
+                sage_core::browser_form::FEATURE,
+                "browser_tab_opening_v2",
+            ],
+            vec![
+                sage_core::browser_download::HISTORY_FEATURE,
+                sage_core::browser_download::FILTER_FEATURE,
+                sage_core::browser_download::FEATURE,
+                sage_core::browser_form::FEATURE,
+                sage_core::workspace_capture::BROWSER_FEATURE,
                 "browser_tab_opening_v2",
             ],
         ] {

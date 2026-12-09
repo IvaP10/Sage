@@ -12,8 +12,10 @@ sandbox-probe = []
 qwen35-model-load = ["dep:sage-qwen35-runtime"]
 qwen35-model-generate = [
     "qwen35-model-load",
+    "dep:base64",
     "dep:sage-constrained-generation",
     "dep:sage-qwen-tokenizer",
+    "dep:zeroize",
 ]
 
 [[bin]]
@@ -21,6 +23,7 @@ name = "sage-inference-worker"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 sage-inference-protocol = { path = "../sage-inference-protocol" }
 sage-constrained-generation = { path = "../sage-constrained-generation", optional = true }
@@ -29,6 +32,7 @@ sage-qwen-tokenizer = { path = "../sage-qwen-tokenizer", optional = true }
 sage-qwen35-runtime = { path = "../sage-qwen35-runtime", optional = true }
 serde_json.workspace = true
 sha2.workspace = true
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

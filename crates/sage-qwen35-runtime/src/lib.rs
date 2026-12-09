@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gguf;
 pub mod loader;
 pub mod qwen35;
 pub mod qwen35_vision;

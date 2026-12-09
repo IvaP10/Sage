@@ -235,7 +235,9 @@ fn normalize_effects(
                     "Unknown action journal state at finalization".into(),
                 ));
             }
-        };
+        } && !matches!(action.proposal.action,
+            crate::domain::Action::FindApplicationCapabilities { .. } | crate::domain::Action::SaveWorkSession { .. }
+            | crate::domain::Action::InspectFileActivity { .. } | crate::domain::Action::InspectStoredData {});
         let next = if may_have_executed {
             ActionStatus::Uncertain
         } else if matches!(

@@ -67,8 +67,20 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
         Action::FetchPublic { url, max_bytes } => {
             bounded(url) && (1..=1_048_576).contains(max_bytes)
         }
+        Action::ResearchPublic { .. } => crate::public_research::Target::from_action(action).is_ok(),
         Action::ReadFile { path: p, max_bytes } => path(p) && (1..=16_777_216).contains(max_bytes),
+        Action::ReadImageText { path: p } => {
+            cfg!(target_os = "macos")
+                && p.to_str().is_some_and(|value| bounded(value) && !value.chars().any(char::is_control))
+                && p.is_absolute()
+                && crate::document_worker_process::image_text::ImageFormat::for_path(p).is_some()
+        }
         Action::ReadDocuments { sources } => crate::document_set::validate_inputs(sources).is_ok(),
+        Action::RestoreWorkSession { session } => cfg!(target_os = "macos") && session.validate().is_ok(),
+        Action::SaveWorkSession { capture } => cfg!(target_os = "macos") && capture.validate().is_ok(),
+        Action::InspectFileActivity { activity } => activity.validate().is_ok(),
+        Action::InspectStoredData {} => true,
+        Action::DisableSageFeature { .. } => cfg!(target_os = "macos"),
         Action::OrganizeFolder { organization } => organization.validate().is_ok(),
         Action::ListDirectory {
             path: p,
@@ -110,6 +122,10 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
         Action::DeleteFile { path: p } => path(p),
         Action::CreateFolder { path: p } => path(p),
         Action::InspectBrowserPage {} => true,
+        Action::InspectBrowserForm {} => cfg!(target_os = "macos"),
+        Action::FillBrowserForm { snapshot_id, answers } => {
+            cfg!(target_os = "macos") && crate::browser_form::valid_input(*snapshot_id, answers)
+        }
         Action::SearchBrowserPage { selector, query } => {
             browser_semantic_selector(selector, &["textbox", "searchbox", "combobox"])
                 && max_text(query, 4096)
@@ -136,14 +152,24 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
             cfg!(target_os = "macos")
                 && crate::local_item_open::validate_input(path, application.as_deref()).is_ok()
         }
+        Action::InsertDocumentImage { application } => {
+            cfg!(target_os = "macos") && crate::document_image::valid_application(application)
+        }
+        Action::SetEditorLineWrap { application, .. } => {
+            cfg!(target_os = "macos") && crate::editor_line_wrap::valid_application(application)
+        }
         action @ Action::ShowPdfMatch { .. } => {
             cfg!(target_os = "macos") && crate::pdf_navigation::validate(action).is_ok()
         }
-        action @ Action::ComposeImagePdf { .. } => {
-            cfg!(target_os = "macos") && crate::image_pdf::validate(action).is_ok()
+        action @ (Action::ComposeImagePdf { .. } | Action::MergePdfDocuments { .. }) => {
+            cfg!(target_os = "macos") && crate::pdf_assembly::validate(action).is_ok()
         }
         action @ Action::ExportPdfTables { .. } => {
             cfg!(target_os = "macos") && crate::pdf_tables::validate(action).is_ok()
+        }
+        Action::ReviewDocumentCollection { review } => cfg!(target_os = "macos") && review.validate().is_ok(),
+        Action::WatchEditor { seconds, focus } => {
+            cfg!(target_os = "macos") && crate::editor_watch::valid_input(*seconds, focus.as_deref())
         }
         Action::WatchBrowserDownload {
             selector,
@@ -157,6 +183,9 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
                 && bounded(application)
                 && application.len() <= 256
                 && !application.starts_with("browser:")
+        }
+        action @ Action::FindApplicationCapabilities { .. } => {
+            cfg!(target_os = "macos") && crate::application_capabilities::Query::from_action(action).is_ok()
         }
         Action::OpenBrowserTab {
             application, url, ..
@@ -178,7 +207,7 @@ pub fn validate(action: &crate::domain::Action) -> CoreResult<()> {
                 && !application.starts_with("browser:")
                 && !sensitive
                 && !text.trim().is_empty()
-                && text.len() <= 4096
+                && text.len() <= crate::plan_bindings::MAX_INSERT_BYTES
                 && !text.contains('\0')
                 && selector.as_ref().is_none_or(|selector| {
                     matches!(selector.role.as_deref(), Some("text_field" | "text_area"))
@@ -464,7 +493,7 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("share_with_companion","native",vec!["read","release_data"],"share one reviewed file or HTTPS link with the exact live paired device selected through the saved directory and verify the authenticated receiver's storage receipt",crate::companion_share::input_schema()),
         ("share_with_device","native",vec!["read","release_data"],"review one exact file or link and use the selected route; pair with a live companion or let the user select in the system AirDrop picker; AirDrop verifies the OS report without asserting receiver storage",crate::companion_share::device_input_schema(false, None)),
         ("inspect_model_connections","native",vec!["read"],"read bounded metadata for saved model connections and current selection; independently confirm durable settings; no keys, endpoint requests, downloads or readiness claims",schema(json!({}),vec![])),
-        ("select_model_connection","native",vec!["read","modify"],"select an existing connection, startup provider or disabled mode using exact current settings revision and digest; approve the actual endpoint, atomically persist selection and verify durable readback; ends this management request and does not test inference",schema(json!({"selection":{"anyOf":[{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["startup","disabled"]}},"required":["kind"]},{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"connection"},"id":{"type":"string","format":"uuid"}},"required":["kind","id"]}]},"expected_revision":{"type":"integer","minimum":0,"maximum":i64::MAX-1},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),vec!["selection","expected_revision","expected_digest"])),
+        ("select_model_connection","native",vec!["read","modify"],"select a saved local model package, existing connection, startup provider or disabled mode using exact settings revision and digest; approve the actual endpoint, atomically persist selection and verify durable readback; ends this management request and does not test inference",schema(json!({"selection":{"anyOf":[{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["startup","disabled","native_package"]}},"required":["kind"]},{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","const":"connection"},"id":{"type":"string","format":"uuid"}},"required":["kind","id"]}]},"expected_revision":{"type":"integer","minimum":0,"maximum":i64::MAX-1},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),vec!["selection","expected_revision","expected_digest"])),
         ("search_conversations","native",vec!["read"],"reviewed title lookup with optional indexed message-word matching across retained chats; excludes retired context from message matching, returns metadata only and independently compares each bounded page with fresh storage",schema(json!({"query":{"type":"string","maxLength":256},"include_messages":{"type":"boolean","description":"Matching scope is independent of returned fields. Use true to find discussions by topic or message words, even when the requested output is chat titles. Use false only to match titles themselves. True searches title fragments and all query words in one eligible message; it already includes title matches, so do not also issue a title-only search for the same query. Retired messages are excluded. Neither scope returns message text."},"archived":{"type":["boolean","null"]},"max_results":{"type":"integer","minimum":1,"maximum":10},"cursor":{"type":["string","null"],"minLength":1,"maxLength":256,"description":"Use null for the first page. For another page, copy the returned next_cursor exactly with the same query, archived filter and include_messages value. Never use an empty string."}}),vec!["query","include_messages","archived","max_results","cursor"])),
         ("open_conversation","native",vec!["control_application"],"open one exact retained conversation in the authenticated Sage UI; preserve drafts, bind native view and session, independently verify loaded visible history without returning messages to the model",schema(json!({"id":{"type":"string","format":"uuid"},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),vec!["id","expected_digest"])),
         ("update_conversation","native",vec!["read","modify"],"change only requested title, pin or archive flags on an exact conversation and expected metadata digest from search_conversations; exact review, transactional stale-state rejection and fresh storage readback; unfinished conversations cannot be archived",schema(json!({"id":{"type":"string","format":"uuid"},"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"title":{"type":["string","null"],"minLength":1,"maxLength":512},"pinned":{"type":["boolean","null"]},"archived":{"type":["boolean","null"]}}),vec!["id","expected_digest","title","pinned","archived"])),
@@ -472,12 +501,30 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("change_setting","native",vec!["read","modify"],"bind the default output device, topology and prior levels; change output volume in percent, volume_delta in percentage points, or mute as 0/1 after exact approval; independently verify the same device and final values",schema(json!({"namespace":{"type":"string","enum":[crate::system_audio::NAMESPACE]},"key":{"type":"string","enum":["volume","volume_delta","mute"]},"value":{"type":"number","minimum":-100,"maximum":100}}),vec!["namespace","key","value"])),
         ("edit_application","native",vec!["read","control_application","external_commitment"],"invoke one standard editing menu operation in the signed foreground app, bound to the exact focused field or current file document, then independently verify clipboard, selection, text or saved state",schema(json!({"application":{"type":["string","null"],"minLength":1,"maxLength":256},"operation":{"type":"string","enum":crate::application_edit::EditingOperation::ALL}}),vec!["application","operation"])),
         ("fetch_public","native",vec!["read","network"],"TLS response URL, status and content digest",schema(json!({"url":string(),"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}),vec!["url","max_bytes"])),
+        (crate::public_research::TOOL,"native",vec!["read","network","release_data"],"verify bounded web excerpts against the approved query or exact source URLs and cite selected passages",schema(json!({
+            "query":{"type":"string","minLength":1,"maxLength":crate::public_research::MAX_QUERY,"description":"An exact part of the current request to research. Use no other context."},
+            "sources":{"type":"array","minItems":0,"maxItems":crate::public_research::MAX_DIRECT_SOURCES,"items":{"type":"string","maxLength":2048},"description":"All explicit HTTPS source URLs in the request, in order. Use an empty list for public search."}
+        }),vec!["query","sources"])),
         ("inspect_browser_page","browser",vec!["read"],"read the active paired page's title, URL, bounded visible text and labeled controls after exact approval; no clicks, typing, navigation or new pairing; independently recheck its exact document identity",schema(json!({}),vec![])),
+        (crate::browser_form::INSPECT,"browser",vec!["read"],"recheck the exact form and return visible labels, choices and blank state",schema(json!({}),vec![])),
+        (crate::browser_form::FILL,"browser",vec!["network","control_browser","external_commitment"],"fill only the approved blank fields and verify each value and preservation of other supported fields",schema(json!({
+            "answers":{"type":"array","minItems":1,"maxItems":crate::browser_form::MAX_ANSWERS,"items":{
+                "type":"object","additionalProperties":false,"required":["field_id","value"],"properties":{
+                    "field_id":{"type":"integer","minimum":1,"maximum":24,"description":"Field id from the latest verified form in this task."},
+                    "value":{"type":"string","minLength":1,"maxLength":2048,"description":"Exact user-provided text or choice label."}
+                }}}
+        }),vec!["answers"])),
         ("search_browser_page","browser",vec!["network","control_browser","external_commitment"],"resolve a uniquely labeled GET search form on the active paired page; approve its exact same-origin query URL, navigate once, and verify the resulting document; no hidden form values are serialized; inspect the result before describing its contents",schema(json!({"selector":semantic_selector(&["textbox","searchbox","combobox"]),"query":string()}),vec!["selector","query"])),
         ("find_browser_text","browser",vec!["read","control_browser"],"find a bounded text query in the visible rendered content of the active paired page, select and scroll to the match, then verify the result without returning surrounding page text",schema(json!({"query":{"type":"string","minLength":1,"maxLength":128}}),vec!["query"])),
         ("browser_tab_control","browser",vec!["control_browser"],"perform one typed control on the prepared active paired Chrome tab or window and independently verify the corresponding tab, navigation, window, bookmark, or restored-session state",schema(json!({"operation":{"type":"string","enum":BrowserTabOperation::ALL}}),vec!["operation"])),
         ("read_file","native",vec!["read"],"bounded regular-file read",schema(json!({"path":string(),"max_bytes":{"type":"integer","minimum":1,"maximum":16777216}}),vec!["path","max_bytes"])),
+        ("read_image_text","native",vec!["read"],"recognize text in a reviewed static image using a signed local helper and independently check the unchanged source bytes; returns verified full text",schema(json!({"path":crate::plan_bindings::path_schema()}),vec!["path"])),
         ("read_documents","native",vec!["read"],"expand exact local documents into separately authorized independent reads and collect located evidence from each",schema(json!({"sources":crate::document_set::sources_schema()}),vec!["sources"])),
+        (crate::session_restore::TOOL,"native",vec!["read","control_application","release_data"],"restore locally recorded applications, documents, folders and browser tabs for a calendar day through freshly authorized and independently verified opens",schema(json!({"session":crate::session_restore::SessionRequest::schema()}),vec!["session"])),
+        (crate::workspace_capture::TOOL,"native",vec!["read","create"],"verify and save a reviewed current application or paired Chrome window for later local restoration",schema(json!({"capture":crate::workspace_capture::Request::schema()}),vec!["capture"])),
+        (crate::file_activity::TOOL,"native",vec!["read"],"read independently verified file changes in the stated time window from the encrypted journal; display paths only in the local activity panel",schema(json!({"activity":crate::file_activity::Query::schema()}),vec!["activity"])),
+        (crate::stored_data::TOOL,"native",vec!["read"],"show categories and counts of records retained by Sage on this Mac, with local management controls",schema(json!({}),vec![])),
+        (crate::sage_preferences::TOOL,"native",vec!["modify"],"turn off one explicitly requested Sage feature: cloud inference or wake-word listening",schema(json!({"feature":{"type":"string","enum":["cloud_models","wake_word_listening"]}}),vec!["feature"])),
         ("organize_folder","native",vec!["read","create","modify"],"group one folder by extension or topic, or find a dated Chrome download by topic and review its exact rename",schema(json!({"organization":crate::folder_organization::schema()}),vec!["organization"])),
         ("list_directory","native",vec!["read"],"fresh directory identity and exact bounded page; continue with next_cursor until null",schema(json!({"path":string(),"page_size":{"type":"integer","minimum":1,"maximum":64},"cursor":{"type":["string","null"],"minLength":1,"maxLength":4096,"description":"Use null for the first page. For another page, copy the returned next_cursor exactly. Never use an empty string."}}),vec!["path","page_size","cursor"])),
         ("search_files","native",vec!["read"],"bounded recursive search of filenames, file metadata, UTF-8 text, and supported PDF/Office documents inside one authorized folder; returns redacted paths, excerpts, document locations, optional normalized PDF OCR regions, and completeness in an 8 KiB report",crate::execution::search::input_schema(None)),
@@ -491,18 +538,34 @@ fn build_manifests() -> Vec<FeatureManifest> {
         ("close_application","native",vec!["control_application"],"request a normal quit of one exact signed running process after approval; never force quit, dismiss save prompts, close one document or terminate a replacement process; independently verify the app has exited",schema(json!({"application":string()}),vec!["application"])),
         ("open_user_folder","native",vec!["control_application"],"open one OS-defined standard folder in signed Finder and independently observe its visible window location using Accessibility; no folder contents are read",schema(json!({"application":{"type":"string","const":"com.apple.finder"},"folder":{"type":"string","enum":["applications","desktop","documents","downloads","movies","music","pictures","public","trash"]}}),vec!["application","folder"])),
         ("open_local_item","native",vec!["control_application","release_data"],"review an exact local document or folder and its signed handler; independently verify the exact focused window path in the same process",schema(json!({"path":crate::plan_bindings::path_schema(),"application":{"type":["string","null"],"minLength":1,"maxLength":256,"description":"Use null for the registered default handler, or the installed app expressly requested by the user."}}),vec!["path","application"])),
+        (crate::document_image::TOOL,"native",vec!["read","modify","control_application","release_data"],"verify the exact imported image in the reviewed document of the same signed process",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256}}),vec!["application"])),
+        (crate::editor_line_wrap::TOOL,"native",vec!["modify","control_application"],"verify the checked menu state and independently measure line layout in the same active editor",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"enabled":{"type":"boolean"}}),vec!["application","enabled"])),
         ("show_pdf_match","native",vec!["read","control_application"],"verify the requested text selection on the current page of the reviewed PDF in Sage's viewer",crate::pdf_navigation::schema(None)),
+        (crate::editor_watch::TOOL,"native",vec!["read"],"recheck the approved editor and unchanged visible text before showing revision-bound suggestions in Sage",schema(json!({
+            "seconds":{"type":"integer","minimum":crate::editor_watch::MIN_SECONDS,"maximum":crate::editor_watch::MAX_SECONDS,"default":crate::editor_watch::default_seconds()},
+            "focus":{"type":["string","null"],"minLength":1,"maxLength":160,"description":"Optional review focus requested by the user."}
+        }),vec!["seconds","focus"])),
         ("compose_image_pdf","native",vec!["read","create"],"verify by rendering each page against the corresponding ordered source image before exclusive publication",schema(json!({
-            "images":{"type":"array","minItems":1,"maxItems":crate::document_worker_process::image_pdf::MAX_IMAGES,"items":{"type":"string","minLength":2,"maxLength":4096},"description":"Exact absolute source image paths in the requested page order. Preserve repeated images when the user asks for them."},
+            "images":{"type":"array","minItems":1,"maxItems":crate::document_worker_process::pdf_assembly::MAX_IMAGES,"items":{"type":"string","minLength":2,"maxLength":4096},"description":"Exact absolute source image paths in the requested page order. Preserve repeated images when the user asks for them."},
             "destination":{"type":"string","minLength":2,"maxLength":4096,"description":"Unused absolute destination ending in .pdf."}
         }),vec!["images","destination"])),
+        (crate::pdf_assembly::MERGE_TOOL,"native",vec!["read","create"],"verify every page of the saved PDF against the ordered original PDFs",schema(json!({
+            "documents":{"type":"array","minItems":sage_protocol::pdf_merge::MIN_DOCUMENTS,"maxItems":sage_protocol::pdf_merge::MAX_DOCUMENTS,"items":{"type":"string","minLength":2,"maxLength":4096},"description":"Exact absolute PDF paths in the requested order."},
+            "destination":{"type":"string","minLength":2,"maxLength":4096,"description":"Unused absolute PDF destination."}
+        }),vec!["documents","destination"])),
         ("export_pdf_tables","native",vec!["read","create"],"verify detected PDF table cells and provenance in a workbook before publishing to a new local path",schema(json!({
             "source":{"type":["string","null"],"minLength":2,"maxLength":4096,"description":"Exact absolute PDF path, or null when the user explicitly refers to the current or selected PDF."},
             "destination":{"type":["string","null"],"minLength":2,"maxLength":4096,"description":"Exact unused absolute .xlsx path, or null to propose a workbook next to the PDF."}
         }),vec!["source","destination"])),
         ("inspect_application","native",vec!["read"],"read a bounded snapshot of the named foreground application's visible controls after exact approval; no typing, activation or screenshots; verify the signed process independently; labels remain untrusted data",schema(json!({"application":string()}),vec!["application"])),
+        (crate::document_review::TOOL,"native",vec!["read","create"],"read the reviewed document collection, group matching source evidence and check the saved Markdown report",schema(json!({"review":crate::document_review::schema()}),vec!["review"])),
+        (crate::application_capabilities::TOOL,"native",vec!["read"],"recheck matching installed declarations and previously verified controls against the signed installed apps",schema(json!({
+            "operations":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","minLength":2,"maxLength":32},"description":"Alternative ordinary words for the requested operation, one word per item. A match needs one of these words."},
+            "subjects":{"type":"array","maxItems":3,"items":{"type":"string","minLength":2,"maxLength":32},"description":"Include the named object or file format. Only leave empty if the request mentions no object or format."},
+            "application":{"type":["string","null"],"maxLength":256,"description":"Exact app name or bundle ID if the user names one, otherwise null."}
+        }),vec!["operations","subjects","application"])),
         ("activate_application_control","native",vec!["external_commitment","control_application"],"activates one exact-label native accessibility control in the prepared signed foreground application and window, after exact approval; independently verifies the requested visibility transition in that same running application; UI visibility does not verify external commitments",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":semantic_selector(&["button","menu_item","menu_button","popup_button","tab"]),"expected_selector":semantic_selector(&["button","menu_item","menu_button","popup_button","tab","dialog","sheet","window","group","static_text","text_field","text_area","checkbox","radio_button","slider","switch"]),"expected_visible":{"type":"boolean"}}),vec!["application","selector","expected_selector","expected_visible"])),
-        ("type_text","native",vec!["external_commitment","control_application"],"exact approved text inserted into the current accessible field and verified by a fresh value digest",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":{"type":["object","null"],"additionalProperties":false,"properties":{"role":{"type":"string","enum":["text_field","text_area"]},"label":{"type":"string","minLength":1,"maxLength":160}},"required":["role","label"]},"text":{"type":"string","minLength":1,"maxLength":4096},"sensitive":{"type":"boolean","enum":[false]}}),vec!["application","selector","text","sensitive"])),
+        ("type_text","native",vec!["external_commitment","control_application"],"exact approved text or text from a verified prerequisite inserted into the current accessible field and checked by a fresh value digest",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":{"type":["object","null"],"additionalProperties":false,"properties":{"role":{"type":"string","enum":["text_field","text_area"]},"label":{"type":"string","minLength":1,"maxLength":160}},"required":["role","label"]},"text":crate::plan_bindings::insertion_schema(),"sensitive":{"type":"boolean","enum":[false]}}),vec!["application","selector","text","sensitive"])),
         ("set_application_control","native",vec!["control_application"],"fresh independent accessibility value readback for the exact signed foreground application and learned control",schema(json!({"application":string(),"system_id":{"type":"string","format":"uuid"},"system_fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$"},"capability_id":{"type":"string","minLength":1,"maxLength":128},"control_id":{"type":"string","pattern":"^[0-9a-f]{64}$"},"value":{"type":["boolean","number"]}}),vec!["application","system_id","system_fingerprint","capability_id","control_id","value"])),
         ("set_application_toggle","native",vec!["external_commitment","control_application"],"sets one exact-label native checkbox or switch after exact approval, by one press of the prepared accessibility object; independently verifies its Boolean value in the same signed process and focused window; application handler effects beyond the control remain unverified",schema(json!({"application":{"type":"string","minLength":1,"maxLength":256},"selector":semantic_selector(&["checkbox","switch"]),"value":{"type":"boolean"}}),vec!["application","selector","value"])),
         ("set_browser_control","browser",vec!["network","control_browser"],"sets one exact-label checkbox, switch, or radio through the current paired page handler; Core binds the exact origin and document, site effects may occur, and a fresh value readback is required",schema(json!({"selector":{"type":"object","additionalProperties":false,"properties":{"role":{"type":"string","enum":["checkbox","switch","radio"]},"label":{"type":"string","minLength":1,"maxLength":160}},"required":["role","label"]},"value":{"type":"boolean"}}),vec!["selector","value"])),
@@ -529,12 +592,15 @@ fn build_manifests() -> Vec<FeatureManifest> {
             "change_setting" | "control_application_window" => 500,
             "share_with_companion" | "share_with_device" => 390_000,
             "watch_browser_download" => 140_000,
-            "compose_image_pdf" => 55_000,
+            "compose_image_pdf" | crate::pdf_assembly::MERGE_TOOL => 55_000,
             "export_pdf_tables" => 215_000,
+            crate::document_review::TOOL => 305_000,
+            crate::editor_watch::TOOL => 250_000,
             _ => 30_000,
         },
         enabled: (!matches!(id, "set_application_control" | "type_text" | "activate_application_control" | "set_application_toggle" | "edit_application" | "change_setting" | "control_application_window") || cfg!(target_os = "macos"))
-            && (!matches!(id, "open_application" | "close_application" | "open_user_folder" | "open_local_item" | "show_pdf_match" | "compose_image_pdf" | "export_pdf_tables" | "open_browser_tab" | "watch_browser_download" | "inspect_application" | "share_with_companion" | "share_with_device") || cfg!(target_os = "macos"))
+            && (!matches!(id, "read_image_text" | crate::browser_form::INSPECT | crate::browser_form::FILL | crate::application_capabilities::TOOL | crate::document_review::TOOL | crate::document_image::TOOL | crate::editor_line_wrap::TOOL | crate::session_restore::TOOL | crate::workspace_capture::TOOL) || cfg!(target_os = "macos"))
+            && (!matches!(id, "open_application" | "close_application" | "open_user_folder" | "open_local_item" | "show_pdf_match" | "compose_image_pdf" | crate::pdf_assembly::MERGE_TOOL | "export_pdf_tables" | "open_browser_tab" | "watch_browser_download" | "inspect_application" | "share_with_companion" | "share_with_device" | crate::editor_watch::TOOL) || cfg!(target_os = "macos"))
             && (id != "move_file" || cfg!(target_os = "macos")),
         supported_platforms: vec!["macos".into()],
     }).collect()
@@ -624,9 +690,12 @@ fn tool_description(id: &str) -> &'static str {
             "Copy, paste, select all, undo, redo, or save in the current or named foreground Mac app."
         }
         "fetch_public" => "Fetch bounded content from a public HTTPS URL.",
+        crate::public_research::TOOL => "Research a standalone public question and cite the evidence. Use exact HTTPS sources explicitly supplied in the request or search the public web.",
         "inspect_browser_page" => {
             "Read the active paired page's title, URL, visible text, and labeled controls."
         }
+        crate::browser_form::INSPECT => "Find remaining blank fields and choices in a partially completed application or form in the paired browser.",
+        crate::browser_form::FILL => "Finish blank fields in a partly completed web form or application using provided answers. Preserve completed fields and ask for final review.",
         "search_browser_page" => {
             "Search a visible field on the active paired page using its GET search form."
         }
@@ -635,7 +704,13 @@ fn tool_description(id: &str) -> &'static str {
             "Control the active paired Chrome tab or window and verify its resulting state."
         }
         "read_file" => "Read bounded text or supported document content from one authorized file.",
+        "read_image_text" => "Read or extract text from an exact local image or screenshot with on-device OCR. It produces a verified result for other tools.",
         "read_documents" => "Read an exact set of documents for one comparison or synthesis. Use it as the only call in the turn.",
+        crate::session_restore::TOOL => "Reopen a previous working session from verified activity on one date or from the latest saved session for a named project. Propose it on its own.",
+        crate::workspace_capture::TOOL => "Save a named working session for the explicitly requested current app or paired Chrome window. Propose it on its own.",
+        crate::file_activity::TOOL => "Show Sage’s verified file changes for a requested local time range. Use this alone and supply the exact dates and any requested operation or absolute folder.",
+        crate::stored_data::TOOL => "Show the categories and counts of information Sage retains on this Mac. Use this alone when the user asks to see their stored data.",
+        crate::sage_preferences::TOOL => "Turn off one explicitly requested Sage feature. Cloud inference and wake-word listening are separate settings.",
         "organize_folder" => "Group files by extension or topic, or rename one Chrome download by date and topic. Use one call.",
         "list_directory" => {
             "List unfiltered entry names and types in one authorized folder, in bounded pages."
@@ -663,23 +738,33 @@ fn tool_description(id: &str) -> &'static str {
         "open_local_item" => {
             "Open an exact local document or folder in its default or requested installed app and verify the focused window path."
         }
+        crate::document_image::TOOL => crate::document_image::DESCRIPTION,
+        crate::editor_line_wrap::TOOL => crate::editor_line_wrap::DESCRIPTION,
         "show_pdf_match" => {
             "Find a literal phrase or a passage about a specified subject in an exact or current local PDF. Show verified source text in Sage's PDF viewer."
         }
         "compose_image_pdf" => {
             "Combine exact local images in their requested order into one new PDF. Verifies each page and returns the exact published path."
         }
+        crate::pdf_assembly::MERGE_TOOL => {
+            "Merge exact local static PDFs in the requested order into one new PDF, preserving original page content."
+        }
         "export_pdf_tables" => {
-            "Export detected ruled and aligned borderless PDF tables to one new .xlsx workbook using selectable text or local OCR. Verifies the workbook and marks inferred columns for review."
+            "Export ruled and aligned borderless tables from a PDF to a new XLSX using text or local OCR. Checks workbook cells and flags inferred columns."
+        }
+        crate::editor_watch::TOOL => {
+            "Watch the current editor while the user writes. After approval, give suggestions on visible text with the local model without editing or changing focus."
         }
         "watch_browser_download" => {
             "Wait for one existing Chrome download, or find the most recent completed download, optionally by file type. Returns the verified local path."
         }
         "inspect_application" => "Read visible controls in a named foreground Mac application.",
+        crate::document_review::TOOL => "Compare documents in one folder and save a cited Markdown review with the requested dimensions.",
+        crate::application_capabilities::TOOL => "Find which installed Mac apps offer an operation using declared services, commands, and previously verified controls.",
         "activate_application_control" => {
             "Press one exact-label native control and verify a requested visibility change."
         }
-        "type_text" => "Type exact approved text into a named accessible text field.",
+        "type_text" => "Insert, paste or copy requested text into the focused field of a specified app. Accepts exact literal text or the full text from a verified result.",
         "set_application_control" => {
             "Set a previously learned native control to an exact Boolean or numeric value."
         }
@@ -873,10 +958,10 @@ mod tests {
             .unwrap();
         assert_eq!(feature.enabled, cfg!(target_os = "macos"));
         assert_eq!(feature.supported_platforms, ["macos"]);
-        assert_eq!(
-            feature.input_schema["properties"]["text"]["maxLength"],
-            4096
-        );
+        let text = &feature.input_schema["properties"]["text"]["anyOf"];
+        assert_eq!(text[0]["type"], "string");
+        assert_eq!(text[0]["maxLength"], 4096);
+        assert_eq!(text[1]["required"], json!(["from_action"]));
     }
 
     #[test]

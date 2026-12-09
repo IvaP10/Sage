@@ -7,27 +7,40 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::contracts::{DataLabel, Verdict};
+use crate::contracts::{DataLabel, ToolResult, Verdict};
 use crate::domain::{Action, ActionGraph, ActionProposal, ActionStatus, Task};
 use crate::error::{CoreError, CoreResult};
+use crate::model::PlanningContext;
+use crate::model_arguments::{ArgumentFeedback, ArgumentIssue};
 use crate::storage::LocalStore;
 
 #[path = "plan_path_binding.rs"]
 mod path_binding;
 pub(crate) use path_binding::{
-    PATH_RECIPE_KEY, bind_verified_path, path_schema, require_verified_path_stamp,
+    PATH_RECIPE_KEY, bind_verified_path, describe_retained_paths, path_prerequisite, path_schema,
+    require_verified_image_pin, require_verified_path_stamp, retained_path_source,
 };
 
 pub(crate) const RECIPE_KEY: &str = "plan_content_v1";
 const MATERIALIZATION_KEY: &str = "plan_content_materialization_v1";
+const RETAINED_TEXT_KEY: &str = "plan_retained_text_source_v1";
 const MAX_PARTS: usize = 32;
 const MAX_CONTENT_BYTES: usize = 1_048_576;
 const MAX_RECIPE_BYTES: usize = crate::model::MAX_TURN_BYTES;
+pub(crate) const MAX_INSERT_BYTES: usize = 4_096;
+const UNBOUND_INSERT: &str = "__sage_verified_text_input__";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DraftContent {
     parts: Vec<DraftPart>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DraftText {
+    Earlier { from_action: usize },
+    Retained { from_result: Uuid },
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +101,235 @@ pub(crate) fn content_schema() -> Value {
     ]})
 }
 
+pub(crate) fn insertion_schema() -> Value {
+    json!({"anyOf":[
+        {"type":"string","minLength":1,"maxLength":MAX_INSERT_BYTES},
+        {"type":"object","additionalProperties":false,"required":["from_action"],
+         "description":"Insert the complete verified text of this earlier direct prerequisite. Add its zero-based index to depends_on.",
+         "properties":{"from_action":{"type":"integer","minimum":0,"maximum":crate::model::MAX_PLAN_ACTIONS-1}}}
+    ]})
+}
+
+pub(crate) fn describe_retained_text(task: &Task, planning: &mut PlanningContext) {
+    let sources = task
+        .current_actions()
+        .filter_map(|(id, _)| {
+            let (_, result) = verified_source(task, *id, has_text_output)?;
+            let (_, _, bytes) = text_artifact(result, MAX_INSERT_BYTES).ok()?;
+            (bytes > 0).then_some(*id)
+        })
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        return;
+    }
+    planning.current_state["verified_text_sources"] = json!(sources);
+    if let Some(tool) = planning
+        .available_tools
+        .iter_mut()
+        .find(|tool| tool.name == "type_text")
+        && let Some(branches) = tool
+            .input_schema
+            .pointer_mut("/properties/text/anyOf")
+            .and_then(Value::as_array_mut)
+    {
+        branches.push(json!({
+            "type":"object","additionalProperties":false,"required":["from_result"],
+            "description":"Insert exact text from a completed result of this task.",
+            "properties":{"from_result":{"type":"string","enum":sources}}
+        }));
+    }
+    planning.trusted_constraints.push(
+        "verified_text_sources lists confirmed action IDs in this task. When the user's remaining request transfers exact text already read, use type_text with text {from_result: that ID}. If its definition is missing, load it. Use the verified result directly without repeating the read or transcribing the tool reply into literal text.".into(),
+    );
+}
+
+pub(crate) struct RequestedInsertion {
+    source: Uuid,
+    application: String,
+    completed: Option<(String, String)>,
+}
+
+impl RequestedInsertion {
+    /// Bind an explicitly identified caret and its exact text source.
+    pub(crate) fn describe(
+        task: &Task,
+        planning: &mut PlanningContext,
+        source: Uuid,
+    ) -> Option<Self> {
+        let request = task
+            .request
+            .trim()
+            .trim_end_matches(['.', '!', '?'])
+            .trim_end();
+        let normalized = request.to_ascii_lowercase();
+        let (delimiter, index) = [" at the cursor in ", " into the focused field in "]
+            .into_iter()
+            .find_map(|delimiter| normalized.rfind(delimiter).map(|index| (delimiter, index)))?;
+        let unquoted = crate::share_reference::unquoted_text(&request[..index]);
+        let words = unquoted.split_whitespace().collect::<Vec<_>>();
+        let mut operations = words.iter().enumerate().filter_map(|(index, word)| {
+            matches!(*word, "insert" | "paste" | "copy" | "type").then_some(index)
+        });
+        let operation = operations.next()?;
+        if operations.next().is_some() {
+            return None;
+        }
+        let reference = &words[operation + 1..];
+        if !reference.contains(&"text")
+            || !reference.iter().any(|word| {
+                matches!(
+                    *word,
+                    "its" | "exact" | "recognized" | "extracted" | "verbatim"
+                )
+            })
+            || reference
+                .iter()
+                .any(|word| matches!(*word, "and" | "or" | "then" | "except"))
+        {
+            return None;
+        }
+        let application = request[index + delimiter.len()..].trim();
+        let application = if application.starts_with('"') {
+            let (name, rest) = crate::intent::quoted_literal(application)?;
+            rest.is_empty().then_some(name)?
+        } else {
+            crate::intent::application_literal(application)?
+        };
+        Self::describe_application(task, planning, source, application, None)
+    }
+
+    pub(crate) fn describe_application(
+        task: &Task,
+        planning: &mut PlanningContext,
+        source: Uuid,
+        application: &str,
+        expected_identifier: Option<&str>,
+    ) -> Option<Self> {
+        let (_, result) = verified_source(task, source, has_text_output)?;
+        let (_, _, bytes) = text_artifact(result, MAX_INSERT_BYTES).ok()?;
+        if bytes == 0 {
+            return None;
+        }
+        let action = Action::TypeText {
+            application: application.into(),
+            selector: None,
+            text: UNBOUND_INSERT.into(),
+            sensitive: false,
+        };
+        crate::features::validate(&action).ok()?;
+        let completed = task.current_actions().find_map(|(id, state)| {
+            let Action::TypeText {
+                application,
+                text,
+                selector: None,
+                ..
+            } = &state.proposal.action
+            else {
+                return None;
+            };
+            (state.status == ActionStatus::Succeeded
+                && expected_identifier.is_none_or(|identifier| application == identifier)
+                && verified_insertion(&state.proposal)
+                && task
+                    .dependencies
+                    .get(id)
+                    .is_some_and(|deps| deps.contains(&source))
+                && recipe(&state.proposal).ok().flatten().is_some_and(|recipe| {
+                    matches!(recipe.parts.as_slice(), [ContentPart::ResultText { action_id }] if *action_id == source)
+                })
+                && task.tool_results.iter().any(|result| {
+                    result.action_id == *id
+                        && result.tool == "type_text"
+                        && result.verdict == Verdict::Confirmed
+                        && result.label.scope_id == task.id
+                }))
+            .then(|| {
+                (
+                    application.clone(),
+                    format!("{:x}", Sha256::digest(text.as_bytes())),
+                )
+            })
+        });
+        let requested = Self {
+            source,
+            application: application.into(),
+            completed,
+        };
+        if !requested.pending() {
+            planning.trusted_constraints.push(
+                "The reviewed source text has already been inserted at the explicitly requested caret. The read and insertion have confirmed results. Report that outcome and handle only other parts of the user_request that still need work.".into(),
+            );
+            return Some(requested);
+        }
+        let tool = planning
+            .available_tools
+            .iter_mut()
+            .find(|tool| tool.name == "type_text")?;
+        tool.input_schema["properties"]["application"]["const"] = json!(application);
+        tool.input_schema["properties"]["selector"]["const"] = Value::Null;
+        tool.input_schema["properties"]["text"] =
+            json!({"type":"object","const":{"from_result":source}});
+        tool.description = "Insert the complete recognized text at the exact app's requested caret. Source and destination are already bound. Use an empty argument object.".into();
+        planning.current_state[crate::tool_discovery::PREPARED_SCHEMA] = json!("type_text");
+        Some(requested)
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.completed.is_none()
+    }
+
+    pub(crate) fn validate_proposals(&self, graph: &ActionGraph) -> CoreResult<()> {
+        for node in &graph.nodes {
+            let Action::TypeText {
+                application,
+                selector,
+                sensitive,
+                text,
+                ..
+            } = &node.proposal.action
+            else {
+                continue;
+            };
+            if let Some((canonical, digest)) = &self.completed {
+                if (application.eq_ignore_ascii_case(canonical)
+                    || application.eq_ignore_ascii_case(&self.application))
+                    && selector.is_none()
+                    && (retained_text_source(&node.proposal)? == Some(self.source)
+                        || &format!("{:x}", Sha256::digest(text.as_bytes())) == digest)
+                {
+                    return Err(CoreError::ModelArguments(ArgumentFeedback {
+                        tool: "type_text".into(),
+                        issues: vec![ArgumentIssue {
+                            path: "/text".into(),
+                            problem: "The exact text was already inserted and verified at this requested caret. Do not repeat the edit.".into(),
+                        }],
+                    }));
+                }
+                continue;
+            }
+            let field = if *application != self.application {
+                "/application"
+            } else if selector.is_some() {
+                "/selector"
+            } else if *sensitive || retained_text_source(&node.proposal)? != Some(self.source) {
+                "/text"
+            } else {
+                continue;
+            };
+            return Err(CoreError::ModelArguments(ArgumentFeedback {
+                tool: "type_text".into(),
+                issues: vec![ArgumentIssue {
+                    path: field.into(),
+                    problem:
+                        "Use the already bound recognized text and explicitly named app's caret."
+                            .into(),
+                }],
+            }));
+        }
+        Ok(())
+    }
+}
+
 /// Convert array positions to fresh Core IDs before creating the live graph.
 /// The native Action keeps its closed, string-only payload contract.
 pub(crate) fn bind_draft(
@@ -100,13 +342,35 @@ pub(crate) fn bind_draft(
     if let Some(binding) = path_binding::bind_draft(kind, payload, index, ids, dependencies)? {
         return Ok(binding);
     }
-    if kind != "write_file" || !payload.get("content").is_some_and(Value::is_object) {
-        return Ok(BTreeMap::new());
-    }
-    let draft: DraftContent = serde_json::from_value(payload["content"].clone())
-        .map_err(|_| invalid("invalid typed content parts"))?;
-    let parts = draft
-        .parts
+    let (field, placeholder, parts) = match kind {
+        "write_file" if payload["content"].is_object() => {
+            let draft: DraftContent = serde_json::from_value(payload["content"].clone())
+                .map_err(|_| invalid("invalid typed content parts"))?;
+            ("content", "", draft.parts)
+        }
+        "type_text" if payload["text"].is_object() => {
+            let draft: DraftText = serde_json::from_value(payload["text"].clone())
+                .map_err(|_| invalid("invalid verified text reference"))?;
+            match draft {
+                DraftText::Earlier { from_action } => (
+                    "text",
+                    UNBOUND_INSERT,
+                    vec![DraftPart::ResultText {
+                        action: from_action,
+                    }],
+                ),
+                DraftText::Retained { from_result } => {
+                    payload["text"] = json!(UNBOUND_INSERT);
+                    return Ok(BTreeMap::from([(
+                        RETAINED_TEXT_KEY.into(),
+                        from_result.to_string(),
+                    )]));
+                }
+            }
+        }
+        _ => return Ok(BTreeMap::new()),
+    };
+    let parts = parts
         .into_iter()
         .map(|part| match part {
             DraftPart::Literal { text } => Ok(ContentPart::Literal { text }),
@@ -128,7 +392,7 @@ pub(crate) fn bind_draft(
     if serialized.len() > MAX_RECIPE_BYTES {
         return Err(invalid("content recipe exceeds its input bound"));
     }
-    payload["content"] = json!("");
+    payload[field] = json!(placeholder);
     Ok(BTreeMap::from([(RECIPE_KEY.into(), serialized)]))
 }
 
@@ -168,6 +432,11 @@ impl ContentRecipe {
 }
 
 fn recipe(proposal: &ActionProposal) -> CoreResult<Option<ContentRecipe>> {
+    if proposal.metadata.contains_key(RETAINED_TEXT_KEY) {
+        return Err(invalid(
+            "the retained text source has not been bound to the live task",
+        ));
+    }
     let Some(serialized) = proposal.metadata.get(RECIPE_KEY) else {
         if proposal.metadata.contains_key(MATERIALIZATION_KEY) {
             return Err(invalid("materialization has no content recipe"));
@@ -175,7 +444,10 @@ fn recipe(proposal: &ActionProposal) -> CoreResult<Option<ContentRecipe>> {
         return Ok(None);
     };
     if serialized.len() > MAX_RECIPE_BYTES
-        || !matches!(proposal.action, Action::WriteFile { .. })
+        || !matches!(
+            proposal.action,
+            Action::WriteFile { .. } | Action::TypeText { .. }
+        )
         || proposal
             .metadata
             .keys()
@@ -186,24 +458,49 @@ fn recipe(proposal: &ActionProposal) -> CoreResult<Option<ContentRecipe>> {
     let recipe: ContentRecipe =
         serde_json::from_str(serialized).map_err(|_| invalid("malformed content recipe"))?;
     recipe.validate()?;
+    if matches!(proposal.action, Action::TypeText { .. })
+        && !matches!(recipe.parts.as_slice(), [ContentPart::ResultText { .. }])
+    {
+        return Err(invalid(
+            "focused insertion needs one complete verified text source",
+        ));
+    }
     Ok(Some(recipe))
 }
 
 pub(crate) fn has_input(proposal: &ActionProposal) -> bool {
     proposal.metadata.contains_key(RECIPE_KEY)
         || proposal.metadata.contains_key(MATERIALIZATION_KEY)
+        || proposal.metadata.contains_key(RETAINED_TEXT_KEY)
         || path_binding::has_input(proposal)
 }
 
 pub(crate) fn binds_operand(proposal: &ActionProposal, pointer: &str) -> bool {
     match pointer {
-        "/content" => {
+        "/content" if matches!(proposal.action, Action::WriteFile { .. }) => {
             proposal.metadata.contains_key(RECIPE_KEY)
                 || proposal.metadata.contains_key(MATERIALIZATION_KEY)
         }
+        "/text" => verified_insertion(proposal),
         "/path" => path_binding::has_input(proposal),
         _ => false,
     }
+}
+
+pub(crate) fn verified_insertion(proposal: &ActionProposal) -> bool {
+    matches!(proposal.action, Action::TypeText { .. })
+        && (proposal.metadata.contains_key(RECIPE_KEY)
+            || proposal.metadata.contains_key(RETAINED_TEXT_KEY))
+}
+
+pub(crate) fn insertion_prerequisite(proposal: &ActionProposal) -> CoreResult<Option<Uuid>> {
+    if !verified_insertion(proposal) {
+        return Ok(None);
+    }
+    if let Some(source) = retained_text_source(proposal)? {
+        return Ok(Some(source));
+    }
+    Ok(recipe(proposal)?.and_then(|recipe| recipe.sources().into_iter().next()))
 }
 
 pub(crate) fn validate_materialized(proposal: &ActionProposal) -> CoreResult<()> {
@@ -216,8 +513,10 @@ pub(crate) fn validate_materialized(proposal: &ActionProposal) -> CoreResult<()>
         .get(MATERIALIZATION_KEY)
         .and_then(|value| serde_json::from_str(value).ok())
         .ok_or_else(|| invalid("content has not been materialized from verified results"))?;
-    let Action::WriteFile { content, .. } = &proposal.action else {
-        unreachable!()
+    let (content, limit) = match &proposal.action {
+        Action::WriteFile { content, .. } => (content, MAX_CONTENT_BYTES),
+        Action::TypeText { text, .. } => (text, MAX_INSERT_BYTES),
+        _ => unreachable!(),
     };
     let ids = bound
         .sources
@@ -233,7 +532,7 @@ pub(crate) fn validate_materialized(proposal: &ActionProposal) -> CoreResult<()>
         || bound.sources.iter().any(|source| {
             source.artifact_id.is_nil()
                 || !crate::features::valid_lower_hex_digest(&source.sha256)
-                || source.bytes > MAX_CONTENT_BYTES as u64
+                || source.bytes > limit as u64
                 || !bound
                     .label
                     .source_ids
@@ -257,6 +556,17 @@ pub(crate) fn template_preview(
     let Some(recipe) = recipe(proposal)? else {
         return Ok(None);
     };
+    if let Action::TypeText { application, .. } = &proposal.action {
+        let [ContentPart::ResultText { action_id }] = recipe.parts.as_slice() else {
+            unreachable!()
+        };
+        let step = step_numbers
+            .get(action_id)
+            .ok_or_else(|| invalid("preview source is outside the displayed steps"))?;
+        return Ok(Some(format!(
+            "Insert the complete text from step {step} into the focused field in {application}"
+        )));
+    }
     let Action::WriteFile {
         path, overwrite, ..
     } = &proposal.action
@@ -311,12 +621,86 @@ pub(crate) fn output_label(task: &Task, proposal: &ActionProposal) -> CoreResult
 }
 
 fn has_text_output(action: &Action) -> bool {
-    matches!(action, Action::ReadFile { .. } | Action::FetchPublic { .. })
+    matches!(
+        action,
+        Action::ReadFile { .. } | Action::ReadImageText { .. } | Action::FetchPublic { .. }
+    )
+}
+
+fn retained_text_source(proposal: &ActionProposal) -> CoreResult<Option<Uuid>> {
+    let Some(source) = proposal.metadata.get(RETAINED_TEXT_KEY) else {
+        return Ok(None);
+    };
+    if !matches!(&proposal.action, Action::TypeText { text, .. } if text == UNBOUND_INSERT)
+        || proposal.metadata.contains_key(RECIPE_KEY)
+        || proposal.metadata.contains_key(MATERIALIZATION_KEY)
+        || path_binding::has_input(proposal)
+        || proposal
+            .metadata
+            .keys()
+            .any(|key| key.starts_with("procedure_"))
+    {
+        return Err(invalid("invalid retained text input"));
+    }
+    source
+        .parse::<Uuid>()
+        .ok()
+        .filter(|id| !id.is_nil() && *id != proposal.id)
+        .map(Some)
+        .ok_or_else(|| invalid("invalid retained text source ID"))
+}
+
+pub(crate) fn reject_retained_inputs(graph: &ActionGraph) -> CoreResult<()> {
+    if graph.nodes.iter().any(|node| {
+        node.proposal.metadata.contains_key(RETAINED_TEXT_KEY)
+            || path_binding::has_retained(&node.proposal)
+    }) {
+        return Err(invalid(
+            "a retained input needs a confirmed source in the running task",
+        ));
+    }
+    Ok(())
+}
+
+/// Convert a reference to a completed result into an ordinary dependency before
+/// admitting the plan. Captured workflows will then re-read the source.
+pub(crate) fn bind_retained_inputs(task: &Task, graph: &mut ActionGraph) -> CoreResult<()> {
+    for node in &mut graph.nodes {
+        path_binding::bind_retained(task, node)?;
+        let Some(id) = retained_text_source(&node.proposal)? else {
+            continue;
+        };
+        let (_, result) = verified_source(task, id, has_text_output).ok_or_else(|| {
+            invalid("the retained text does not belong to a confirmed step in this task")
+        })?;
+        let (_, _, bytes) = text_artifact(result, MAX_INSERT_BYTES)?;
+        if bytes == 0 {
+            return Err(invalid("the retained text is empty"));
+        }
+        let recipe = ContentRecipe {
+            version: 1,
+            parts: vec![ContentPart::ResultText { action_id: id }],
+        };
+        node.proposal.metadata.remove(RETAINED_TEXT_KEY);
+        node.proposal
+            .metadata
+            .insert(RECIPE_KEY.into(), serde_json::to_string(&recipe)?);
+        node.depends_on.insert(id);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_graph(graph: &ActionGraph) -> CoreResult<()> {
     for node in &graph.nodes {
         path_binding::validate_node(graph, node)?;
+        if let Some(id) = retained_text_source(&node.proposal)? {
+            if graph.nodes.iter().any(|source| source.proposal.id == id) {
+                return Err(invalid(
+                    "a retained result must have completed before this plan",
+                ));
+            }
+            continue;
+        }
         if let Some(recipe) = recipe(&node.proposal)? {
             for id in recipe.sources() {
                 let source = graph
@@ -340,14 +724,23 @@ fn exact_prerequisite<'a>(
     proposal: &ActionProposal,
     id: Uuid,
     produces: fn(&Action) -> bool,
-) -> Option<(&'a ActionProposal, &'a crate::contracts::ToolResult)> {
-    if proposal.task_id != task.id || !task.action_is_current(proposal.id) {
+) -> Option<(&'a ActionProposal, &'a ToolResult)> {
+    if proposal.task_id != task.id
+        || !task.action_is_current(proposal.id)
+        || !task.dependencies.get(&proposal.id)?.contains(&id)
+    {
         return None;
     }
-    let dependencies = task.dependencies.get(&proposal.id)?;
+    verified_source(task, id, produces)
+}
+
+pub(crate) fn verified_source(
+    task: &Task,
+    id: Uuid,
+    produces: impl FnOnce(&Action) -> bool,
+) -> Option<(&ActionProposal, &ToolResult)> {
     let state = task.actions.get(&id).filter(|state| {
-        dependencies.contains(&id)
-            && task.action_is_current(id)
+        task.action_is_current(id)
             && state.status == ActionStatus::Succeeded
             && state.proposal.task_id == task.id
             && produces(&state.proposal.action)
@@ -366,6 +759,30 @@ fn exact_prerequisite<'a>(
         .next()
         .is_none()
         .then_some((&state.proposal, result))
+}
+
+pub(crate) fn text_artifact(result: &ToolResult, limit: usize) -> CoreResult<(Uuid, &str, u64)> {
+    if result
+        .output
+        .get("complete")
+        .is_some_and(|value| value != &Value::Bool(true))
+    {
+        return Err(invalid("source document extraction is incomplete"));
+    }
+    let artifact_id: Uuid = result.output["artifact_ref"]
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .filter(|id: &Uuid| !id.is_nil())
+        .ok_or_else(|| invalid("source has no retained full text"))?;
+    let sha256 = result.output["artifact_sha256"]
+        .as_str()
+        .filter(|digest| crate::features::valid_lower_hex_digest(digest))
+        .ok_or_else(|| invalid("source has no bound full-text digest"))?;
+    let bytes = result.output["artifact_bytes"]
+        .as_u64()
+        .filter(|bytes| *bytes <= limit as u64)
+        .ok_or_else(|| invalid("source text exceeds the destination's content limit"))?;
+    Ok((artifact_id, sha256, bytes))
 }
 
 /// Uses full owner/digest-checked artifacts, never lossy/redacted chat excerpts.
@@ -390,6 +807,11 @@ pub(crate) fn materialize(
     }
     let mut texts = BTreeMap::new();
     let mut sources = Vec::new();
+    let limit = if verified_insertion(proposal) {
+        MAX_INSERT_BYTES
+    } else {
+        MAX_CONTENT_BYTES
+    };
     let mut total_bytes = recipe
         .parts
         .iter()
@@ -401,32 +823,7 @@ pub(crate) fn materialize(
     for id in recipe.sources() {
         let (_, result) = exact_prerequisite(task, proposal, id, has_text_output)
             .ok_or_else(|| invalid("source has no exact verified result"))?;
-        if result
-            .output
-            .get("complete")
-            .is_some_and(|value| value != &Value::Bool(true))
-        {
-            return Err(invalid("source document extraction is incomplete"));
-        }
-        let artifact_id: Uuid = result
-            .output
-            .get("artifact_ref")
-            .and_then(Value::as_str)
-            .and_then(|value| value.parse().ok())
-            .filter(|id: &Uuid| !id.is_nil())
-            .ok_or_else(|| invalid("source has no retained full text"))?;
-        let sha256 = result
-            .output
-            .get("artifact_sha256")
-            .and_then(Value::as_str)
-            .filter(|digest| crate::features::valid_lower_hex_digest(digest))
-            .ok_or_else(|| invalid("source has no bound full-text digest"))?;
-        let bytes = result
-            .output
-            .get("artifact_bytes")
-            .and_then(Value::as_u64)
-            .filter(|bytes| *bytes <= MAX_CONTENT_BYTES as u64)
-            .ok_or_else(|| invalid("source text exceeds the file-content bound"))?;
+        let (artifact_id, sha256, bytes) = text_artifact(result, limit)?;
         let copies = recipe
             .parts
             .iter()
@@ -435,8 +832,10 @@ pub(crate) fn materialize(
             )
             .count();
         let contribution = bytes as usize * copies;
-        if contribution > MAX_CONTENT_BYTES.saturating_sub(total_bytes) {
-            return Err(invalid("assembled text exceeds one MiB"));
+        if contribution > limit.saturating_sub(total_bytes) {
+            return Err(invalid(
+                "assembled text exceeds the destination's content limit",
+            ));
         }
         total_bytes += contribution;
         let body = store.read_artifact_for_task(artifact_id, task.id, sha256)?;
@@ -460,19 +859,29 @@ pub(crate) fn materialize(
             ContentPart::Literal { text } => text,
             ContentPart::ResultText { action_id } => &texts[action_id],
         };
-        if text.len() > MAX_CONTENT_BYTES.saturating_sub(content.len()) {
-            return Err(invalid("assembled text exceeds one MiB"));
+        if text.len() > limit.saturating_sub(content.len()) {
+            return Err(invalid(
+                "assembled text exceeds the destination's content limit",
+            ));
         }
         content.push_str(text);
     }
+    if verified_insertion(proposal)
+        && content.chars().any(|ch| {
+            (ch.is_control() && !matches!(ch, '\n' | '\t'))
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(invalid(
+            "the verified text contains unsupported control characters",
+        ));
+    }
     let mut prepared = proposal.clone();
     let label = output_label(task, proposal)?;
-    let Action::WriteFile {
-        content: destination,
-        ..
-    } = &mut prepared.action
-    else {
-        unreachable!()
+    let destination = match &mut prepared.action {
+        Action::WriteFile { content, .. } => content,
+        Action::TypeText { text, .. } => text,
+        _ => unreachable!(),
     };
     *destination = content;
     let materialization = Materialization {
@@ -518,8 +927,10 @@ pub(crate) fn rebind_template(
 pub(crate) fn clear_materialized_content(proposal: &mut ActionProposal) -> CoreResult<()> {
     path_binding::clear_materialized(proposal)?;
     if recipe(proposal)?.is_some() {
-        if let Action::WriteFile { content, .. } = &mut proposal.action {
-            content.clear();
+        match &mut proposal.action {
+            Action::WriteFile { content, .. } => content.clear(),
+            Action::TypeText { text, .. } => *text = UNBOUND_INSERT.into(),
+            _ => unreachable!(),
         }
         proposal.metadata.remove(MATERIALIZATION_KEY);
     }

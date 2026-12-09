@@ -15,8 +15,12 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-#[path = "image_pdf_worker.rs"]
-pub(crate) mod image_pdf;
+#[path = "image_text_worker.rs"]
+pub(crate) mod image_text;
+#[path = "pdf_assembly_worker.rs"]
+pub(crate) mod pdf_assembly;
+#[path = "pdf_location_worker.rs"]
+pub(crate) mod pdf_location;
 #[path = "table_document_worker.rs"]
 pub(crate) mod pdf_tables;
 
@@ -160,6 +164,17 @@ impl DocumentExtraction {
     }
 }
 
+pub(crate) fn display_location(location: String) -> String {
+    match location.split_once(':') {
+        Some((kind @ ("page" | "slide" | "paragraph"), number))
+            if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            format!("{kind} {number}")
+        }
+        _ => location,
+    }
+}
+
 fn push_region(target: &mut String, region: Option<DocumentRegion>, maximum: usize) -> bool {
     let Some(region) = region else { return true };
     let label = format!(
@@ -190,19 +205,32 @@ pub async fn extract(
     format: DocumentFormat,
     source: Vec<u8>,
 ) -> crate::CoreResult<DocumentExtraction> {
-    extract_document(format, source, true).await
+    extract_document(format, source, PdfOcr::BestEffort).await
 }
 
 pub(crate) async fn extract_pdf_text_layer(
     source: Vec<u8>,
 ) -> crate::CoreResult<DocumentExtraction> {
-    extract_document(DocumentFormat::Pdf, source, false).await
+    extract_document(DocumentFormat::Pdf, source, PdfOcr::Disabled).await
+}
+
+pub(crate) async fn extract_pdf_navigation_text(
+    source: Vec<u8>,
+) -> crate::CoreResult<DocumentExtraction> {
+    extract_document(DocumentFormat::Pdf, source, PdfOcr::Required).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfOcr {
+    Disabled,
+    BestEffort,
+    Required,
 }
 
 async fn extract_document(
     format: DocumentFormat,
     source: Vec<u8>,
-    allow_ocr: bool,
+    ocr_mode: PdfOcr,
 ) -> crate::CoreResult<DocumentExtraction> {
     let source = Zeroizing::new(source);
     if source.is_empty() || source.len() > MAX_SOURCE_BYTES {
@@ -341,7 +369,7 @@ async fn extract_document(
     }
     let mut extraction = result?;
     if format == DocumentFormat::Pdf && !extraction.ocr_pages.is_empty() {
-        if !allow_ocr {
+        if ocr_mode == PdfOcr::Disabled {
             extraction.complete = false;
             extraction.ocr_pages.clear();
             return Ok(extraction);
@@ -350,6 +378,11 @@ async fn extract_document(
         #[cfg(target_os = "macos")]
         match extract_scanned_pdf_pages(source.as_slice(), &pages).await {
             Ok(ocr) => {
+                if !ocr.complete && ocr_mode == PdfOcr::Required {
+                    return Err(crate::CoreError::VerificationFailed(
+                        "The scanned PDF could not be read completely for passage search".into(),
+                    ));
+                }
                 extraction.complete &= ocr.complete;
                 let mut text_bytes = extraction
                     .sections
@@ -374,10 +407,16 @@ async fn extract_document(
                         .unwrap_or(u32::MAX)
                 });
             }
+            Err(error) if ocr_mode == PdfOcr::Required => return Err(error),
             Err(_) => extraction.complete = false,
         }
         #[cfg(not(target_os = "macos"))]
         {
+            if ocr_mode == PdfOcr::Required {
+                return Err(crate::CoreError::ExecutorUnavailable(
+                    "Scanned PDF search needs the macOS OCR helper.".into(),
+                ));
+            }
             extraction.complete = false;
         }
     }
@@ -408,7 +447,6 @@ async fn extract_scanned_pdf_pages(
             "Scanned PDF OCR request exceeded its page or byte limits".into(),
         ));
     }
-    let worker = ocr_worker_path()?;
     let source_digest = sha2::Sha256::digest(source);
     let expected_sha256 = format!("{source_digest:x}");
     let mut nonce = [0_u8; 32];
@@ -433,6 +471,27 @@ async fn extract_scanned_pdf_pages(
     }
     request.extend_from_slice(source);
 
+    let (status, payload) =
+        pdf_ocr_exchange(&request, OCR_RESPONSE_MAGIC, &nonce, MAX_RESPONSE_BYTES).await?;
+    if status != 0 {
+        return Err(crate::CoreError::ExecutionFailed(
+            "Scanned PDF text could not be extracted within the configured limits".into(),
+        ));
+    }
+    let result: PDFOCRResponse = serde_json::from_slice(&payload)
+        .map_err(|_| crate::CoreError::VerificationFailed("PDF OCR result was malformed".into()))?;
+    validate_pdf_ocr_response(&result, pages, &expected_sha256)?;
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+async fn pdf_ocr_exchange(
+    request: &[u8],
+    response_magic: &[u8; 8],
+    nonce: &[u8; 32],
+    response_limit: usize,
+) -> crate::CoreResult<(u8, Zeroizing<Vec<u8>>)> {
+    let worker = ocr_worker_path()?;
     let mut command = Command::new(&worker);
     command
         .env_clear()
@@ -460,7 +519,7 @@ async fn extract_scanned_pdf_pages(
         let mut stdin = child.stdin.take().ok_or_else(|| {
             crate::CoreError::ExecutionFailed("PDF OCR input was unavailable".into())
         })?;
-        stdin.write_all(&request).await.map_err(|_| {
+        stdin.write_all(request).await.map_err(|_| {
             crate::CoreError::ExecutionFailed("PDF OCR input was interrupted".into())
         })?;
         stdin.shutdown().await.map_err(|_| {
@@ -474,7 +533,7 @@ async fn extract_scanned_pdf_pages(
         stdout.read_exact(&mut header).await.map_err(|_| {
             crate::CoreError::VerificationFailed("PDF OCR worker returned no result header".into())
         })?;
-        if &header[..8] != OCR_RESPONSE_MAGIC || header[8..40] != nonce {
+        if &header[..8] != response_magic || header[8..40] != *nonce {
             return Err(crate::CoreError::VerificationFailed(
                 "PDF OCR worker response identity did not match".into(),
             ));
@@ -482,7 +541,7 @@ async fn extract_scanned_pdf_pages(
         let length = u32::from_be_bytes(header[41..45].try_into().map_err(|_| {
             crate::CoreError::VerificationFailed("PDF OCR result length was malformed".into())
         })?) as usize;
-        if length > MAX_RESPONSE_BYTES {
+        if length > response_limit {
             return Err(crate::CoreError::VerificationFailed(
                 "PDF OCR result exceeded its byte limit".into(),
             ));
@@ -491,6 +550,12 @@ async fn extract_scanned_pdf_pages(
         stdout.read_exact(&mut payload).await.map_err(|_| {
             crate::CoreError::VerificationFailed("PDF OCR result was truncated".into())
         })?;
+        let mut trailing = [0_u8; 1];
+        if stdout.read(&mut trailing).await? != 0 {
+            return Err(crate::CoreError::VerificationFailed(
+                "Unexpected data after the PDF helper response".into(),
+            ));
+        }
         let status = child.wait().await.map_err(|_| {
             crate::CoreError::ExecutionFailed("PDF OCR worker exit could not be observed".into())
         })?;
@@ -499,16 +564,7 @@ async fn extract_scanned_pdf_pages(
                 "PDF OCR worker exited before extraction completed".into(),
             ));
         }
-        if header[40] != 0 {
-            return Err(crate::CoreError::ExecutionFailed(
-                "Scanned PDF text could not be extracted within the configured limits".into(),
-            ));
-        }
-        let result: PDFOCRResponse = serde_json::from_slice(&payload).map_err(|_| {
-            crate::CoreError::VerificationFailed("PDF OCR result was malformed".into())
-        })?;
-        validate_pdf_ocr_response(&result, pages, &expected_sha256)?;
-        Ok(result)
+        Ok((header[40], payload))
     };
     let result = timeout(WORKER_TIMEOUT, async {
         tokio::pin!(work);

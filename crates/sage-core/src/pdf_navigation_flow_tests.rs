@@ -98,6 +98,11 @@ enum Case {
     SubjectMissing,
     SubjectMissingDetail,
     SubjectDenied,
+    ScanLiteral,
+    ScanLaterText,
+    ScanSubject,
+    ScanMissing,
+    ScanWrongDigest,
 }
 
 impl Case {
@@ -108,21 +113,57 @@ impl Case {
     fn semantic(self) -> bool {
         matches!(
             self,
-            Self::Subject | Self::SubjectMissing | Self::SubjectMissingDetail | Self::SubjectDenied
+            Self::Subject
+                | Self::SubjectMissing
+                | Self::SubjectMissingDetail
+                | Self::SubjectDenied
+                | Self::ScanSubject
         )
+    }
+
+    fn scan_enabled(self) -> bool {
+        matches!(
+            self,
+            Self::ScanLiteral
+                | Self::ScanLaterText
+                | Self::ScanSubject
+                | Self::ScanMissing
+                | Self::ScanWrongDigest
+        )
+    }
+
+    fn recognized_text(self) -> bool {
+        matches!(
+            self,
+            Self::ScanLiteral | Self::ScanSubject | Self::ScanWrongDigest
+        )
+    }
+
+    fn occurrence(self) -> u32 {
+        match self {
+            Self::ScanLiteral | Self::ScanWrongDigest => 2,
+            Self::ScanLaterText => 4,
+            _ => 1,
+        }
     }
 
     fn query(self) -> &'static str {
         match self {
             Self::SubjectMissing => MISSING_SUBJECT,
             Self::SubjectMissingDetail => MISSING_DETAIL,
-            Self::Subject | Self::SubjectDenied => SUBJECT,
+            Self::Subject | Self::SubjectDenied | Self::ScanSubject => SUBJECT,
+            Self::ScanMissing => "unrelated butterfly migration",
             _ => PHRASE,
         }
     }
 
     fn page(self) -> u32 {
-        if self.semantic() { 1 } else { PAGE }
+        match self {
+            Self::ScanLiteral | Self::ScanSubject | Self::ScanWrongDigest => 2,
+            Self::ScanLaterText => 3,
+            _ if self.semantic() => 1,
+            _ => PAGE,
+        }
     }
 
     fn denies(self) -> bool {
@@ -138,11 +179,20 @@ impl Case {
                 | Self::SubjectMissing
                 | Self::SubjectMissingDetail
                 | Self::SubjectDenied
+                | Self::ScanMissing
         )
     }
 
     fn confirm(self) -> bool {
-        matches!(self, Self::Explicit | Self::Foreground | Self::Subject)
+        matches!(
+            self,
+            Self::Explicit
+                | Self::Foreground
+                | Self::Subject
+                | Self::ScanLiteral
+                | Self::ScanLaterText
+                | Self::ScanSubject
+        )
     }
 }
 
@@ -204,6 +254,17 @@ async fn local_2b_finds_a_reviewed_pdf_passage_by_subject() {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires the signed PDF helpers, isolated scan fixtures and selected local Ollama 2B"]
+async fn local_2b_navigates_scanned_passages_and_mixed_pdf_occurrences() {
+    let provider = local_2b();
+    for case in [Case::ScanLiteral, Case::ScanLaterText, Case::ScanSubject] {
+        exercise(case, Some(provider.clone())).await;
+    }
+    exercise(Case::ScanMissing, None).await;
+    exercise(Case::ScanWrongDigest, None).await;
+}
+
 fn local_2b() -> Arc<dyn ModelProvider> {
     let model = std::env::var("SAGE_PDF_TEST_MODEL").unwrap();
     assert_eq!(model, "qwen3.5:2b-q4_K_M");
@@ -259,7 +320,9 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
     let root = files.path().canonicalize().unwrap();
     let path = root.join("Charts and Results.PDF");
     let other_path = root.join("Another Study.pdf");
-    let contents = if case.semantic() {
+    let contents = if case.scan_enabled() {
+        fs::read(std::env::var_os("SAGE_PDF_SCAN_TEST_FIXTURE").unwrap()).unwrap()
+    } else if case.semantic() {
         crate::document_set::tests::pdf_fixture(
             "The introduction lists group assignment as a subject discussed elsewhere.",
             "An independent computer algorithm randomly assigned volunteers in blocks of eight.",
@@ -273,7 +336,7 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
     let action = Action::ShowPdfMatch {
         path: selected.clone(),
         query: case.query().into(),
-        occurrence: 1,
+        occurrence: case.occurrence(),
         semantic: case.semantic(),
     };
     let real_model = provider.is_some();
@@ -285,6 +348,14 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
     let session = Uuid::new_v4().to_string();
     let (requests, mut requests_rx) = mpsc::channel(8);
     let (approved, mut approved_rx) = mpsc::channel::<ApprovedStep>(1);
+    let mut features = vec![
+        FEATURE.into(),
+        PASSAGE_FEATURE.into(),
+        "native_readiness_v1".into(),
+    ];
+    if case.scan_enabled() {
+        features.push(SCAN_FEATURE.into());
+    }
     core.adapters
         .register(
             "native",
@@ -295,11 +366,7 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
                 cancellations: None,
                 terminate: tokio::sync::watch::channel(false).0,
             },
-            &[
-                FEATURE.into(),
-                PASSAGE_FEATURE.into(),
-                "native_readiness_v1".into(),
-            ],
+            &features,
         )
         .await
         .unwrap();
@@ -341,7 +408,7 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
                         assert_eq!(input["action"], json!({"type":"show_pdf_match"}));
                         assert_eq!(
                             input.as_object().unwrap().len(),
-                            2 + usize::from(case.semantic())
+                            2 + usize::from(case.semantic()) + usize::from(case.scan_enabled())
                         );
                         assert!(
                             request.application_target.is_none()
@@ -363,10 +430,11 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
                         let review: Review = serde_json::from_str(text).unwrap();
                         assert_eq!(review.path, path);
                         assert_eq!(review.query, case.query());
-                        assert_eq!(review.occurrence, 1);
+                        assert_eq!(review.occurrence, case.occurrence());
                         assert_eq!(review.semantic, case.semantic());
+                        assert_eq!(review.search_scans, case.scan_enabled());
                         assert_eq!(review.stamp, inspect(&path).unwrap());
-                        let match_digest = if case.semantic() {
+                        if case.semantic() {
                             let passage = &input["semantic_passage"];
                             assert_eq!(passage["passage"]["page"], case.page());
                             assert!(
@@ -379,13 +447,48 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
                                 passage["source_sha256"],
                                 format!("{:x}", Sha256::digest(&contents))
                             );
+                        }
+                        if case.scan_enabled() {
+                            let located: LocatedMatch =
+                                serde_json::from_value(input["located_match"].clone()).unwrap();
+                            assert_eq!(located.page, case.page());
+                            assert_eq!(
+                                located.highlight_digest().is_some(),
+                                case.recognized_text()
+                            );
+                            assert_eq!(
+                                located.source_sha256,
+                                format!("{:x}", Sha256::digest(&contents))
+                            );
+                            if case == Case::ScanSubject {
+                                assert!(
+                                    input["located_match"]["regions"].as_array().unwrap().len()
+                                        >= 2
+                                );
+                            }
+                        }
+                        let match_digest = if case.semantic() || case.scan_enabled() {
                             let native_selection = match_headlessly(&input).await;
                             assert_eq!(native_selection["page"], case.page());
                             matcher_input = Some(input.clone());
-                            native_selection["match_sha256"]
-                                .as_str()
-                                .unwrap()
-                                .to_owned()
+                            if case.scan_enabled()
+                                && let Some(root) = std::env::var_os("SAGE_PDF_SCAN_TEST_EVIDENCE")
+                            {
+                                let evidence = json!({"target":input,"native":native_selection});
+                                fs::write(
+                                    PathBuf::from(root).join(format!("{case:?}.json")),
+                                    serde_json::to_vec_pretty(&evidence).unwrap(),
+                                )
+                                .unwrap();
+                            }
+                            if case == Case::ScanWrongDigest {
+                                "0".repeat(64)
+                            } else {
+                                native_selection["match_sha256"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned()
+                            }
                         } else {
                             "a".repeat(64)
                         };
@@ -447,8 +550,14 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
     } else if case.foreground() {
         format!("Find \"{PHRASE}\" in this PDF and highlight the first match.")
     } else {
+        let match_description = match case.occurrence() {
+            2 => "the second match",
+            4 => "match 4",
+            _ => "the first match",
+        };
         format!(
-            "Find \"{PHRASE}\" in \"{}\" and highlight the first match.",
+            "Find \"{}\" in \"{}\" and highlight {match_description}.",
+            case.query(),
             path.display()
         )
     };
@@ -569,7 +678,12 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
         };
         assert_eq!(result.verdict, Verdict::Confirmed);
         assert_eq!(result.tool, "show_pdf_match");
-        assert_eq!(result.output, json!({"page":case.page()}));
+        let expected = if case.recognized_text() {
+            json!({"page":case.page(),"recognized_text":true})
+        } else {
+            json!({"page":case.page()})
+        };
+        assert_eq!(result.output, expected);
     } else {
         assert_eq!(
             task.completed_count(),
@@ -598,6 +712,16 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
                 task.final_outcome
             );
         }
+        if case == Case::ScanMissing {
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert!(
+                task.final_outcome.as_deref().is_some_and(
+                    |summary| summary.contains("The requested match could not be found")
+                ),
+                "{:?}",
+                task.final_outcome
+            );
+        }
     }
     assert_eq!(
         counters.resolves.load(Ordering::SeqCst),
@@ -609,7 +733,7 @@ async fn exercise(case: Case, provider: Option<Arc<dyn ModelProvider>>) {
     );
     assert_eq!(
         counters.observations.load(Ordering::SeqCst),
-        usize::from(case.dispatch() && case != Case::Unsent)
+        usize::from(case.dispatch() && !matches!(case, Case::Unsent | Case::ScanWrongDigest))
     );
     worker.abort();
     let _ = worker.await;

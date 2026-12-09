@@ -32,6 +32,10 @@ impl RunSignal {
     pub(crate) fn is_held(&self) -> bool {
         *self.held.borrow()
     }
+
+    pub(crate) async fn held(&self) {
+        Self::wait_for_stop(self.held.subscribe()).await;
+    }
     pub(crate) async fn resumed(&self) -> CoreResult<()> {
         let mut held = self.held.subscribe();
         loop {

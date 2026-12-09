@@ -143,9 +143,14 @@ enum ImagePDFWorker {
         }
         totalBytes += length
         let encoded = try SagePDFOCRWorker.readExactly(length, from: input)
+        return try decodeImage(encoded)
+    }
+
+    static func decodeImage(_ encoded: Data, requiredFormat: String? = nil) throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(encoded as CFData, nil),
               let format = CGImageSourceGetType(source) as String?,
-              allowedFormats.contains(format), CGImageSourceGetCount(source) == 1,
+              allowedFormats.contains(format), requiredFormat == nil || format == requiredFormat,
+              CGImageSourceGetCount(source) == 1,
               CGImageSourceGetStatus(source) == .statusComplete,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,

@@ -14,7 +14,7 @@ use crate::workflows::Skill;
 use crate::{CoreError, CoreResult};
 use uuid::Uuid;
 
-const MIN_RUNS: u32 = 3;
+pub(crate) const MIN_RUNS: u32 = 3;
 const MAX_SAMPLES: u32 = 1024;
 const MAX_REQUEST_BYTES: usize = 1024;
 const MAX_PROCEDURE_BYTES: usize = 64 * 1024;
@@ -798,7 +798,7 @@ fn procedure(task: &Task) -> CoreResult<CompiledIntent> {
     Ok(procedure)
 }
 
-fn enabled(db: &Connection) -> CoreResult<bool> {
+pub(crate) fn enabled(db: &Connection) -> CoreResult<bool> {
     let setting = |key: &str| -> CoreResult<bool> {
         let value: Option<String> = db
             .query_row(

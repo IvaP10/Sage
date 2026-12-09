@@ -35,6 +35,8 @@ pub struct ModelSettings {
     pub startup_id: String,
     pub startup_name: String,
     pub connections: Vec<ConnectionMetadata>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_package_saved: bool,
 }
 
 impl ModelSettings {
@@ -45,6 +47,7 @@ impl ModelSettings {
             selection: view.selection,
             startup_id: view.startup.id,
             startup_name: view.startup.display_name,
+            native_package_saved: view.native_package_saved,
             connections: view
                 .connections
                 .into_iter()
@@ -86,6 +89,9 @@ impl ModelSettings {
         {
             return Err(invalid("The selected saved connection is unavailable"));
         }
+        if *selection == Selection::NativePackage && !self.native_package_saved {
+            return Err(invalid("Load a signed local model package first"));
+        }
         let mut after = self.clone();
         after.revision = self
             .revision
@@ -99,6 +105,10 @@ impl ModelSettings {
     fn selection_label(&self) -> CoreResult<String> {
         Ok(match &self.selection {
             Selection::Disabled => "Model answers disabled".into(),
+            Selection::NativePackage if self.native_package_saved => "Sage Local (Qwen3.5)".into(),
+            Selection::NativePackage => {
+                return Err(invalid("The saved local model is unavailable"));
+            }
             Selection::Startup => format!(
                 "Startup provider: {} ({})",
                 self.startup_name, self.startup_id
@@ -520,6 +530,7 @@ mod tests {
                     startup_id: "fixture".into(),
                     startup_name: "fixture".into(),
                     connections: vec![],
+                    native_package_saved: false,
                 },
                 Selection::Disabled,
             ),

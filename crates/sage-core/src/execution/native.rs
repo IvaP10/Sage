@@ -137,12 +137,22 @@ impl NativeExecutor {
     ) -> CoreResult<ExecutionReceipt> {
         let proposal = &compiled.proposal;
         match &proposal.action {
-            Action::ComposeImagePdf { .. } => {
-                crate::image_pdf::execute(&self.store, proposal, capability).await
+            Action::ComposeImagePdf { .. } | Action::MergePdfDocuments { .. } => {
+                crate::pdf_assembly::execute(&self.store, proposal, capability).await
             }
             Action::ExportPdfTables { .. } => {
                 crate::pdf_tables::execute(&self.store, proposal, capability).await
             }
+            Action::ReviewDocumentCollection { .. } => {
+                crate::document_review::execute(&self.store, self.models.as_deref(), proposal, capability).await
+            }
+            Action::SaveWorkSession { .. } => crate::workspace_capture::execute(
+                self.browser.as_deref().ok_or_else(|| CoreError::ExecutorUnavailable("Working-session adapters are unavailable".into()))?,
+                proposal, capability,
+            ).await,
+            Action::InspectFileActivity { .. } => crate::file_activity::execute(&self.store, proposal, capability).await,
+            Action::InspectStoredData {} => crate::stored_data::execute(&self.store, proposal, capability).await,
+            Action::DisableSageFeature { .. } => crate::sage_preferences::execute(self.models.as_deref(), self.browser.as_deref(), proposal, capability).await,
             Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => self.companion_share.as_ref().ok_or_else(|| {
                 CoreError::ExecutorUnavailable("Device sharing is unavailable".into())
             })?.execute(proposal, capability).await,
@@ -179,6 +189,7 @@ impl NativeExecutor {
                     rollback: None,
                 })
             }
+            Action::ResearchPublic { .. } => crate::public_research::execute(&proposal.action, capability).await,
             Action::ReadFile { path, max_bytes } => {
                 require_exact_file(capability, path)?;
                 let document_member = crate::document_set::member(proposal)?;
@@ -270,6 +281,44 @@ impl NativeExecutor {
                     executor: self.name().into(),
                     summary: format!("read {} bytes from {}", bytes.len(), path.display()),
                     transient_data: data,
+                    rollback: None,
+                })
+            }
+            Action::ReadImageText { path } => {
+                use crate::document_worker_process::image_text::{self, ImageFormat};
+                require_exact_file(capability, path)?;
+                let format = ImageFormat::for_path(path).ok_or_else(|| {
+                    CoreError::InvalidAction("Choose a supported local image.".into())
+                })?;
+                let pinned = self.files.take(proposal, capability)?;
+                let expiry = capability.expires_at;
+                let source = crate::plan_bindings::has_input(proposal).then(|| proposal.clone());
+                let bytes = super::io::bounded_read(move |cancelled| {
+                    if expiry <= Utc::now() {
+                        return Err(CoreError::CapabilityRejected("Image read grant expired.".into()));
+                    }
+                    if let Some(source) = source {
+                        crate::plan_bindings::require_verified_image_pin(&source, &pinned, cancelled)?;
+                    }
+                    let bytes = pinned.read(image_text::MAX_BYTES)?;
+                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(CoreError::Cancelled);
+                    }
+                    Ok(bytes)
+                }).await?;
+                let source_bytes = bytes.len();
+                let result = image_text::extract(format, bytes).await?;
+                Ok(ExecutionReceipt {
+                    executor: self.name().into(),
+                    summary: format!("Recognized {} lines of text from the reviewed image", result.line_count),
+                    transient_data: json!({
+                        "source_bytes": source_bytes,
+                        "source_sha256": result.source_sha256,
+                        "media_kind": "image_text",
+                        "line_count": result.line_count,
+                        "complete": true,
+                        "text": result.text,
+                    }),
                     rollback: None,
                 })
             }

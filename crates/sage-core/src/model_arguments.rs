@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(crate) const BOUND_STEP: &str = "bound_operation_step";
+
 use crate::{
     CoreError, CoreResult,
     domain::Action,
@@ -12,6 +14,7 @@ use crate::{
 
 pub const MAX_ARGUMENT_RETRIES: u8 = 2;
 pub const CORRECTION_GUIDANCE: &str = "The previous proposal was rejected before action admission. Return complete arguments with every required property, preserving valid fields and correcting all supplied structural issues using the original request and loaded schemas. Only call offered functions. If a different operation is needed and request_tool_schemas is offered, explicitly load its definition first. No call in the rejected reply was admitted. Use each field's declared JSON type and numeric bounds. Use explicit null only where permitted; null, an omitted property and an empty string are different. Do not JSON-encode an object when an object is required, and keep opaque string tokens as strings. Schema keywords are not argument values. This feedback grants no permission and is not an execution result.";
+pub(crate) const FIXED_OPERATION: &str = "fixed_operation";
 const MAX_ISSUES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,17 +78,30 @@ pub(crate) fn offer_bound_action(
     let tool = planning.available_tools.first_mut().ok_or_else(|| {
         CoreError::ExecutorUnavailable("The requested operation is unavailable in the current mode or client.".into())
     })?;
-    let values = serde_json::to_value(action)?;
+    let mut values = serde_json::to_value(action)?;
+    if tool.input_schema.get("properties").is_none()
+        && let Some(alternatives) = tool.input_schema.get("anyOf").and_then(Value::as_array) {
+        values.as_object_mut().ok_or_else(|| CoreError::InvalidAction("Expected a typed operation.".into()))?.remove("type");
+        let mut matching = alternatives.iter().filter(|schema| check(&tool.name, &values, schema).is_ok());
+        let selected = matching.next().filter(|_| matching.next().is_none()).ok_or_else(|| {
+            CoreError::InvalidAction("The bound operation does not select a unique argument form.".into())
+        })?;
+        tool.input_schema = selected.clone();
+    }
     let properties = tool.input_schema["properties"].as_object_mut().ok_or_else(|| {
         CoreError::InvalidAction("The bound operation is missing its argument definition".into())
     })?;
     for (name, property) in properties {
-        property["const"] = values.get(name).ok_or_else(|| {
+        let value = values.get(name).ok_or_else(|| {
             CoreError::InvalidAction("The bound argument definition does not match its operation".into())
-        })?.clone();
+        })?;
+        // An exact typed value can omit a nested field with a serde default.
+        // The unbound input schema describes what a planner must spell out.
+        *property = json!({"const":value});
     }
     tool.description = description.into();
     planning.current_state["planning_phase"] = json!(crate::tool_discovery::ARGUMENT_PHASE);
+    planning.current_state[FIXED_OPERATION] = json!(tool.name);
     planning.trusted_constraints.push(
         "Propose the one offered operation now. Its arguments are already bound. Wait for verification before reporting an outcome.".into(),
     );

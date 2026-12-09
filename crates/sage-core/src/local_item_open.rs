@@ -52,7 +52,7 @@ struct FileStamp {
 }
 
 impl ItemStamp {
-    fn inspect(path: &Path) -> CoreResult<(Self, Option<DirectoryId>)> {
+    pub(crate) fn inspect(path: &Path) -> CoreResult<(Self, Option<DirectoryId>)> {
         let pinned = PinnedPath::open(path)?;
         if !pinned.exists() && pinned.snapshot_identity()?.is_none() {
             return Err(std::io::Error::new(

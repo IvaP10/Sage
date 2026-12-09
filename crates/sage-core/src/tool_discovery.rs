@@ -178,7 +178,7 @@ fn catalog_order(tools: &[ToolDescriptor], request: &str) -> Vec<usize> {
 
 /// Keep generic trust rules and guidance relevant to visible functions. Tool
 /// names are taken from the installed registry, never from request phrases.
-fn focused_constraints(constraints: &[String], tools: &[ToolDescriptor]) -> Vec<String> {
+pub(crate) fn focused_constraints(constraints: &[String], tools: &[ToolDescriptor]) -> Vec<String> {
     let installed = crate::features::manifests()
         .into_iter()
         .map(|tool| tool.id)
@@ -323,7 +323,7 @@ pub fn apply(
             json!(
                 if (selected.is_some() || prepared.is_some()) && !results_since_selection {
                     ARGUMENT_PHASE
-                } else if selected.is_some() || prepared.is_some() {
+                } else if results_since_selection {
                     "plan_actions"
                 } else {
                     SELECTION_PHASE
@@ -524,6 +524,11 @@ mod tests {
         unbound.current_state[PREPARED_SCHEMA] = json!("read_file");
         apply(&mut unbound, None, 0, false, Some(2)).unwrap();
         assert_eq!(names(&unbound), [TOOL_NAME]);
+
+        let mut completed = context();
+        apply(&mut completed, None, 0, true, Some(2)).unwrap();
+        assert_eq!(names(&completed), [TOOL_NAME]);
+        assert_eq!(completed.current_state["planning_phase"], "plan_actions");
     }
 
     #[test]

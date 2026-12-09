@@ -85,6 +85,7 @@ impl PinnedPath {
     pub(crate) fn directory_handle(&self) -> CoreResult<Dir> {
         self.revalidate()?;
         let directory = self.parent.open_dir_nofollow(&self.leaf)?;
+        crate::local_only::files::check_handle(&directory)?;
         self.validate_directory_handle(&directory)?;
         Ok(directory)
     }
@@ -102,6 +103,7 @@ impl PinnedPath {
 
     pub fn open(path: &Path) -> CoreResult<Self> {
         crate::resources::validate_file_path(path)?;
+        crate::local_only::files::check(path)?;
         let parent_path = path
             .parent()
             .ok_or_else(|| CoreError::InvalidAction("Path has no parent".into()))?;
@@ -117,6 +119,7 @@ impl PinnedPath {
             match component {
                 Component::Normal(name) => {
                     parent = parent.open_dir_nofollow(name)?;
+                    crate::local_only::files::check_handle(&parent)?;
                 }
                 Component::RootDir | Component::Prefix(_) => {}
                 _ => {
@@ -192,6 +195,7 @@ impl PinnedPath {
     pub(crate) fn require_empty_directory(&self) -> CoreResult<()> {
         self.revalidate()?;
         let directory = self.parent.open_dir_nofollow(&self.leaf)?;
+        crate::local_only::files::check_handle(&directory)?;
         if directory.entries()?.next().transpose()?.is_some() {
             return Err(CoreError::ApprovalRejected(
                 "Undo refused: folder contains files".into(),
@@ -262,6 +266,7 @@ impl PinnedPath {
     }
 
     fn revalidate(&self) -> CoreResult<()> {
+        crate::local_only::files::check_handle(&self.parent)?;
         if self.current()? != self.before {
             return Err(CoreError::ApprovalRejected(
                 "File target changed after preparation".into(),
@@ -275,6 +280,7 @@ impl PinnedPath {
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
         let file = self.parent.open_with(&self.leaf, &options)?;
+        crate::local_only::files::check_handle(&file)?;
         if !file.metadata()?.is_file() {
             return Err(CoreError::PolicyDenied(
                 "Only regular files can be read".into(),
@@ -295,9 +301,8 @@ impl PinnedPath {
         Ok(bytes)
     }
 
-    /// An explicit native file selection can pin a bounded regular descriptor
-    /// for companion preparation. This creates no task capability or lease.
-    pub(crate) fn native_transfer_handle(&self, limit: u64) -> CoreResult<std::fs::File> {
+    /// Open the exact pinned regular file without following links or consuming its bytes.
+    pub(crate) fn bounded_read_handle(&self, limit: u64) -> CoreResult<std::fs::File> {
         self.revalidate()?;
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
@@ -307,9 +312,10 @@ impl PinnedPath {
             options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
         let file = self.parent.open_with(&self.leaf, &options)?;
+        crate::local_only::files::check_handle(&file)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > limit || Some(identity(metadata)?) != self.before {
-            return Err(CoreError::ApprovalRejected("Selected sharing file changed or exceeds its bound".into()));
+            return Err(CoreError::ApprovalRejected("The pinned read target changed or exceeds its bound".into()));
         }
         self.revalidate()?;
         Ok(file.into_std())
@@ -340,7 +346,7 @@ impl PinnedPath {
             let staging=Self{parent:self.parent.try_clone()?,leaf:staging_leaf.clone(),before:Some(before.clone())};
             staging.rename_no_replace_to(self)?;
             let destination=Self{parent:self.parent.try_clone()?,leaf:self.leaf.clone(),before:Some(before)};
-            let mut readback=destination.native_transfer_handle(sage_companion::MAX_FILE_BYTES)?;
+            let mut readback=destination.bounded_read_handle(sage_companion::MAX_FILE_BYTES)?;
             let mut actual=Sha256::new();let mut count=0_u64;
             loop{if control.stop_requested(){return Err(CoreError::Cancelled);}let length=readback.read(&mut buffer)?;if length==0{break;}
                 count=count.checked_add(length as u64).filter(|size|*size<=bytes).ok_or_else(||CoreError::VerificationFailed("Saved copy could not be verified".into()))?;
@@ -372,6 +378,7 @@ impl PinnedPath {
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
         let mut file = self.parent.open_with(&self.leaf, &options)?;
+        crate::local_only::files::check_handle(&file)?;
         let before = identity(file.metadata()?)?;
         if before.directory || Some(&before) != self.before.as_ref() {
             return Err(CoreError::ApprovalRejected(
@@ -446,6 +453,7 @@ impl PinnedPath {
             options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
         let mut file = self.parent.open_with(&self.leaf, &options)?;
+        crate::local_only::files::check_handle(&file)?;
         if !file.metadata()?.is_file()
             || Some(identity(file.metadata()?)?) != self.before
             || file.metadata()?.len() > limit
@@ -971,6 +979,7 @@ impl FileBroker {
         }
         let path = match &proposal.action {
             Action::ReadFile { path, .. }
+            | Action::ReadImageText { path }
             | Action::ListDirectory { path, .. }
             | Action::SearchFiles { root: path, .. }
             | Action::WriteFile { path, .. }
@@ -1013,7 +1022,7 @@ impl FileBroker {
                 .metadata
                 .insert("file_parent_identity".into(), pinned.parent_identity()?);
         }
-        if matches!(proposal.action, Action::SearchFiles { .. })
+        if matches!(proposal.action, Action::SearchFiles { .. } | Action::ReadImageText { .. })
             || crate::document_set::member(proposal)?.is_some()
         {
             crate::verification::bind_required_outcome(proposal)?;

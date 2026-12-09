@@ -2,6 +2,8 @@
 //! by the authenticated Chrome companion. Opening does not inspect page content.
 use crate::{CoreError, CoreResult};
 
+pub(crate) const FEATURE: &str = "browser_tab_opening_v2";
+
 pub const CHROME_INTERNAL_PAGES: [&str; 4] = [
     "chrome://newtab/",
     "chrome://history/",
@@ -11,6 +13,54 @@ pub const CHROME_INTERNAL_PAGES: [&str; 4] = [
 
 pub fn is_chrome_internal_page(value: &str) -> bool {
     CHROME_INTERNAL_PAGES.contains(&value)
+}
+
+pub(crate) fn recordable_address(address: &str) -> bool {
+    let Ok(parsed) = url(address) else {
+        return false;
+    };
+    let sensitive_parameter = |key: &str| {
+        let key = key.to_ascii_lowercase().replace('-', "_");
+        matches!(
+            key.as_str(),
+            "auth"
+                | "authorization"
+                | "bearer"
+                | "code"
+                | "credential"
+                | "password"
+                | "secret"
+                | "session"
+                | "session_id"
+                | "signature"
+                | "token"
+                | "key"
+                | "api_key"
+                | "apikey"
+        ) || [
+            "_token",
+            "_secret",
+            "_signature",
+            "_credential",
+            "_password",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+    };
+    !is_chrome_internal_page(address)
+        && crate::redaction::redact_for_persistence(address) == address
+        && !parsed
+            .query_pairs()
+            .any(|(key, _)| sensitive_parameter(&key))
+        && parsed.fragment().is_none_or(|fragment| {
+            !url::form_urlencoded::parse(
+                fragment
+                    .rsplit_once('?')
+                    .map_or(fragment, |(_, query)| query)
+                    .as_bytes(),
+            )
+            .any(|(key, _)| sensitive_parameter(&key))
+        })
 }
 
 pub fn url(value: &str) -> CoreResult<url::Url> {

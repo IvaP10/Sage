@@ -63,7 +63,7 @@ pub(crate) struct RequestedRecipient {
 }
 
 impl RequestedRecipient {
-    pub(crate) fn from_request(request: &str, directory: &DeviceDirectory) -> Option<Self> {
+    pub(crate) fn from_reference(request: &str) -> Option<Self> {
         let unquoted = crate::share_reference::unquoted_text(request);
         let words = unquoted.split_whitespace().collect::<Vec<_>>();
         let alias = |words: &[&str]| match words {
@@ -79,22 +79,22 @@ impl RequestedRecipient {
         if words.windows(3).filter_map(alias).count() != 1 {
             return None;
         }
-        let device = directory
-            .resolve(&CompanionRecipient::Default { device_kind })
-            .ok()?;
         let method = crate::airdrop::requested_method(request).unwrap_or(ShareMethod::SavedRoute);
+        Some(Self { device_kind, method })
+    }
+
+    pub(crate) fn from_request(request: &str, directory: &DeviceDirectory) -> Option<Self> {
+        let requested = Self::from_reference(request)?;
+        let device = directory.resolve(&requested.selector()).ok()?;
         if !matches!(
-            (method, &device.route),
+            (requested.method, &device.route),
             (ShareMethod::SavedRoute, _)
                 | (ShareMethod::Airdrop, ShareRoute::Airdrop { .. })
                 | (ShareMethod::Companion, ShareRoute::Companion { .. })
         ) {
             return None;
         }
-        Some(Self {
-            device_kind,
-            method,
-        })
+        Some(requested)
     }
 
     pub(crate) fn selector(&self) -> CompanionRecipient {
@@ -396,7 +396,7 @@ impl DeviceShare {
                 let read = bounded_stream_read(move |cancelled| {
                     resolver.prepare_scoped_read(&path, &scopes)?;
                     let source = PinnedPath::open(&path)?
-                        .native_transfer_handle(sage_companion::MAX_FILE_BYTES)?;
+                        .bounded_read_handle(sage_companion::MAX_FILE_BYTES)?;
                     read_source(source, &mut std::io::sink(), || {
                         cancelled.load(Ordering::Acquire)
                     })
@@ -664,7 +664,7 @@ impl DeviceShare {
             use std::os::unix::fs::OpenOptionsExt;
             resolver.validate_sharing_file(&path)?;
             let source =
-                PinnedPath::open(&path)?.native_transfer_handle(sage_companion::MAX_FILE_BYTES)?;
+                PinnedPath::open(&path)?.bounded_read_handle(sage_companion::MAX_FILE_BYTES)?;
             let directory = tempfile::Builder::new()
                 .prefix("sage-airdrop-item-")
                 .tempdir_in(profile)?;
@@ -701,7 +701,7 @@ pub(crate) async fn snapshot_file(
     bounded_stream_read(move |cancelled| {
         resolver.validate_sharing_file(&path)?;
         let source =
-            PinnedPath::open(&path)?.native_transfer_handle(sage_companion::MAX_FILE_BYTES)?;
+            PinnedPath::open(&path)?.bounded_read_handle(sage_companion::MAX_FILE_BYTES)?;
         let mut snapshot = tempfile::tempfile_in(profile)?;
         let (bytes, digest) = read_source(source, &mut snapshot, || {
             cancelled.load(Ordering::Acquire)

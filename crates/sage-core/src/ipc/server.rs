@@ -38,7 +38,7 @@ const MODEL_CONFIGURATION_FEATURE: &str = "model_configuration_v1";
 const DEVICE_DIRECTORY_FEATURE: &str = "device_directory_v1";
 const SETUP_CHECKS_FEATURE: &str = "setup_checks_v1";
 const SETUP_CANCELLATION_FEATURE: &str = "setup_checks_v2";
-const BROWSER_TAB_OPENING_FEATURE: &str = "browser_tab_opening_v2";
+const BROWSER_TAB_OPENING_FEATURE: &str = crate::browser_launch::FEATURE;
 const NATIVE_READINESS_FEATURE: &str = "native_readiness_v1";
 const APPLICATION_INSPECTION_FEATURE: &str = "application_inspection_v1";
 
@@ -187,6 +187,52 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
     }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::screen_formula::FEATURE)
+    {
+        negotiated.push(crate::screen_formula::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::screen_diagram::FEATURE)
+    {
+        negotiated.push(crate::screen_diagram::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::application_menu::FEATURE)
+    {
+        negotiated.push(crate::application_menu::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::document_image::FEATURE)
+    {
+        negotiated.push(crate::document_image::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::editor_line_wrap::FEATURE)
+    {
+        negotiated.push(crate::editor_line_wrap::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::application_capabilities::FEATURE)
+    {
+        negotiated.push(crate::application_capabilities::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::editor_watch::FEATURE)
+    {
+        negotiated.push(crate::editor_watch::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::screenshot_request::FEATURE)
+    {
+        negotiated.push(crate::screenshot_request::FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32
+        && cfg!(target_os = "macos")
         && [
             SETUP_CANCELLATION_FEATURE,
             MODEL_CONFIGURATION_FEATURE,
@@ -204,6 +250,12 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
             .any(|feature| feature == BROWSER_TAB_OPENING_FEATURE)
     {
         negotiated.push(BROWSER_TAB_OPENING_FEATURE.to_owned());
+        if client_features.iter().any(|feature| feature == crate::browser_form::FEATURE) {
+            negotiated.push(crate::browser_form::FEATURE.into());
+        }
+        if client_features.iter().any(|feature| feature == crate::workspace_capture::BROWSER_FEATURE) {
+            negotiated.push(crate::workspace_capture::BROWSER_FEATURE.into());
+        }
         if client_features.iter().any(|feature| feature == crate::browser_download::FEATURE) {
             negotiated.push(crate::browser_download::FEATURE.to_owned());
             if client_features.iter().any(|feature| feature == crate::browser_download::HISTORY_FEATURE) {
@@ -234,6 +286,17 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
         && client_features.iter().any(|feature| feature == crate::conversation_navigation::FEATURE) {
         negotiated.push(crate::conversation_navigation::FEATURE.into());
     }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos")
+        && client_features.iter().any(|feature| feature == crate::workspace_capture::NATIVE_FEATURE) {
+        negotiated.push(crate::workspace_capture::NATIVE_FEATURE.into());
+    }
+    if client_kind == wire::ClientKind::Macos as i32 && cfg!(target_os = "macos") {
+        for feature in [crate::file_activity::FEATURE, crate::stored_data::FEATURE, crate::sage_preferences::NATIVE_FEATURE] {
+            if client_features.iter().any(|value| value == feature) {
+                negotiated.push(feature.into());
+            }
+        }
+    }
     if client_kind == wire::ClientKind::Macos as i32
         && cfg!(target_os = "macos")
         && client_features.iter().any(|feature| feature == crate::share_reference::FEATURE)
@@ -256,6 +319,12 @@ fn negotiate_features(client_kind: i32, client_features: &[String]) -> Vec<Strin
         negotiated.push(crate::pdf_navigation::FEATURE.into());
         if client_features.iter().any(|feature| feature == crate::pdf_navigation::PASSAGE_FEATURE) {
             negotiated.push(crate::pdf_navigation::PASSAGE_FEATURE.into());
+        }
+        if client_features
+            .iter()
+            .any(|feature| feature == crate::pdf_navigation::SCAN_FEATURE)
+        {
+            negotiated.push(crate::pdf_navigation::SCAN_FEATURE.into());
         }
     }
     if client_kind == wire::ClientKind::Macos as i32
@@ -522,6 +591,13 @@ where
                     core_instance_id: instance_id,
                     supported_features: vec![
                         crate::application_context::FEATURE.into(),
+                        crate::screen_formula::FEATURE.into(),
+                        crate::screen_diagram::FEATURE.into(),
+                        crate::application_menu::FEATURE.into(),
+                        crate::document_image::FEATURE.into(),
+                        crate::editor_line_wrap::FEATURE.into(),
+                        crate::screenshot_request::FEATURE.into(),
+                        crate::application_capabilities::FEATURE.into(),
                         APPLICATION_CONTROL_FEATURE.into(),
                         APPLICATION_TEXT_ENTRY_FEATURE.into(),
                         APPLICATION_EDITING_FEATURE.into(),
@@ -544,17 +620,25 @@ where
                         SETUP_CHECKS_FEATURE.into(),
                         SETUP_CANCELLATION_FEATURE.into(),
                         BROWSER_TAB_OPENING_FEATURE.into(),
+                        crate::browser_form::FEATURE.into(),
+                        crate::workspace_capture::BROWSER_FEATURE.into(),
                         crate::browser_download::FEATURE.into(),
                         crate::browser_download::HISTORY_FEATURE.into(),
                         crate::browser_download::FILTER_FEATURE.into(),
                         NATIVE_READINESS_FEATURE.into(),
                         APPLICATION_INSPECTION_FEATURE.into(),
+                        crate::workspace_capture::NATIVE_FEATURE.into(),
+                        crate::file_activity::FEATURE.into(),
+                        crate::stored_data::FEATURE.into(),
+                        crate::sage_preferences::NATIVE_FEATURE.into(),
                         crate::conversation_navigation::FEATURE.into(),
                         crate::share_reference::FEATURE.into(),
                         crate::airdrop::FEATURE.into(),
                         crate::local_item_open::FEATURE.into(),
                         crate::pdf_navigation::FEATURE.into(),
+                        crate::editor_watch::FEATURE.into(),
                         crate::pdf_navigation::PASSAGE_FEATURE.into(),
+                        crate::pdf_navigation::SCAN_FEATURE.into(),
                         crate::finder_selection::FEATURE.into(),
                         runtime_build_feature(),
                     ],
@@ -684,6 +768,17 @@ where
                 }
                 if let Some(wire::frame::Payload::UiCommand(command)) = incoming.payload {
                     let request_id = command.request_id.clone();
+                    let report_feature = match command.command.as_ref() {
+                        Some(wire::ui_command::Command::ReadFileActivity(_)) => Some(crate::file_activity::FEATURE),
+                        Some(wire::ui_command::Command::ReadStoredData(_)) => Some(crate::stored_data::FEATURE),
+                        _ => None,
+                    };
+                    if let Some(required) = report_feature
+                        && !negotiated_features.iter().any(|feature| feature==required) {
+                        outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
+                            CoreError::Protocol(format!("Client did not negotiate {required}")))),Lane::Control)?;
+                        continue;
+                    }
                     if matches!(command.command,Some(wire::ui_command::Command::CompanionCommand(_)))
                         && !negotiated_features.iter().any(|feature|feature==crate::companion_sessions::FEATURE) {
                         outbound.enqueue(wire::frame::Payload::CoreEvent(error_event(request_id,
@@ -953,6 +1048,11 @@ where
             event = event_receiver.recv(), if !is_browser => {
                 match event {
                     Ok(event) => {
+                        if let CoreEventKind::EditorGuidance { worker_session, .. } = &event.kind
+                            && worker_session != &session_id
+                        {
+                            continue;
+                        }
                         outbound.enqueue(wire::frame::Payload::CoreEvent(event_to_wire(event)), Lane::Regular)?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -1023,7 +1123,13 @@ pub(super) async fn prepare_preview(
     });
     let can_suggest = !input.voice_input
         && preview.status != "unavailable"
-        && crate::context::should_capture_live_reference(&input.text, false, false);
+        && crate::screen_formula::requested(&input.text).is_none()
+        && !crate::screen_diagram::requested(&input.text)
+        && crate::application_menu::requested(&input.text).is_none()
+        && crate::document_image::requested(&input.text).is_none()
+        && crate::editor_line_wrap::requested(&input.text).is_none()
+        && (crate::context::should_capture_live_reference(&input.text, false, false)
+            || crate::session_restore::starting_setup_name(&input.text).is_some());
     if !matches!(preview.status.as_str(), "ready" | "preparing")
         && !can_suggest
         && !is_browser_intent
@@ -1566,6 +1672,7 @@ pub(super) async fn handle_command(
             | Command::PeerCommand(_)
             | Command::ModelConfigurationCommand(_),
         ) => false,
+        Some(Command::ReadFileActivity(_) | Command::ReadStoredData(_)) => false,
         Some(Command::ControlTask(control))
             if control.operation == wire::control_task::Operation::Cancel as i32 =>
         {
@@ -1939,6 +2046,47 @@ pub(super) async fn handle_command(
         Command::GetState(request) => Ok(Some(snapshot_event(
             core.snapshot(request.include_completed_tasks).await,
         ))),
+        Command::ReadFileActivity(request) => {
+            let task = parse_uuid(&request.task_id,"task_id")?;
+            let page = core.file_activity_page(task, (!request.cursor.is_empty()).then_some(request.cursor)).await?;
+            Ok(Some(wire::CoreEvent {
+                event_id: Uuid::new_v4().to_string(), occurred_at_unix_ms: Utc::now().timestamp_millis(),
+                event: Some(wire::core_event::Event::FileActivityPage(wire::FileActivityPage {
+                    request_id, task_id:task.to_string(), from_unix_ms:page.from.timestamp_millis(), before_unix_ms:page.before.timestamp_millis(),
+                    next_cursor:page.next.unwrap_or_default(),
+                    entries:page.entries.into_iter().map(|entry| wire::FileActivityEntry {
+                        source_task_id:entry.run.to_string(), action_id:entry.action.to_string(), verified_at_unix_ms:entry.when.timestamp_millis(),
+                        operation:entry.label.into(), path:entry.path.to_string_lossy().into_owned(),
+                        source_path:entry.source.map(|path|path.to_string_lossy().into_owned()).unwrap_or_default(),
+                        undone:entry.undone,undo_state:entry.undo,
+                    }).collect(),
+                })),
+            }))
+        }
+        Command::ReadStoredData(request) => {
+            let task = (!request.task_id.is_empty()).then(|| parse_uuid(&request.task_id, "task_id")).transpose()?;
+            let inventory = core.stored_data_inventory(task).await?;
+            Ok(Some(wire::CoreEvent {
+                event_id: Uuid::new_v4().to_string(),
+                occurred_at_unix_ms: Utc::now().timestamp_millis(),
+                event: Some(wire::core_event::Event::StoredDataInventory(wire::StoredDataInventory {
+                    request_id,
+                    task_id: task.map(|id| id.to_string()).unwrap_or_default(),
+                    chats: inventory.chats,
+                    archived_chats: inventory.archived_chats,
+                    messages: inventory.messages,
+                    preferences: inventory.preferences,
+                    saved_memory: inventory.saved_memory,
+                    episodic_memory: inventory.episodic_memory,
+                    task_runs: inventory.task_runs,
+                    skills: inventory.skills,
+                    workflows: inventory.workflows,
+                    schedules: inventory.schedules,
+                    saved_devices: inventory.saved_devices,
+                    model_connections: inventory.model_connections,
+                })),
+            }))
+        }
         Command::UpdatePermission(permission) => {
             core.update_permission(&permission.permission, permission.granted)?;
             Ok(None)
@@ -2042,6 +2190,7 @@ async fn handle_model_configuration(
                 Ok(wire::ModelSelectionKind::ModelSelectionConnection) => Selection::Connection {
                     id: parse_uuid(&select.connection_id, "model connection identity")?,
                 },
+                Ok(wire::ModelSelectionKind::ModelSelectionNativePackage) if select.connection_id.is_empty() => Selection::NativePackage,
                 _ => return Err(CoreError::Protocol("Model selection is invalid".into())),
             };
             core.unlock_storage().await?;
@@ -2062,6 +2211,26 @@ async fn handle_model_configuration(
                 .retry_cleanup(retry.expected_revision)
                 .await?
         }
+        Operation::SetCloudInference(preference) => {
+            core.unlock_storage().await?;
+            core.model_configuration().set_cloud_models_disabled(!preference.enabled, preference.expected_revision)?
+        }
+        Operation::ImportNativePackage(import) => {
+            #[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+            {
+                core.unlock_storage().await?;
+                core.model_configuration().import_native_package(import.directory.into(), import.expected_revision).await?
+            }
+            #[cfg(not(all(target_os = "macos", feature = "qwen35-worker-generate")))]
+            {
+                let _ = import;
+                return Err(CoreError::Model("This Sage build cannot load native model packages".into()));
+            }
+        }
+        Operation::ForgetNativePackage(forget) => {
+            core.unlock_storage().await?;
+            core.model_configuration().forget_native_package(forget.expected_revision).await?
+        }
     };
     let (selection, selected_connection_id) = match view.selection {
         Selection::Startup => (
@@ -2072,6 +2241,7 @@ async fn handle_model_configuration(
             wire::ModelSelectionKind::ModelSelectionDisabled,
             String::new(),
         ),
+        Selection::NativePackage => (wire::ModelSelectionKind::ModelSelectionNativePackage, String::new()),
         Selection::Connection { id } => (
             wire::ModelSelectionKind::ModelSelectionConnection,
             id.to_string(),
@@ -2090,6 +2260,9 @@ async fn handle_model_configuration(
                 startup_available: view.startup.id != "unconfigured",
                 startup_display_name: view.startup.display_name,
                 pending_credential_cleanup: view.pending_cleanup,
+                cloud_models_disabled: view.cloud_models_disabled,
+                native_import_available: view.native_import_available,
+                native_package_saved: view.native_package_saved,
                 connections: view
                     .connections
                     .into_iter()
@@ -2366,6 +2539,13 @@ fn agent_event(task_id: String, kind: CoreEventKind) -> wire::AgentEvent {
             summary,
             None,
         ),
+        CoreEventKind::EditorGuidance { action_id, text, .. } => (
+            action_id.to_string(),
+            "editor_guidance",
+            "Editor suggestions".into(),
+            text,
+            None,
+        ),
         CoreEventKind::PermissionChanged {
             permission,
             granted,
@@ -2456,8 +2636,17 @@ fn task_to_wire(task: Task) -> wire::TaskUpdate {
         .map(|action| crate::intent::summary(&action.proposal.action))
         .unwrap_or_default();
     wire::TaskUpdate {
+        file_activity_report: crate::file_activity::has_report(&task),
+        stored_data_report: crate::stored_data::has_report(&task),
+        sage_settings_confirmation: task.status == TaskStatus::Succeeded
+            && crate::sage_preferences::verified_summary(&task).as_ref() == task.final_outcome.as_ref()
+            && task.final_outcome.is_some(),
+        suggested_work_setup: task.setup_suggestion.as_ref()
+            .filter(|_| task.status == TaskStatus::Answered)
+            .cloned().unwrap_or_default(),
         read_only_task: total_actions > 0 && task.current_actions().all(|(_, state)|
-            crate::features::is_read_only_data(&state.proposal.action)),
+            crate::features::is_read_only_data(&state.proposal.action)
+                || matches!(state.proposal.action, crate::domain::Action::ResearchPublic { .. })),
         read_scope_roots: task
             .contract
             .as_ref()
@@ -2614,10 +2803,88 @@ fn parse_uuid(value: &str, field: &str) -> CoreResult<Uuid> {
     Uuid::parse_str(value).map_err(|_| CoreError::Protocol(format!("{field} is not a valid UUID")))
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "generation_queue_flow_tests.rs"]
+mod generation_queue_flow_tests;
+
 #[cfg(test)]
-mod protocol_v2_tests {
+pub(super) mod protocol_v2_tests {
     use super::*;
     use crate::{model::UnconfiguredModelProvider, secrets::SecretBytes};
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn file_activity_command(
+        core: &Arc<SageCore>,
+        task: Uuid,
+        cursor: &str,
+        negotiate: bool,
+    ) -> wire::core_event::Event {
+        native_report_command(core, wire::ui_command::Command::ReadFileActivity(wire::ReadFileActivity {
+            task_id: task.to_string(), cursor: cursor.into(),
+        }), crate::file_activity::FEATURE, negotiate).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn native_report_command(
+        core: &Arc<SageCore>,
+        operation: wire::ui_command::Command,
+        feature: &str,
+        negotiate: bool,
+    ) -> wire::core_event::Event {
+        let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
+        let (mut client, server) = tokio::io::duplex(8_192);
+        let session = tokio::spawn(handle_connection(server, core.clone(), auth));
+        let feature = feature.to_owned();
+        let features = if negotiate { vec![feature.clone()] } else { vec![] };
+        let result = handshake_with_features(&mut client, wire::ClientKind::Macos, &[7; 32], &features).await;
+        assert_eq!(result.negotiated_features, features);
+        for kind in [wire::ClientKind::Browser, wire::ClientKind::Diagnostic] {
+            assert!(negotiate_features(kind as i32, std::slice::from_ref(&feature)).is_empty());
+        }
+        let request_id = Uuid::new_v4().to_string();
+        let command = wire::UiCommand {
+            request_id: request_id.clone(),
+            command: Some(operation),
+        };
+        write_frame(&mut client, &frame(2, wire::frame::Payload::UiCommand(command))).await.unwrap();
+        let reply = timeout(Duration::from_secs(3), async {
+            loop {
+                let Some(wire::frame::Payload::CoreEvent(event)) = read_frame(&mut client).await.unwrap().payload else {
+                    continue;
+                };
+                let Some(payload) = event.event else { continue };
+                match &payload {
+                    wire::core_event::Event::FileActivityPage(page) if page.request_id == request_id => break payload,
+                    wire::core_event::Event::StoredDataInventory(inventory) if inventory.request_id == request_id => break payload,
+                    wire::core_event::Event::Error(error) if error.request_id == request_id => break payload,
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        drop(client);
+        assert!(timeout(Duration::from_secs(2), session).await.unwrap().unwrap().is_err());
+        reply
+    }
+
+    #[test]
+    fn scanned_pdf_navigation_requires_native_base_negotiation() {
+        use crate::pdf_navigation::{FEATURE, SCAN_FEATURE};
+
+        let both = vec![FEATURE.into(), SCAN_FEATURE.into()];
+        assert!(negotiate_features(wire::ClientKind::Browser as i32, &both).is_empty());
+        assert!(
+            negotiate_features(wire::ClientKind::Macos as i32, &[SCAN_FEATURE.into()]).is_empty()
+        );
+        let expected = if cfg!(target_os = "macos") {
+            both.clone()
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Macos as i32, &both),
+            expected
+        );
+    }
 
     #[test]
     fn conversation_navigation_is_negotiated_only_with_the_native_client() {
@@ -3185,6 +3452,16 @@ mod protocol_v2_tests {
     }
 
     #[test]
+    fn current_formula_context_requires_a_mac_adapter() {
+        let feature = crate::screen_formula::FEATURE.to_owned();
+        for kind in [wire::ClientKind::Browser, wire::ClientKind::Diagnostic] {
+            assert!(negotiate_features(kind as i32, std::slice::from_ref(&feature)).is_empty());
+        }
+        let offered = negotiate_features(wire::ClientKind::Macos as i32, std::slice::from_ref(&feature));
+        assert_eq!(offered.contains(&feature), cfg!(target_os = "macos"));
+    }
+
+    #[test]
     fn application_context_feature_requires_a_mac_adapter() {
         let feature = vec![crate::application_context::FEATURE.to_owned()];
         for kind in [wire::ClientKind::Browser,wire::ClientKind::Diagnostic] {
@@ -3217,6 +3494,18 @@ mod protocol_v2_tests {
         let both = vec![watch.clone(), BROWSER_TAB_OPENING_FEATURE.to_owned()];
         assert!(negotiate_features(wire::ClientKind::Macos as i32, &both).is_empty());
         assert!(negotiate_features(wire::ClientKind::Browser as i32, &[watch]).is_empty());
+        assert_eq!(
+            negotiate_features(wire::ClientKind::Browser as i32, &both),
+            if cfg!(target_os = "macos") { both } else { vec![] },
+        );
+    }
+
+    #[test]
+    fn form_continuation_requires_the_chrome_page_companion() {
+        let form = crate::browser_form::FEATURE.to_owned();
+        let both = vec![form.clone(), BROWSER_TAB_OPENING_FEATURE.to_owned()];
+        assert!(negotiate_features(wire::ClientKind::Macos as i32, &both).is_empty());
+        assert!(negotiate_features(wire::ClientKind::Browser as i32, &[form]).is_empty());
         assert_eq!(
             negotiate_features(wire::ClientKind::Browser as i32, &both),
             if cfg!(target_os = "macos") { both } else { vec![] },
@@ -3494,7 +3783,15 @@ mod protocol_v2_tests {
         client: &mut tokio::io::DuplexStream,
         request_id: &str,
     ) -> wire::CoreEvent {
-        timeout(Duration::from_secs(3), async {
+        model_configuration_reply_before(client, request_id, Duration::from_secs(3)).await
+    }
+
+    async fn model_configuration_reply_before(
+        client: &mut tokio::io::DuplexStream,
+        request_id: &str,
+        deadline: Duration,
+    ) -> wire::CoreEvent {
+        timeout(deadline, async {
             loop {
                 if let Some(wire::frame::Payload::CoreEvent(event)) =
                     read_frame(client).await.unwrap().payload
@@ -3516,6 +3813,77 @@ mod protocol_v2_tests {
         })
         .await
         .expect("model configuration command did not settle")
+    }
+
+    #[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+    #[tokio::test]
+    #[ignore = "requires a sandbox-signed inference worker and supported signed local GGUF"]
+    async fn model_configuration_ipc_loads_native_package_for_a_chat_task() {
+        use wire::model_configuration_command::Operation;
+
+        let data = tempfile::tempdir().unwrap();
+        let core = SageCore::new_with_secret_store(
+            crate::config::CoreConfig::for_test(data.path()),
+            Arc::new(UnconfiguredModelProvider),
+            Arc::new(ModelConfigurationVault::default()),
+        ).unwrap();
+        let auth = Arc::new(IpcAuthenticator::new(SecretBytes::new(vec![7; 32])));
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let session = tokio::spawn(handle_connection(server, core.clone(), auth));
+        let features = vec![MODEL_CONFIGURATION_FEATURE.to_owned()];
+        assert_eq!(handshake_with_features(&mut client, wire::ClientKind::Macos, &[7; 32], &features).await.negotiated_features, features);
+
+        let request_id = Uuid::new_v4().to_string();
+        let directory = std::env::var("SAGE_QWEN35_SIGNED_PACKAGE_DIR").unwrap();
+        write_frame(&mut client, &frame(2, wire::frame::Payload::UiCommand(wire::UiCommand {
+            request_id: request_id.clone(),
+            command: Some(wire::ui_command::Command::ModelConfigurationCommand(wire::ModelConfigurationCommand {
+                operation: Some(Operation::ImportNativePackage(wire::ImportNativeModelPackage {expected_revision: 0, directory: directory.clone()}))
+            }))
+        }))).await.unwrap();
+        let reply = model_configuration_reply_before(&mut client, &request_id, Duration::from_secs(120)).await;
+        assert!(!format!("{reply:?}").contains(&directory));
+        let Some(wire::core_event::Event::ModelConfigurationState(view)) = reply.event else {
+            panic!("The signed local model did not load: {reply:?}");
+        };
+        assert_eq!(view.revision, 1);
+        assert_eq!(view.selection, wire::ModelSelectionKind::ModelSelectionNativePackage as i32);
+        assert!(view.native_package_saved && view.native_import_available);
+        assert_eq!(core.model_configuration().descriptor().id, "sage-local-qwen35");
+
+        // Drain events while Core processes a regular chat task.
+        let reader = tokio::spawn(async move {
+            while read_frame(&mut client).await.is_ok() {}
+        });
+        for (question, expected) in [
+            ("Answer in one short sentence. Which animal makes a meowing sound?", "cat"),
+            ("Answer in one short sentence. What is the capital of France?", "paris"),
+            ("What is 17 plus 6? Please answer in a complete sentence.", "23"),
+        ] {
+            let id = core.submit_task(question).await.unwrap();
+            let task = timeout(Duration::from_secs(180), async {
+                let mut last = None;
+                loop {
+                    let task = core.get_task(id).await.unwrap();
+                    let progress = (task.status, task.tool_selection_rounds, task.actions.len());
+                    if last != Some(progress) {
+                        eprintln!("Native chat task state {:?}", progress);
+                        last = Some(progress);
+                    }
+                    if task.status.is_terminal() {
+                        return task;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("The native model chat did not settle");
+            assert_eq!(task.status, crate::domain::TaskStatus::Answered, "{task:?}");
+            assert!(task.actions.is_empty() && task.tool_results.is_empty());
+            let answer = task.final_outcome.unwrap();
+            assert!(answer.to_lowercase().contains(expected) && !answer.to_lowercase().contains("no animal"), "{question}: {answer}");
+            eprintln!("Native Settings and chat answer: {answer}");
+        }
+        reader.abort();
+        let _ = session.await;
     }
 
     #[tokio::test]
@@ -4675,7 +5043,7 @@ mod protocol_v2_tests {
         );
     }
 
-    async fn handshake(
+    pub(super) async fn handshake(
         client: &mut tokio::io::DuplexStream,
         kind: wire::ClientKind,
         key: &[u8],

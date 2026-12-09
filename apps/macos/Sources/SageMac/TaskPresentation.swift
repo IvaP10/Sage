@@ -64,10 +64,8 @@ enum TaskPresentation {
             }
             return "Action not completed"
         }
-        // Observation requests need their answer (for example, search results
-        // or saved settings). Mutations retain the concise execution outcome.
-        // Only Core classifies the graph; model text cannot enable this path.
-        if task.readOnlyTask && !answer.isEmpty { return answer }
+        // Read results and exact settings confirmations come from the broker.
+        if (task.readOnlyTask || task.sageSettingsConfirmation) && !answer.isEmpty { return answer }
         return "Action completed"
     }
 

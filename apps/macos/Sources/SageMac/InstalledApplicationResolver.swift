@@ -89,11 +89,38 @@ enum InstalledApplicationResolver {
 
     static func resolveName(_ identifier: String, roots: [URL], excludedBundleIdentifier: String? = nil) throws -> URL {
         try validate(identifier)
-        let matches = try candidates(roots: roots, excludedBundleIdentifier: excludedBundleIdentifier).filter { candidate in
+        let installed = try candidates(roots: roots, excludedBundleIdentifier: excludedBundleIdentifier)
+        let exact = installed.filter { candidate in
             candidate.names.contains { $0.caseInsensitiveCompare(identifier) == .orderedSame }
         }
+        let matches = exact.isEmpty ? installed.filter { candidate in
+            candidate.names.contains { matchesInitials(identifier, name: $0) }
+        } : exact
         guard matches.count <= 1 else { throw ResolutionError.ambiguous }
         guard let match = matches.first else { throw ResolutionError.unavailable }
         return match.url
+    }
+
+    /// A name can abbreviate consecutive words by their initials while
+    /// retaining the full final word. Exact names always take priority.
+    static func matchesInitials(_ requested: String, name: String) -> Bool {
+        func words(_ value: String) -> [Substring] {
+            value.lowercased().split { !$0.isLetter && !$0.isNumber }
+        }
+        let short = words(requested)
+        let full = words(name)
+        guard short.count >= 2, short.count < full.count, short.last == full.last else { return false }
+        var remaining = full[...]
+        for term in short {
+            if remaining.first == term {
+                remaining = remaining.dropFirst()
+                continue
+            }
+            let length = term.count
+            guard (2...5).contains(length), remaining.count > length,
+                  remaining.prefix(length).compactMap(\.first).elementsEqual(term) else { return false }
+            remaining = remaining.dropFirst(length)
+        }
+        return remaining.isEmpty
     }
 }

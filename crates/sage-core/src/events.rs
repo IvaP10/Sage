@@ -92,6 +92,11 @@ pub enum CoreEventKind {
     ReferenceContext {
         summary: String,
     },
+    EditorGuidance {
+        action_id: Uuid,
+        worker_session: String,
+        text: String,
+    },
     TaskCompleted {
         outcome: String,
     },

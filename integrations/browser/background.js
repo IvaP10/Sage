@@ -1,5 +1,7 @@
 import { downloadHistoryFeature, downloadTypeFilterFeature, downloadWatchFeature, isDownloadWatchRequest, handleDownloadWatch } from "./download-watch.js";
 
+const formContinuationFeature = "browser_form_continuation_v1";
+const workSessionFeature = "browser_work_session_metadata_v1";
 // A user gesture pairs one tab. Every page action binds its prepared document.
 let port, paired;
 const generations = new Map();
@@ -88,7 +90,7 @@ function connect() {
   connection.postMessage({
     type: "sage_browser_companion_hello",
     protocol_version: 1,
-    supported_features: [downloadHistoryFeature, downloadTypeFilterFeature, downloadWatchFeature, "browser_tab_opening_v2"],
+    supported_features: [downloadHistoryFeature, downloadTypeFilterFeature, downloadWatchFeature, formContinuationFeature, workSessionFeature, "browser_tab_opening_v2"],
   });
   return connection;
 }
@@ -132,6 +134,40 @@ async function binding() {
     || result.result?.url !== tab.url || result.result?.origin !== session.origin) throw Error("Document changed while observing its identity");
   return { tab_id: tab.id, window_id: tab.windowId, frame_id: 0, document_id: result.documentId,
     navigation_generation: generation, origin: session.origin, url: tab.url };
+}
+
+async function readWorkSessionWindow(request, payload, checkAlive) {
+  if (Object.keys(payload).length || request.grant || request.browser_target || request.application_target)
+    throw Error("Working-session inspection accepts only the current paired window");
+  const target = await binding();
+  checkAlive();
+  const readWindow = async () => {
+    const observed = await chrome.tabs.query({ windowId: target.window_id });
+    checkAlive();
+    if (!Array.isArray(observed) || observed.length > 64 || !observed.length
+      || observed.some(tab => tab.incognito || tab.windowId !== target.window_id
+        || !Number.isSafeInteger(tab.id) || tab.id <= 0 || !Number.isSafeInteger(tab.index) || tab.index < 0)
+      || new Set(observed.map(tab => tab.index)).size !== observed.length
+      || observed.find(tab => tab.id === target.tab_id)?.url !== target.url)
+      throw Error("The paired window is unavailable, private, too large or changed");
+    const tabs = [];
+    let omitted = 0;
+    for (const tab of observed.toSorted((a, b) => a.index - b.index)) {
+      try {
+        if (tab.pendingUrl || allowedChromeInternalPages.has(tab.url)) throw Error("Unsupported tab metadata");
+        tabs.push({ id: tab.id, url: tabDestination(tab.url).href });
+      } catch { omitted++; }
+    }
+    if (tabs.length > 24) throw Error("The paired window contains more than 24 eligible tab addresses");
+    return { window_id: target.window_id, paired_tab_id: target.tab_id, document_id: target.document_id,
+      navigation_generation: target.navigation_generation, tabs, omitted };
+  };
+  const first = await readWindow();
+  const after = await readWindow();
+  if (!sameTarget(await binding(), target) || JSON.stringify(first) !== JSON.stringify(after))
+    throw Error("The paired Chrome window changed while its metadata was read");
+  checkAlive();
+  return first;
 }
 
 const tabControlOperations = new Set([
@@ -414,6 +450,8 @@ async function handle(request, replyPort, record, state) {
       response.data = await createApprovedTab(request, payload, state, checkAlive, () => { dispatched = true; });
     } else if (verifyTabRequest) {
       response.data = await verifyCreatedTab(request, payload, state, checkAlive);
+    } else if (request.operation === "observe_work_session_window") {
+      response.data = await readWorkSessionWindow(request, payload, checkAlive);
     } else if (tabMetadataReadbackRequest) {
       response.data = await readTabControlMetadata(payload);
       checkAlive();
@@ -580,6 +618,18 @@ async function handle(request, replyPort, record, state) {
         response.data = { ...observed, browser_target: targetAfter };
       }
       else throw Error("Unsupported browser observation");
+    } else if (["form_verify", "form_fence", "form_readback"].includes(request.operation)) {
+      if (!sameTarget(target, payload.browser_target)) throw Error("Prepared form document changed");
+      const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      checkAlive();
+      if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("Focus the reviewed form in the paired tab");
+      const observed = await dom(target, request.operation, payload);
+      checkAlive();
+      const targetAfter = await binding();
+      const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (!sameTarget(targetAfter, target) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+        throw Error("The paired form changed during verification");
+      response.data = { ...observed, browser_target: targetAfter };
     } else if (request.operation === "scroll_readback") {
       if (!sameTarget(target, payload.browser_target)) throw Error("Prepared browser scroll target is stale");
       const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -625,18 +675,19 @@ async function handle(request, replyPort, record, state) {
       const action = payload.action || {}, grant = payload.capability || {};
       if (!sameTarget(target, payload.browser_target)) throw Error("Approved browser target is stale; prepare the action again");
       for (const [id, expiry] of usedGrants) if (expiry <= Date.now()) usedGrants.delete(id);
-      const requiredOperations = action.type === "inspect_browser_page" ? ["observe"] : action.type === "navigate_url"
+      const inspection = ["inspect_browser_page", "inspect_browser_form"].includes(action.type);
+      const requiredOperations = inspection ? ["observe"] : action.type === "navigate_url"
         ? ["network", "control"]
         : action.type === "browser_tab_control" ? ["observe", "control"]
         : action.type === "find_browser_text" ? ["observe", "control"]
-        : action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "follow_browser_link" || action.type === "scroll_browser_page" || action.type === "activate_browser_control" || action.type === "search_browser_page"
+        : action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "fill_browser_form" || action.type === "select_browser_option" || action.type === "follow_browser_link" || action.type === "scroll_browser_page" || action.type === "activate_browser_control" || action.type === "search_browser_page"
           ? ["observe", "control", "network"]
           : [];
       if (grant.domain !== "browser" || grant.policy_version !== 2 || grant.remaining_uses !== 0 || grant.revoked || !grant.id
         || !Number.isFinite(Date.parse(grant.expires_at)) || Date.parse(grant.expires_at) <= Date.now()
         || grant.resource?.kind !== "browser_origin" || grant.resource.origin !== target.origin || usedGrants.has(grant.id)
         || requiredOperations.length === 0 || requiredOperations.some(operation => !grant.operations?.includes(operation))
-        || (action.type === "inspect_browser_page" && grant.operations?.length !== 1))
+        || ((inspection || action.type === "fill_browser_form") && grant.operations?.length !== requiredOperations.length))
         throw Error("Browser capability does not match this session");
       let destination;
       let preparedLinkUrl;
@@ -661,7 +712,7 @@ async function handle(request, replyPort, record, state) {
           || preparedLinkUrl.username || preparedLinkUrl.password || preparedLinkUrl.search || preparedLinkUrl.hash
           || preparedLinkUrl.href === target.url)
           throw Error("Prepared link differs from the approved same-origin destination");
-      } else if (action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "browser_tab_control" || action.type === "find_browser_text" || action.type === "activate_browser_control" || action.type === "inspect_browser_page") {
+      } else if (inspection || action.type === "fill_browser_form" || action.type === "set_browser_control" || action.type === "fill_browser_field" || action.type === "select_browser_option" || action.type === "scroll_browser_page" || action.type === "browser_tab_control" || action.type === "find_browser_text" || action.type === "activate_browser_control") {
         const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         checkAlive();
         if (active.length !== 1 || active[0].id !== target.tab_id) throw Error("The paired tab must be active before changing a control");
@@ -669,8 +720,24 @@ async function handle(request, replyPort, record, state) {
       usedGrants.set(grant.id, Date.parse(grant.expires_at));
       if (!sameTarget(await binding(), target)) throw Error("Browser target changed before dispatch");
       checkAlive();
-      dispatched = action.type !== "inspect_browser_page" && action.type !== "browser_tab_control";
-      if (action.type === "inspect_browser_page") {
+      if (action.type === "fill_browser_form") {
+        await dom(target, "form_fence", { snapshot_id: action.snapshot_id, field_ids: action.answers?.map(answer => answer.field_id) });
+        checkAlive();
+        const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (active.length !== 1 || active[0].id !== target.tab_id || !sameTarget(await binding(), target))
+          throw Error("Paired form lost focus before entry");
+        checkAlive();
+      }
+      dispatched = !inspection && action.type !== "browser_tab_control";
+      if (action.type === "inspect_browser_form" || action.type === "fill_browser_form") {
+        const observed = await dom(target, inspection ? "form_inspect" : "form_fill", action);
+        checkAlive();
+        const targetAfter = await binding();
+        const activeAfter = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (!sameTarget(targetAfter, target) || activeAfter.length !== 1 || activeAfter[0].id !== target.tab_id)
+          throw Error("The paired document changed while working on the form");
+        response.data = { ...observed, browser_target: targetAfter };
+      } else if (action.type === "inspect_browser_page") {
         const reference = await dom(target, "reference", { include_page_text: true, reference_kind: "page" });
         const discovered = await dom(target, "discover", {});
         checkAlive();
@@ -841,21 +908,27 @@ async function handle(request, replyPort, record, state) {
   if (replyPort === port) replyPort.postMessage(response);
 }
 
-function validateApprovedTab(action, grant, usedGrants) {
-  if (action.type !== "open_browser_tab" || action.application !== "com.google.Chrome")
-    throw Error("Only an explicit Chrome new-tab action is supported");
-  if (action.new_window !== undefined && typeof action.new_window !== "boolean")
-    throw Error("Chrome window placement must be an explicit boolean");
-  if (typeof action.url !== "string" || action.url.length > 4096) throw Error("Browser URL exceeds its bound");
-  const destination = new URL(action.url);
-  const internalPage = allowedChromeInternalPages.has(action.url);
-  if (destination.href !== action.url || destination.username || destination.password || destination.hash
+function tabDestination(url) {
+  if (typeof url !== "string" || url.length > 4096) throw Error("Browser URL exceeds its bound");
+  const destination = new URL(url);
+  const internalPage = allowedChromeInternalPages.has(url);
+  if (destination.href !== url || destination.username || destination.password
     || (internalPage
       ? destination.protocol !== "chrome:"
       : destination.protocol !== "https:" || !destination.hostname.includes(".")
         || /(?:^|\.)(?:localhost|local|internal)$/.test(destination.hostname)
         || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(destination.hostname) || destination.hostname.includes(":")))
     throw Error("Only a public HTTPS address or fixed local Chrome page can be opened");
+  return destination;
+}
+
+function validateApprovedTab(action, grant, usedGrants) {
+  if (action.type !== "open_browser_tab" || action.application !== "com.google.Chrome")
+    throw Error("Only an explicit Chrome new-tab action is supported");
+  if (action.new_window !== undefined && typeof action.new_window !== "boolean")
+    throw Error("Chrome window placement must be an explicit boolean");
+  const destination = tabDestination(action.url);
+  const internalPage = allowedChromeInternalPages.has(action.url);
   const origin = internalPage ? action.url : destination.origin;
   const required = internalPage ? ["control"] : ["control", "network"];
   if (!grant || grant.domain !== "browser" || grant.policy_version !== 2 || grant.remaining_uses !== 0 || grant.revoked || !grant.id
@@ -1019,7 +1092,7 @@ export async function pageOperation(origin, operation, payload) {
       if (role === "textbox" || role === "searchbox" || tag === "textarea" || (tag === "input" && !["hidden", "password", "checkbox", "radio", "range", "button", "submit", "reset", "image", "file"].includes(type))) return "textbox";
       return "";
     };
-    const boundedText = root => {
+    const boundedText = (root, include = () => true) => {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const parts = []; let size = 0; let nodes = 0;
       while (size < 240 && nodes < 32) {
@@ -1027,7 +1100,7 @@ export async function pageOperation(origin, operation, payload) {
         if (!node) break;
         nodes++;
         const parent = node.parentElement;
-        if (!parent || !safe(parent) || !visible(parent)) continue;
+        if (!parent || !safe(parent) || !visible(parent) || !include(parent)) continue;
         const style = getComputedStyle(parent);
         if (style.display === "none" || style.visibility === "hidden") continue;
         const text = clip(node.nodeValue, 240 - size);
@@ -1447,6 +1520,198 @@ export async function pageOperation(origin, operation, payload) {
       if (Math.abs(after.scroll_x - startX) > 1 || after.scroll_y > 1)
         throw Error("The paired page did not reach the top");
       return after;
+    }
+    if (["form_inspect", "form_verify", "form_fence", "form_fill", "form_readback"].includes(operation)) {
+      if (typeof crypto.randomUUID !== "function" || !crypto.subtle)
+        throw Error("Form continuation requires a secure browser context");
+      const formKey = Symbol.for("sage.browser.form.continuation.v1");
+      const cleanLabel = value => {
+        const label = String(value || "").replace(/\s+/g, " ").trim();
+        return label.length && new TextEncoder().encode(label).length <= 160
+          && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(label)
+          && !isSensitiveLabel(label) ? label : null;
+      };
+      const visibleLabel = element => {
+        const refs = (element.getAttribute("aria-labelledby") || "").trim().split(/\s+/).filter(Boolean);
+        const nodes = refs.length ? refs.slice(0, 4).map(id => document.getElementById(id))
+          : [...(element.labels || [])].slice(0, 4);
+        const text = nodes.filter(node => node && safe(node) && guidanceVisible(node))
+          .map(node => boundedText(node, parent => !parent.closest("input,textarea,select,[contenteditable],output")));
+        return cleanLabel(element.getAttribute("aria-label") || text.join(" ").trim() || element.getAttribute("title"));
+      };
+      const eligible = (element, form, id) => {
+        if (element.form !== form || !element.isConnected || !safe(element) || !guidanceVisible(element)
+          || element.matches(":disabled") || element.readOnly || element.getAttribute("aria-disabled") === "true"
+          || element.closest("[inert]") || /(?:^|\s)(?:cc-\S*|\S*password|one-time-code|webauthn)(?:\s|$)/i.test(element.autocomplete || "")
+          || isSensitiveLabel(element.name || "") || isSensitiveLabel(element.id || "")) return null;
+        const fieldLabel = visibleLabel(element);
+        const legend = element.closest("fieldset")?.querySelector(":scope > legend");
+        const group = legend && safe(legend) && guidanceVisible(legend)
+          ? cleanLabel(boundedText(legend, parent => !parent.closest("input,textarea,select,[contenteditable],output"))) : null;
+        const label = fieldLabel && (group ? cleanLabel(group + " · " + fieldLabel) : fieldLabel);
+        if (!label) return null;
+        const tag = element.tagName.toLowerCase();
+        let kind, options = [];
+        if (tag === "textarea") kind = "textarea";
+        else if (tag === "input" && ["text", "email", "tel", "url", "number", "date", "time", "month"].includes(element.type))
+          kind = "text";
+        else if (tag === "select" && !element.multiple && element.size <= 1 && element.options.length <= 25) {
+          kind = "choice";
+          options = [...element.options].filter(option => option.value !== "" && !option.hidden && !option.disabled
+            && !option.closest("optgroup[disabled],optgroup[hidden]"))
+            .map(option => ({ element: option, label: cleanLabel(optionText(option)), value: option.value }));
+          for (const item of options) {
+            if (!item.label || item.value.length > 1024
+              || options.filter(other => item.label === other.label || item.value === other.value).length !== 1)
+              return null;
+          }
+          if (!options.length) return null;
+        } else return null;
+        const field = { id, label, kind, required: element.required || element.getAttribute("aria-required") === "true",
+          empty: element.value === "", choices: options.map(option => option.label) };
+        return { field, element, options, shape: [element.type, element.name,
+          ...["maxlength", "minlength", "min", "max", "step", "pattern"].map(name => element.getAttribute(name))] };
+      };
+      const inspect = form => {
+        if (!form || form.tagName !== "FORM" || !form.isConnected || !safe(form) || form.elements.length > 128)
+          return null;
+        const candidates = [];
+        let unsupported = 0;
+        for (const element of form.elements) {
+          if (!["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)
+            || ["hidden", "button", "reset", "submit", "image"].includes(element.type) || !guidanceVisible(element))
+            continue;
+          const row = eligible(element, form, 0);
+          if (row) candidates.push(row);
+          else unsupported++;
+        }
+        const counts = new Map();
+        for (const row of candidates) counts.set(row.field.label, (counts.get(row.field.label) || 0) + 1);
+        const fields = candidates.filter(row => counts.get(row.field.label) === 1).slice(0, 24);
+        unsupported += candidates.length - fields.length;
+        fields.forEach((row, index) => { row.field.id = index + 1; });
+        if (!fields.length) return null;
+        return { fields, unsupported, label: visibleLabel(form),
+          destination: [form.action, form.method, form.target, form.noValidate] };
+      };
+      const serializable = (id, current) => ({
+        id, label: current.label, fields: current.fields.map(row => row.field), unsupported_fields: current.unsupported
+      });
+      // Retain the actual form and control objects in this document's isolated world.
+      if (operation === "form_inspect") {
+        const focused = document.activeElement?.form;
+        let form = focused;
+        let current = inspect(focused);
+        if (!current) {
+          if (document.forms.length > 24) throw Error("Focus a field in the form you want Sage to review");
+          const candidates = [...document.forms].map(form => ({ form, current: inspect(form) })).filter(item => item.current);
+          if (candidates.length !== 1) throw Error("Focus a field in one supported browser form");
+          ({ form, current } = candidates[0]);
+        }
+        const id = crypto.randomUUID();
+        const entry = { id, form, current, expires: Date.now() + 300000 };
+        globalThis[formKey] = entry;
+        setTimeout(() => { if (globalThis[formKey] === entry) delete globalThis[formKey]; }, 300000);
+        return { snapshot: serializable(id, current) };
+      }
+      const entry = globalThis[formKey];
+      if (!entry || entry.expires <= Date.now() || entry.id !== payload.snapshot_id)
+        throw Error("The form inspection expired or changed");
+      const recheck = () => {
+        const live = inspect(entry.form);
+        const prior = entry.current;
+        const layout = row => ({ ...row.field, empty: false });
+        if (!live || live.fields.length !== prior.fields.length || live.unsupported !== prior.unsupported
+          || live.label !== prior.label || JSON.stringify(live.destination) !== JSON.stringify(prior.destination)
+          || live.fields.some((row, index) => {
+            const original = prior.fields[index];
+            return row.element !== original.element || JSON.stringify(layout(row)) !== JSON.stringify(layout(original))
+              || JSON.stringify(row.shape) !== JSON.stringify(original.shape)
+              || row.options.some((option, index) => option.element !== original.options[index].element
+                || option.value !== original.options[index].value);
+          })) throw Error("The reviewed form or its controls changed");
+        return live;
+      };
+      const live = recheck();
+      if (operation === "form_verify") return { snapshot: serializable(entry.id, live) };
+      if (operation === "form_readback") {
+        const proof = entry.proof;
+        if (!proof || proof.expires <= Date.now()) throw Error("The form entry receipt expired");
+        delete globalThis[formKey];
+        const unchanged = () => proof.protected.every(({ element, value }) => element.value === value);
+        const actual = row => row.element.tagName === "SELECT"
+          ? optionText(row.element.selectedOptions[0] || {}) : row.element.value;
+        const matches = wanted => {
+          const row = live.fields[wanted.field_id - 1];
+          return actual(row) === wanted.value;
+        };
+        const verified = await Promise.all(proof.answers.filter(matches).map(async value => ({
+          field_id: value.field_id, sha256: await textDigest(value.value)
+        })));
+        const fresh = recheck();
+        if (verified.some(value => !matches(proof.answers.find(answer => answer.field_id === value.field_id))))
+          throw Error("Approved form values changed during verification");
+        return { snapshot_id: entry.id, verified, preserved: unchanged(), submission_requested: proof.submission_requested,
+          remaining_required: fresh.fields.filter(row => row.field.required && row.field.empty).length,
+          unsupported_fields: fresh.unsupported };
+      }
+      const fieldIds = operation === "form_fence" ? payload.field_ids : payload.answers?.map(answer => answer.field_id);
+      if (entry.proof || !Array.isArray(fieldIds) || !fieldIds.length || fieldIds.length > 8
+        || new Set(fieldIds).size !== fieldIds.length
+        || fieldIds.some(id => !Number.isSafeInteger(id) || id < 1 || !live.fields[id - 1]?.field.empty
+          || !entry.current.fields[id - 1].field.empty))
+        throw Error("An approved field is missing, already filled, or ambiguous");
+      if (operation === "form_fence") return { snapshot_id: entry.id, blank_fields: fieldIds };
+      const edits = payload.answers.map(answer => {
+        const row = live.fields[answer.field_id - 1];
+        if (typeof answer.value !== "string" || !answer.value.trim() || new TextEncoder().encode(answer.value).length > 2048
+          || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(answer.value))
+          throw Error("Form entry is outside the supported text bounds");
+        const choice = row.options.find(option => option.label === answer.value);
+        const value = row.field.kind === "choice" ? choice?.value : answer.value;
+        const probe = row.element.cloneNode(true);
+        if (value === undefined || (probe.maxLength >= 0 && value.length > probe.maxLength))
+          throw Error("The approved entry does not fit the form field");
+        probe.value = value;
+        if (probe.value !== value || !probe.validity.valid || (probe.minLength >= 0 && value.length < probe.minLength))
+          throw Error("The approved entry does not satisfy the form field");
+        return { row, value };
+      });
+      const proof = { answers: payload.answers, expires: Date.now() + 15000, submission_requested: false,
+        protected: live.fields.filter(row => !fieldIds.includes(row.field.id))
+          .map(row => ({ element: row.element, value: row.element.value })) };
+      if (proof.protected.some(item => item.value.length > 16384)) throw Error("An existing field exceeds the readback limit");
+      entry.proof = proof;
+      setTimeout(() => { if (globalThis[formKey] === entry) delete globalThis[formKey]; }, 15000);
+      let changed_fields = 0;
+      const deferSubmission = event => {
+        if (event.target !== entry.form) return;
+        proof.submission_requested = true;
+        event.preventDefault();
+      };
+      window.addEventListener("submit", deferSubmission, true);
+      try {
+        for (const edit of edits) {
+          const { row, value } = edit;
+          try {
+            const current = recheck();
+            if (!current.fields[row.field.id - 1].field.empty || proof.submission_requested
+              || proof.protected.some(item => item.element.value !== item.value)
+              || edits.slice(0, changed_fields).some(item => item.row.element.value !== item.value)) break;
+            const prototype = row.field.kind === "choice" ? HTMLSelectElement.prototype
+              : row.field.kind === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            Object.getOwnPropertyDescriptor(prototype, "value").set.call(row.element, value);
+            changed_fields++;
+            row.element.dispatchEvent(row.field.kind === "choice" ? new Event("input", { bubbles: true })
+              : new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+            if (proof.submission_requested || row.element.form !== entry.form || row.element.value !== value) break;
+            row.element.dispatchEvent(new Event("change", { bubbles: true }));
+          } catch (_) { break; }
+        }
+      } finally {
+        window.removeEventListener("submit", deferSubmission, true);
+      }
+      return { snapshot_id: entry.id, changed_fields };
     }
     if (operation === "discover") {
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);

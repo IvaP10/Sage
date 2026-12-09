@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#import "kquant_shader.h"
 
 #define SAGE_Q4_BATCH_TILE_MAX 4U
 
@@ -12,6 +13,7 @@
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) id<MTLComputePipelineState> q4Pipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> q4Rows4Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> kquantPipeline;
 @property(nonatomic) NSUInteger maxThreadgroupMemoryLength;
 @end
 
@@ -435,6 +437,80 @@ int sage_metal_q4_project(
             *gpuDurationNs = gpuSeconds > 0.0 && gpuSeconds < 18.0
                 ? (uint64_t)(gpuSeconds * 1000000000.0 + 0.5)
                 : 0;
+        }
+        return 0;
+    }
+}
+
+// This pipeline has its own readiness check. Unsupported hardware doesn't
+// change the behavior of the separately negotiated grouped-Q4 path.
+int sage_metal_kquant_prepare(void *rawContext, char *error, size_t capacity) {
+    @autoreleasepool {
+        SageMetalContext *context = (__bridge SageMetalContext *)rawContext;
+        if (!context.device.hasUnifiedMemory) {
+            sage_write_error(error, capacity, @"GGUF Metal projections require unified memory");
+            return -1;
+        }
+        NSError *compileError = nil;
+        id<MTLLibrary> library = [context.device newLibraryWithSource:SageKQuantSource options:nil error:&compileError];
+        id<MTLFunction> function = [library newFunctionWithName:@"sage_kquant"];
+        if (function == nil) {
+            sage_write_error(error, capacity, compileError.localizedDescription ?: @"Could not compile GGUF Metal shader");
+            return -1;
+        }
+        id<MTLComputePipelineState> pipeline = [context.device newComputePipelineStateWithFunction:function error:&compileError];
+        if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 128) {
+            sage_write_error(error, capacity, compileError.localizedDescription ?: @"GGUF Metal pipeline requires four 32-lane SIMD groups");
+            return -1;
+        }
+        context.kquantPipeline = pipeline;
+        return 0;
+    }
+}
+
+int sage_metal_kquant_project(
+    void *rawContext, void *rawWeights, void *rawInput, void *rawOutput, void *rawIndices,
+    uint32_t rows, uint32_t columns, uint32_t blockBytes, uint32_t results, uint32_t indexed, uint32_t batches,
+    char *error, size_t capacity
+) {
+    @autoreleasepool {
+        SageMetalContext *context = (__bridge SageMetalContext *)rawContext;
+        SageMetalBuffer *weights = (__bridge SageMetalBuffer *)rawWeights;
+        SageMetalBuffer *input = (__bridge SageMetalBuffer *)rawInput;
+        SageMetalBuffer *output = (__bridge SageMetalBuffer *)rawOutput;
+        SageMetalBuffer *indices = (__bridge SageMetalBuffer *)rawIndices;
+        if (columns == 0 || columns % 256 != 0 || columns > 16384 || rows > 262144
+            || results == 0 || results > rows || (blockBytes != 144 && blockBytes != 210 && blockBytes != 512)
+            || batches == 0 || batches > 8 || indexed > 1 || (indexed && batches != 1)
+            || (uint64_t)rows * (columns / 256) * blockBytes != weights.buffer.length
+            || (NSUInteger)columns * batches * sizeof(float) > input.buffer.length
+            || (NSUInteger)results * batches * sizeof(float) > output.buffer.length
+            || (NSUInteger)results * sizeof(uint32_t) > indices.buffer.length
+            || context.kquantPipeline == nil) {
+            sage_write_error(error, capacity, @"GGUF Metal dispatch buffers do not match the validated matrix");
+            return -1;
+        }
+        id<MTLCommandBuffer> command = [context.queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        if (encoder == nil) {
+            sage_write_error(error, capacity, @"Could not encode GGUF Metal projection");
+            return -1;
+        }
+        uint32_t params[] = {results, columns, blockBytes, indexed, batches};
+        [encoder setComputePipelineState:context.kquantPipeline];
+        [encoder setBuffer:weights.buffer offset:0 atIndex:0];
+        [encoder setBuffer:input.buffer offset:0 atIndex:1];
+        [encoder setBuffer:output.buffer offset:0 atIndex:2];
+        [encoder setBuffer:indices.buffer offset:0 atIndex:3];
+        [encoder setBytes:params length:sizeof(params) atIndex:4];
+        [encoder dispatchThreadgroups:MTLSizeMake((results + 3) / 4, (batches + 3) / 4, 1)
+                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        if (command.status != MTLCommandBufferStatusCompleted) {
+            sage_write_error(error, capacity, command.error.localizedDescription ?: @"GGUF Metal command did not complete");
+            return -1;
         }
         return 0;
     }

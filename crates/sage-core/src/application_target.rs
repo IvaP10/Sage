@@ -809,6 +809,10 @@ pub struct ApplicationTextEntryAnchor {
     pub selection_location: u64,
     pub selection_length: u64,
     pub expected_selection_location: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selection_edit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
 }
 
 impl ApplicationTextEntryAnchor {
@@ -823,6 +827,8 @@ impl ApplicationTextEntryAnchor {
             || !safe_text(&self.label, 256)
             || !crate::features::valid_lower_hex_digest(&self.original_value_sha256)
             || !crate::features::valid_lower_hex_digest(&self.expected_value_sha256)
+            || self.selection_edit && self.selection_length != 0
+            || self.window_title.as_deref().is_some_and(|title| !self.selection_edit || !safe_text(title, 512))
             || self.selection_location > 1_048_576
             || self.selection_length > 1_048_576
             || self.expected_selection_location > 1_052_672

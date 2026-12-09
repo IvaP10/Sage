@@ -240,7 +240,7 @@ async fn locate(
     // A typed current-run file result must retain its own exact identity.
     if crate::plan_bindings::binds_operand(proposal, "/path")
         || proposal.metadata.contains_key(REVIEW)
-        || crate::image_pdf_request::verified_source(task)
+        || crate::pdf_assembly_request::verified_source(task)
             .is_some_and(|(source, _)| source.path == *path)
         || crate::browser_download::followup_source(task).is_some_and(|source| source.path == *path)
     {

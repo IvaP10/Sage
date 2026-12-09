@@ -122,10 +122,60 @@ message UiCommand {
     ModelConfigurationCommand model_configuration_command = 25;
     DeviceDirectoryCommand device_directory_command = 26;
     CompanionCommand companion_command = 27;
+    ReadFileActivity read_file_activity = 28;
+    ReadStoredData read_stored_data = 29;
   }
 }
 
 message UnlockStorage {}
+
+// Read one page of a verified, retained query. The client supplies the
+// report task and a scoped continuation, never a new date range or folder.
+message ReadFileActivity {
+  string task_id = 1;
+  string cursor = 2;
+}
+
+message FileActivityPage {
+  string request_id = 1;
+  string task_id = 2;
+  int64 from_unix_ms = 3;
+  int64 before_unix_ms = 4;
+  repeated FileActivityEntry entries = 5;
+  string next_cursor = 6;
+}
+
+message FileActivityEntry {
+  string source_task_id = 1;
+  string action_id = 2;
+  int64 verified_at_unix_ms = 3;
+  string operation = 4;
+  string path = 5;
+  string source_path = 6;
+  bool undone = 7;
+  string undo_state = 8;
+}
+
+// An optional task ID binds a chat report. The local Storage settings panel
+// can request the same inventory directly.
+message ReadStoredData { string task_id = 1; }
+
+message StoredDataInventory {
+  string request_id = 1;
+  string task_id = 2;
+  uint64 chats = 3;
+  uint64 archived_chats = 4;
+  uint64 messages = 5;
+  uint64 preferences = 6;
+  uint64 saved_memory = 7;
+  uint64 episodic_memory = 8;
+  uint64 task_runs = 9;
+  uint64 skills = 10;
+  uint64 workflows = 11;
+  uint64 schedules = 12;
+  uint64 saved_devices = 13;
+  uint64 model_connections = 14;
+}
 
 // Native-only explicit sharing, bound to the current authenticated UI owner.
 // JSON is a closed, versioned command envelope; never an arbitrary peer RPC.
@@ -157,6 +207,9 @@ message ModelConfigurationCommand {
     SelectModelConnection select = 3;
     RemoveModelConnection remove = 4;
     RetryModelCredentialCleanup retry_cleanup = 5;
+    SetCloudInference set_cloud_inference = 6;
+    ImportNativeModelPackage import_native_package = 7;
+    ForgetNativeModelPackage forget_native_package = 8;
   }
 }
 
@@ -181,6 +234,7 @@ enum ModelSelectionKind {
   MODEL_SELECTION_DISABLED = 1;
   MODEL_SELECTION_STARTUP = 2;
   MODEL_SELECTION_CONNECTION = 3;
+  MODEL_SELECTION_NATIVE_PACKAGE = 4;
 }
 
 message SelectModelConnection {
@@ -195,6 +249,20 @@ message RemoveModelConnection {
 }
 
 message RetryModelCredentialCleanup {
+  uint64 expected_revision = 1;
+}
+
+message SetCloudInference {
+  uint64 expected_revision = 1;
+  bool enabled = 2;
+}
+
+message ImportNativeModelPackage {
+  uint64 expected_revision = 1;
+  string directory = 2;
+}
+
+message ForgetNativeModelPackage {
   uint64 expected_revision = 1;
 }
 
@@ -217,6 +285,9 @@ message ModelConfigurationState {
   bool startup_available = 7;
   repeated ModelConnectionInfo connections = 8;
   uint32 pending_credential_cleanup = 9;
+  bool cloud_models_disabled = 10;
+  bool native_import_available = 11;
+  bool native_package_saved = 12;
 }
 
 // Ephemeral native input, never a submission or an execution capability.
@@ -360,6 +431,8 @@ message CoreEvent {
     ModelConfigurationState model_configuration_state = 28;
     DeviceDirectoryState device_directory_state = 29;
     CompanionState companion_state = 30;
+    FileActivityPage file_activity_page = 31;
+    StoredDataInventory stored_data_inventory = 32;
   }
 }
 
@@ -437,6 +510,10 @@ message TaskUpdate {
   // completion; the client must also require all actions to be verified.
   // Older clients ignore this additive field and retain their concise result.
   bool read_only_task = 23;
+  bool file_activity_report = 24;
+  bool stored_data_report = 25;
+  bool sage_settings_confirmation = 26;
+  string suggested_work_setup = 27;
 }
 
 // Broker-derived execution evidence; model text cannot assign these counts.
@@ -691,6 +768,8 @@ message ExecutionGrant {
     string local_item_review_digest = 17;
     string browser_download_review_digest = 18;
     string pdf_navigation_review_digest = 19;
+    string sage_wake_word_revision = 20;
+    string document_image_review_digest = 21;
   }
 }
 message FilePair { string source = 1; string destination = 2; }

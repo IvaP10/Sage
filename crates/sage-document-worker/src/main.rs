@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod heap_budget;
+mod pdf_merge;
 mod workbook;
 #[global_allocator]
 static ALLOCATOR: heap_budget::BoundedAllocator =
@@ -123,6 +124,9 @@ fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut magic = [0_u8; 8];
     input.read_exact(&mut magic)?;
+    if &magic == sage_protocol::pdf_merge::BUILD_REQUEST {
+        return pdf_merge::run(&mut input, &mut io::stdout().lock());
+    }
     if matches!(&magic, sage_protocol::pdf_tables::WORKBOOK_WRITE_REQUEST | sage_protocol::pdf_tables::WORKBOOK_READ_REQUEST) {
         return workbook::run(&magic, &mut input, &mut io::stdout().lock());
     }

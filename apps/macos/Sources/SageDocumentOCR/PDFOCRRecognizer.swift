@@ -70,21 +70,11 @@ public enum PDFOCRRecognizer {
 
         for pageNumber in pages {
             let pageProcessed = autoreleasepool {
-                guard let page = document.page(at: Int(pageNumber - 1)),
-                      let image = render(page) else {
+                guard let page = document.page(at: Int(pageNumber - 1)) else {
                     return false
                 }
                 do {
-                    var observations = try recognize(image, level: .fast)
-                    if hasLowConfidenceText(observations) {
-                        observations = try recognize(image, level: .accurate)
-                    }
-                    observations.sort { left, right in
-                        let leftTop = 1 - left.boundingBox.maxY
-                        let rightTop = 1 - right.boundingBox.maxY
-                        if abs(leftTop - rightTop) > 0.008 { return leftTop < rightTop }
-                        return left.boundingBox.minX < right.boundingBox.minX
-                    }
+                    let observations = try observations(on: page)
                     for observation in observations {
                         guard let candidate = observation.topCandidates(1).first else { continue }
                         let text = String(
@@ -141,6 +131,22 @@ public enum PDFOCRRecognizer {
         return request.results ?? []
     }
 
+    static func observations(on page: PDFPage) throws -> [VNRecognizedTextObservation] {
+        guard let image = render(page) else { throw PDFOCRError.unsupportedPageGeometry }
+        var observations = try recognize(image, level: .fast)
+        if hasLowConfidenceText(observations) {
+            observations = try recognize(image, level: .accurate)
+        }
+        return observations.sorted { left, right in
+            let a = (1 - left.boundingBox.maxY) / 0.008
+            let b = (1 - right.boundingBox.maxY) / 0.008
+            if a.isFinite != b.isFinite { return a.isFinite }
+            if !a.isFinite { return false }
+            if a.rounded(.down) != b.rounded(.down) { return a < b }
+            return left.boundingBox.minX < right.boundingBox.minX
+        }
+    }
+
     private static func hasLowConfidenceText(_ observations: [VNRecognizedTextObservation]) -> Bool {
         let confidences = observations.compactMap { $0.topCandidates(1).first?.confidence }
         guard !confidences.isEmpty else { return false }
@@ -148,14 +154,13 @@ public enum PDFOCRRecognizer {
     }
 
     private static func render(_ page: PDFPage) -> CGImage? {
-        let bounds = page.bounds(for: .cropBox)
-        guard bounds.width.isFinite, bounds.height.isFinite,
-              bounds.width > 0, bounds.height > 0 else { return nil }
-        let maxDimension = max(bounds.width, bounds.height)
-        let scale = min(2.5, 2_200.0 / maxDimension, sqrt(4_500_000.0 / (bounds.width * bounds.height)))
+        guard let pageRef = page.pageRef, let geometry = PDFCropTransform(pageRef) else { return nil }
+        let size = geometry.displayedSize
+        let maxDimension = max(size.width, size.height)
+        let scale = min(2.5, 2_200.0 / maxDimension, sqrt(4_500_000.0 / (size.width * size.height)))
         guard scale.isFinite, scale > 0 else { return nil }
-        let width = Int(ceil(bounds.width * scale))
-        let height = Int(ceil(bounds.height * scale))
+        let width = Int(floor(size.width * scale))
+        let height = Int(floor(size.height * scale))
         guard width > 0, height > 0, width <= 2_200, height <= 2_200,
               width <= 4_500_000 / height,
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -172,9 +177,9 @@ public enum PDFOCRRecognizer {
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.saveGState()
-        context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: -bounds.minX, y: -bounds.minY)
-        page.draw(with: .cropBox, to: context)
+        context.scaleBy(x: CGFloat(width), y: CGFloat(height))
+        context.concatenate(geometry.pageToUnit)
+        context.drawPDFPage(pageRef)
         context.restoreGState()
         return context.makeImage()
     }

@@ -1,8 +1,7 @@
-//! Sage-owned preprocessing for the pinned Qwen3.5 image path.
+//! Sage-owned image preprocessing and encoding for supported Qwen3.5 weights.
 //!
 //! This bounded implementation resizes RGB pixels, applies the signed model
-//! normalization, produces temporal patch vectors, and exposes scalar vision
-//! block references. It does not decode image files or assemble the full tower.
+//! normalization, produces temporal patch vectors, and applies the vision tower.
 
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -27,7 +26,7 @@ const MAX_IMAGE_TOKENS: usize = 4_096;
 const MAX_ASPECT_RATIO: usize = 200;
 const POSITION_GRID_SIDE: usize = 48;
 const VISION_HIDDEN_SIZE: usize = 1024;
-const TEXT_HIDDEN_SIZE: usize = 2560;
+const PINNED_TEXT_HIDDEN_SIZE: usize = 2560;
 const VISION_ROPE_THETA: f32 = 10_000.0;
 const VISION_LAYER_NORM_EPSILON: f32 = 1e-6;
 const VISION_BLOCK_COUNT: usize = 24;
@@ -860,10 +859,10 @@ impl Qwen35VisionEncoder {
     ) -> Qwen35Result<Self> {
         if blocks.hidden_size() != VISION_HIDDEN_SIZE
             || merger.hidden_size() != VISION_HIDDEN_SIZE
-            || merger.output_size() != TEXT_HIDDEN_SIZE
+            || !matches!(merger.output_size(), 2048 | PINNED_TEXT_HIDDEN_SIZE)
         {
             return Err(vision_error(
-                "Qwen vision encoder components do not match the pinned 4B text interface",
+                "Qwen vision encoder components do not match a supported text interface",
             ));
         }
         Ok(Self {
@@ -915,8 +914,9 @@ impl Qwen35VisionEncoder {
             .merger
             .forward_image(&transformed, patches_high, patches_wide)?;
         let token_count = image.merged_tokens();
+        let hidden_size = self.merger.output_size();
         let expected_values = token_count
-            .checked_mul(TEXT_HIDDEN_SIZE)
+            .checked_mul(hidden_size)
             .ok_or_else(|| vision_error("Merged vision output size overflow"))?;
         if merged.len() != expected_values {
             return Err(vision_error(
@@ -925,7 +925,7 @@ impl Qwen35VisionEncoder {
         }
         Ok(Qwen35VisionEncoding {
             token_count,
-            hidden_size: TEXT_HIDDEN_SIZE,
+            hidden_size,
             values: merged,
         })
     }
@@ -1348,6 +1348,13 @@ impl Qwen35VisionProcessor {
     /// It is repeated into both temporal slots required by the patch kernel.
     pub fn prepare_rgb(
         &self,
+        image: Qwen35RgbImage<'_>,
+        maximum_vision_tokens: usize,
+    ) -> Qwen35Result<PreparedQwen35Image> {
+        Self::prepare_rgb_pixels(image, maximum_vision_tokens)
+    }
+
+    pub(crate) fn prepare_rgb_pixels(
         image: Qwen35RgbImage<'_>,
         maximum_vision_tokens: usize,
     ) -> Qwen35Result<PreparedQwen35Image> {

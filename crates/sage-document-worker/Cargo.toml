@@ -17,6 +17,7 @@ path = "src/main.rs"
 calamine.workspace = true
 getrandom.workspace = true
 libc.workspace = true
+lopdf = { version = "=0.42.0", default-features = false }
 sage-host-memory = { path = "../sage-host-memory" }
 sage-protocol = { path = "../sage-protocol" }
 pdf-extract.workspace = true

@@ -8,15 +8,20 @@ worker_output=${2:-}
 
 swiftc -swift-version 6 -parse-as-library -D SAGE_OCR_STANDALONE \
   "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFOCRRecognizer.swift" \
+  "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFPageSearch.swift" \
+  "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFLiteralFinder.swift" \
   "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFTableLayout.swift" \
   "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFBorderlessTableLayout.swift" \
   "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFTableRecognizer.swift" \
   "$repository_root/apps/macos/Sources/SagePDFOCRWorker/SagePDFOCRWorker.swift" \
   "$repository_root/apps/macos/Sources/SagePDFOCRWorker/ImagePDFWorker.swift" \
+  "$repository_root/apps/macos/Sources/SagePDFOCRWorker/ImageTextWorker.swift" \
+  "$repository_root/apps/macos/Sources/SagePDFOCRWorker/PDFMergeVerifier.swift" \
   -framework PDFKit -framework Vision \
   -o "$scratch/sage-pdf-ocr-worker"
 swiftc -swift-version 6 -parse-as-library -D SAGE_OCR_STANDALONE \
   "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFOCRRecognizer.swift" \
+  "$repository_root/apps/macos/Sources/SageDocumentOCR/PDFPageSearch.swift" \
   "$repository_root/scripts/pdf-ocr-smoke.swift" \
   -framework PDFKit -framework Vision \
   -o "$scratch/pdf-ocr-smoke"

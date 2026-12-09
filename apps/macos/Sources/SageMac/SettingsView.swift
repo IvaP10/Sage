@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var accessibilityAllowed = false
     @State private var accessibilityRequested = false
     @State private var screenRecordingAllowed = false
+    @State private var storedDataExpanded = false
     @State private var selectedSection = Section.app
     @FocusState private var focusedField: Field?
 
@@ -162,11 +163,11 @@ struct SettingsView: View {
             systemImage: "viewfinder"
         ) {
             Toggle(
-                "Read screen text when asked",
+                "Read the screen when asked",
                 isOn: $screenTextObservationEnabled
             )
-            .accessibilityLabel("Use local OCR for explicit screen questions")
-            .help("Reads the active window on this Mac. Requires Accessibility and Screen Recording. Images are not saved.")
+            .accessibilityLabel("Use local analysis for explicit screen questions")
+            .help("Analyzes the active window on this Mac. Requires Accessibility and Screen Recording. Images stay in memory.")
 
             DisclosureGroup("Excluded apps") {
                 TextEditor(text: $excludedScreenObservationApps)
@@ -361,6 +362,14 @@ struct SettingsView: View {
             title: "Storage",
             systemImage: "internaldrive"
         ) {
+            if model.supportsStoredData {
+                DisclosureGroup("Stored information", isExpanded: $storedDataExpanded) {
+                    if storedDataExpanded {
+                        SageStoredDataView(model: model, taskID: "")
+                            .padding(.top, 8)
+                    }
+                }
+            }
             if let paths = try? SageRuntimePaths.current() {
                 HStack {
                     Button("Show data folder") {

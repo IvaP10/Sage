@@ -15,14 +15,16 @@ use std::{
 use anyhow::{Context, bail};
 use ed25519_dalek::{Signer, SigningKey};
 use sage_model_package::{
-    QWEN35_CHECKPOINT_REVISION, QWEN35_PACKAGE_ARTIFACTS, Qwen35PackageManifest,
+    MAX_QWEN35_GGUF_BYTES, MAX_QWEN35_GGUF_PROJECTOR_BYTES, QWEN35_CHECKPOINT_REVISION,
+    QWEN35_GGUF_ARTIFACT, QWEN35_GGUF_PROJECTOR_ARTIFACT,
+    QWEN35_PACKAGE_ARTIFACTS, QWEN35_PACKAGE_MANIFEST_FILE, Qwen35PackageManifest,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const PINNED_CANDIDATE: &str = include_str!("../../../../evals/models/qwen3.5-4b-candidate.json");
-const MANIFEST_FILE_NAME: &str = "sage-qwen35-package.json";
+const MANIFEST_FILE_NAME: &str = QWEN35_PACKAGE_MANIFEST_FILE;
 const HASH_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -47,7 +49,39 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let (artifact_dir, key_id) = parse_arguments()?;
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments.peek().is_some_and(|arg| arg == "--inspect-gguf") {
+        arguments.next();
+        let path = arguments
+            .next()
+            .context("--inspect-gguf requires a local model file")?;
+        if arguments.next().is_some() {
+            bail!("--inspect-gguf accepts one file");
+        }
+        let file = File::open(path).context("could not open the model file")?;
+        if !file.metadata()?.is_file() {
+            bail!("choose a regular model file");
+        }
+        let reader = sage_model_package::gguf::GgufReader::new(file)?;
+        let architecture = match reader.metadata().get("general.architecture") {
+            Some(sage_model_package::gguf::Metadata::Text(value)) => value,
+            _ => bail!("the model does not declare its architecture"),
+        };
+        let mut encodings = BTreeMap::new();
+        for tensor in reader.tensors().values() {
+            *encodings.entry(tensor.encoding.name()).or_insert(0_u64) += 1;
+        }
+        let report = serde_json::json!({"format":"GGUF v3","architecture":architecture,
+            "tensors":reader.tensors().len(),"tensor_encodings":encodings,"status":"index_verified"});
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let SigningArguments {
+        artifact_dir,
+        key_id,
+        gguf_sha256,
+        projector_sha256,
+    } = parse_arguments(arguments)?;
     if !artifact_dir.is_absolute() {
         bail!("--artifact-dir must be an absolute path");
     }
@@ -57,9 +91,11 @@ fn run() -> anyhow::Result<()> {
 
     let seed = read_signing_seed(io::stdin().lock())?;
     let signing_key = SigningKey::from_bytes(&seed);
-    let candidate = pinned_candidate()?;
-    let manifest = sign_candidate(&artifact_dir, &key_id, &signing_key, &candidate)
-        .context("could not sign the pinned candidate package")?;
+    let manifest = match gguf_sha256 {
+        Some(digest) => sign_gguf(&artifact_dir, &key_id, &signing_key, digest, projector_sha256)?,
+        None => sign_candidate(&artifact_dir, &key_id, &signing_key, &pinned_candidate()?)
+            .context("could not sign the pinned candidate package")?,
+    };
     let bytes = serde_json::to_vec_pretty(&manifest)?;
     let output_path = artifact_dir.join(MANIFEST_FILE_NAME);
     let mut output = OpenOptions::new()
@@ -84,11 +120,21 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn parse_arguments() -> anyhow::Result<(PathBuf, String)> {
+struct SigningArguments {
+    artifact_dir: PathBuf,
+    key_id: String,
+    gguf_sha256: Option<String>,
+    projector_sha256: Option<String>,
+}
+
+fn parse_arguments(
+    mut arguments: impl Iterator<Item = std::ffi::OsString>,
+) -> anyhow::Result<SigningArguments> {
     let mut artifact_dir = None;
     let mut key_id = None;
     let mut signing_seed_stdin = false;
-    let mut arguments = std::env::args_os().skip(1);
+    let mut gguf_sha256 = None;
+    let mut projector_sha256 = None;
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--artifact-dir") => {
@@ -109,6 +155,26 @@ fn parse_arguments() -> anyhow::Result<(PathBuf, String)> {
                         .map_err(|_| anyhow::anyhow!("--key-id must be valid UTF-8"))?,
                 );
             }
+            Some(flag @ ("--gguf-sha256" | "--projector-sha256")) => {
+                let slot = if flag == "--gguf-sha256" {
+                    &mut gguf_sha256
+                } else {
+                    &mut projector_sha256
+                };
+                if slot.is_some() {
+                    bail!("{flag} may be supplied only once");
+                }
+                let value = arguments
+                    .next()
+                    .with_context(|| format!("{flag} requires a SHA-256 digest"))?;
+                let digest = value
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("{flag} must be ASCII"))?;
+                if !valid_digest(&digest) || digest.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    bail!("{flag} requires a lowercase SHA-256 digest");
+                }
+                *slot = Some(digest);
+            }
             Some("--signing-seed-stdin") => {
                 if signing_seed_stdin {
                     bail!("--signing-seed-stdin may be supplied only once");
@@ -127,17 +193,64 @@ fn parse_arguments() -> anyhow::Result<(PathBuf, String)> {
     if !signing_seed_stdin {
         bail!("--signing-seed-stdin is required to make key handling explicit");
     }
-    Ok((artifact_dir, key_id))
+    if projector_sha256.is_some() && gguf_sha256.is_none() {
+        bail!("--projector-sha256 requires --gguf-sha256");
+    }
+    Ok(SigningArguments {
+        artifact_dir,
+        key_id,
+        gguf_sha256,
+        projector_sha256,
+    })
 }
 
 fn print_help() {
     println!(
-        "Usage: sage-qwen35-package --artifact-dir ABSOLUTE_PATH --key-id ID --signing-seed-stdin\n\
+        "Usage: sage-qwen35-package --inspect-gguf FILE\n\
+         Checks the local GGUF v3 metadata, tensor bounds and encodings.\n\n\
+         sage-qwen35-package --gguf-sha256 DIGEST [--projector-sha256 DIGEST] --artifact-dir ABSOLUTE_PATH --key-id ID --signing-seed-stdin\n\
+         Verify model.gguf and optional mmproj.gguf against their expected SHA-256 digests and sign their manifest.\n\n\
+         sage-qwen35-package --artifact-dir ABSOLUTE_PATH --key-id ID --signing-seed-stdin\n\
          Reads exactly 32 raw Ed25519 seed bytes from stdin. Hashes and checks all six\n\
          artifacts against Sage's pinned candidate record, then creates\n\
          sage-qwen35-package.json without replacing an existing file. This signs a\n\
          candidate package only; it does not admit or enable the model."
     );
+}
+
+fn sign_gguf(
+    directory: &Path,
+    key_id: &str,
+    key: &SigningKey,
+    digest: String,
+    projector_sha256: Option<String>,
+) -> anyhow::Result<Qwen35PackageManifest> {
+    let verify = |name: &str, expected: &str, limit: u64| -> anyhow::Result<()> {
+        let path = directory.join(name);
+        let bytes = fs::symlink_metadata(&path)?.len();
+        if !(24..=limit).contains(&bytes) || hash_pinned_artifact(&path, bytes)?.0 != expected {
+            bail!("{name} differs from its supplied SHA-256 or exceeds its size limit");
+        }
+        Ok(())
+    };
+    verify(QWEN35_GGUF_ARTIFACT, &digest, MAX_QWEN35_GGUF_BYTES)?;
+    let mut artifacts = BTreeMap::from([(QWEN35_GGUF_ARTIFACT.to_owned(), digest.clone())]);
+    let schema_version = if let Some(projector) = projector_sha256 {
+        verify(QWEN35_GGUF_PROJECTOR_ARTIFACT, &projector, MAX_QWEN35_GGUF_PROJECTOR_BYTES)?;
+        artifacts.insert(QWEN35_GGUF_PROJECTOR_ARTIFACT.to_owned(), projector);
+        4
+    } else {
+        3
+    };
+    let mut manifest = Qwen35PackageManifest {
+        schema_version,
+        checkpoint_revision: digest,
+        key_id: key_id.to_owned(),
+        artifacts,
+        signature_hex: String::new(),
+    };
+    manifest.signature_hex = encode_hex(&key.sign(&manifest.signing_bytes()?).to_bytes());
+    Ok(manifest)
 }
 
 fn valid_key_id(value: &str) -> bool {

@@ -58,6 +58,43 @@ struct LocalItemStamp: Codable, Equatable, Sendable {
     }
 
     static func inspectIdentity(_ path: String) throws -> (stamp: Self, directoryIdentity: DirectoryIdentity?) {
+        try withParent(path) { parent, name in
+            var info = stat()
+            guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw LocalItemOpenError.unavailable
+            }
+            let stamp = try Self(info)
+            let created = info.st_birthtimespec
+            let identity = stamp.directory && created.tv_sec >= 0 && (0..<1_000_000_000).contains(created.tv_nsec)
+                ? DirectoryIdentity(device: stamp.device, inode: stamp.inode,
+                                    createdSeconds: UInt64(created.tv_sec), createdNanos: UInt32(created.tv_nsec))
+                : nil
+            return (stamp, identity)
+        }
+    }
+
+    /// Read a regular reviewed file through the same no-symlink parent walk
+    /// used by the identity check. Compare the held handle before and after.
+    func readExact(_ path: String, maximum: UInt64) throws -> Data {
+        guard let file, (1...maximum).contains(file.bytes) else { throw LocalItemOpenError.unsupported }
+        return try Self.withParent(path) { parent, name in
+            let descriptor = Darwin.openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard descriptor >= 0 else { throw LocalItemOpenError.unavailable }
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, try Self(info) == self else { throw LocalItemOpenError.changed }
+            try Task.checkCancellation()
+            guard let data = try handle.read(upToCount: Int(file.bytes) + 1), data.count == Int(file.bytes),
+                  fstat(descriptor, &info) == 0, try Self(info) == self,
+                  fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0, try Self(info) == self else {
+                throw LocalItemOpenError.changed
+            }
+            try Task.checkCancellation()
+            return data
+        }
+    }
+
+    private static func withParent<T>(_ path: String, _ operation: (Int32, String) throws -> T) throws -> T {
         guard LocalItemOpening.validPath(path) else { throw LocalItemOpenError.unavailable }
         let components = path.split(separator: "/")
         guard let name = components.last else { throw LocalItemOpenError.unavailable }
@@ -73,26 +110,23 @@ struct LocalItemStamp: Codable, Equatable, Sendable {
             Darwin.close(parent)
             parent = child
         }
-        var info = stat()
-        guard fstatat(parent, String(name), &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-            throw LocalItemOpenError.unavailable
-        }
+        return try operation(parent, String(name))
+    }
+
+    private init(_ info: stat) throws {
         let mode = info.st_mode
         let directory = mode & S_IFMT == S_IFDIR
         guard directory || (mode & S_IFMT == S_IFREG && mode & 0o111 == 0 && info.st_nlink == 1 && info.st_size >= 0) else {
             throw LocalItemOpenError.unsupported
         }
-        let stamp = Self(device: UInt64(bitPattern: Int64(info.st_dev)), inode: info.st_ino, mode: UInt32(mode),
-                         directory: directory, file: directory ? nil : File(
-                            bytes: UInt64(info.st_size), modifiedSeconds: Int64(info.st_mtimespec.tv_sec),
-                            modifiedNanos: Int64(info.st_mtimespec.tv_nsec), changedSeconds: Int64(info.st_ctimespec.tv_sec),
-                            changedNanos: Int64(info.st_ctimespec.tv_nsec)))
-        let created = info.st_birthtimespec
-        let identity = directory && created.tv_sec >= 0 && (0..<1_000_000_000).contains(created.tv_nsec)
-            ? DirectoryIdentity(device: stamp.device, inode: stamp.inode,
-                                createdSeconds: UInt64(created.tv_sec), createdNanos: UInt32(created.tv_nsec))
-            : nil
-        return (stamp, identity)
+        self.device = UInt64(bitPattern: Int64(info.st_dev))
+        self.inode = info.st_ino
+        self.mode = UInt32(mode)
+        self.directory = directory
+        self.file = directory ? nil : File(
+            bytes: UInt64(info.st_size), modifiedSeconds: Int64(info.st_mtimespec.tv_sec),
+            modifiedNanos: Int64(info.st_mtimespec.tv_nsec), changedSeconds: Int64(info.st_ctimespec.tv_sec),
+            changedNanos: Int64(info.st_ctimespec.tv_nsec))
     }
 }
 

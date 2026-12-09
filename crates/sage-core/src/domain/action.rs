@@ -372,6 +372,11 @@ pub enum ExpectedOutcome {
     ConversationUpdated {
         state: crate::conversation_control::ConversationState,
     },
+    ApplicationCapabilities { request_digest: String },
+    WorkSessionCaptured { snapshot_sha256: String },
+    FileActivityRead { query_sha256: String },
+    StoredDataInspected,
+    SageFeatureDisabled { feature: crate::sage_preferences::Feature },
     ApplicationWindowChanged {
         target: crate::application_target::ApplicationTarget,
         anchor: crate::application_window::WindowAnchor,
@@ -398,10 +403,17 @@ pub enum ExpectedOutcome {
         review_digest: String,
         path_sha256: String,
     },
+    DocumentImageInserted { review_digest: String, document_id_sha256: String, process_id: u32, image_count: u32 },
     BrowserDownloadCompleted { review_digest: String },
+    BrowserFormInspected { target: crate::browser_target::BrowserTarget },
+    BrowserFormFilled { target: crate::browser_target::BrowserTarget, snapshot_id: Uuid, field_count: u32 },
     PdfMatchShown { review_digest: String },
     ImagePdfCreated { review_digest: String, page_count: u32 },
+    PdfMerged { review_digest: String, source_count: u32 },
     PdfTablesExported { review_digest: String },
+    DocumentReviewPublished { review_digest: String, source_count: u32 },
+    EditorWatchCompleted { review_digest: String },
+    EditorLineWrap { target: crate::application_target::ApplicationTarget, anchor: Box<crate::editor_line_wrap::Anchor> },
     FolderOrganization { review_digest: String },
     ClosedApplication {
         target: crate::application_target::ApplicationTarget,
@@ -451,6 +463,9 @@ pub enum ExpectedOutcome {
     },
     PublicResource {
         url: String,
+    },
+    PublicResearch {
+        request_sha256: String,
     },
     BrowserScrolled {
         target: crate::browser_target::BrowserTarget,
@@ -627,6 +642,10 @@ pub enum Action {
         url: String,
         max_bytes: u64,
     },
+    ResearchPublic {
+        query: String,
+        sources: Vec<String>,
+    },
     OpenApplication {
         application: String,
     },
@@ -639,6 +658,13 @@ pub enum Action {
         #[serde(default)]
         application: Option<String>,
     },
+    InsertDocumentImage {
+        application: String,
+    },
+    SetEditorLineWrap {
+        application: String,
+        enabled: bool,
+    },
     ShowPdfMatch {
         path: Option<PathBuf>,
         query: String,
@@ -650,12 +676,28 @@ pub enum Action {
         images: LocalFileInputs,
         destination: PathBuf,
     },
+    MergePdfDocuments {
+        documents: Vec<PathBuf>,
+        destination: PathBuf,
+    },
     ExportPdfTables {
         source: Option<PathBuf>,
         destination: Option<PathBuf>,
     },
+    ReviewDocumentCollection { review: crate::document_review::Request },
+    WatchEditor {
+        #[serde(default = "crate::editor_watch::default_seconds")]
+        seconds: u32,
+        #[serde(default)]
+        focus: Option<String>,
+    },
     InspectApplication {
         application: String,
+    },
+    FindApplicationCapabilities {
+        operations: Vec<String>,
+        subjects: Vec<String>,
+        application: Option<String>,
     },
     ControlApplicationWindow {
         application: Option<String>,
@@ -696,6 +738,12 @@ pub enum Action {
         text: String,
     },
     InspectBrowserPage {},
+    InspectBrowserForm {},
+    FillBrowserForm {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_id: Option<Uuid>,
+        answers: Vec<crate::browser_form::Answer>,
+    },
     SearchBrowserPage {
         selector: ElementSelector,
         query: String,
@@ -729,9 +777,21 @@ pub enum Action {
         path: PathBuf,
         max_bytes: u64,
     },
+    ReadImageText { path: PathBuf },
     ReadDocuments {
         sources: LocalFileInputs,
     },
+    RestoreWorkSession {
+        session: crate::session_restore::SessionRequest,
+    },
+    SaveWorkSession {
+        capture: crate::workspace_capture::Request,
+    },
+    InspectFileActivity {
+        activity: crate::file_activity::Query,
+    },
+    InspectStoredData {},
+    DisableSageFeature { feature: crate::sage_preferences::Feature },
     OrganizeFolder {
         organization: crate::folder_organization::Request,
     },
@@ -876,13 +936,20 @@ impl Action {
             Self::OpenConversation { .. } => "open_conversation",
             Self::UpdateConversation { .. } => "update_conversation",
             Self::FetchPublic { .. } => "fetch_public",
+            Self::ResearchPublic { .. } => crate::public_research::TOOL,
             Self::OpenApplication { .. } => "open_application",
             Self::OpenUserFolder { .. } => "open_user_folder",
             Self::OpenLocalItem { .. } => "open_local_item",
+            Self::InsertDocumentImage { .. } => crate::document_image::TOOL,
+            Self::SetEditorLineWrap { .. } => crate::editor_line_wrap::TOOL,
             Self::ShowPdfMatch { .. } => "show_pdf_match",
             Self::ComposeImagePdf { .. } => "compose_image_pdf",
+            Self::MergePdfDocuments { .. } => crate::pdf_assembly::MERGE_TOOL,
             Self::ExportPdfTables { .. } => "export_pdf_tables",
+            Self::ReviewDocumentCollection { .. } => crate::document_review::TOOL,
+            Self::WatchEditor { .. } => crate::editor_watch::TOOL,
             Self::InspectApplication { .. } => "inspect_application",
+            Self::FindApplicationCapabilities { .. } => crate::application_capabilities::TOOL,
             Self::ControlApplicationWindow { .. } => "control_application_window",
             Self::OpenBrowserTab { .. } => "open_browser_tab",
             Self::SetApplicationControl { .. } => "set_application_control",
@@ -891,6 +958,8 @@ impl Action {
             Self::SetBrowserControl { .. } => "set_browser_control",
             Self::FillBrowserField { .. } => "fill_browser_field",
             Self::InspectBrowserPage {} => "inspect_browser_page",
+            Self::InspectBrowserForm {} => crate::browser_form::INSPECT,
+            Self::FillBrowserForm { .. } => crate::browser_form::FILL,
             Self::SearchBrowserPage { .. } => "search_browser_page",
             Self::FindBrowserText { .. } => "find_browser_text",
             Self::SelectBrowserOption { .. } => "select_browser_option",
@@ -900,7 +969,13 @@ impl Action {
             Self::BrowserTabControl { .. } => "browser_tab_control",
             Self::CloseApplication { .. } => "close_application",
             Self::ReadFile { .. } => "read_file",
+            Self::ReadImageText { .. } => "read_image_text",
             Self::ReadDocuments { .. } => "read_documents",
+            Self::RestoreWorkSession { .. } => crate::session_restore::TOOL,
+            Self::SaveWorkSession { .. } => crate::workspace_capture::TOOL,
+            Self::InspectFileActivity { .. } => crate::file_activity::TOOL,
+            Self::InspectStoredData {} => crate::stored_data::TOOL,
+            Self::DisableSageFeature { .. } => crate::sage_preferences::TOOL,
             Self::OrganizeFolder { .. } => crate::folder_organization::TOOL,
             Self::ListDirectory { .. } => "list_directory",
             Self::SearchFiles { .. } => "search_files",
@@ -938,6 +1013,8 @@ impl Action {
             Self::NavigateUrl { .. }
             | Self::OpenBrowserTab { .. }
             | Self::InspectBrowserPage {}
+            | Self::InspectBrowserForm {}
+            | Self::FillBrowserForm { .. }
             | Self::SearchBrowserPage { .. }
             | Self::FindBrowserText { .. }
             | Self::SetBrowserControl { .. }
@@ -968,7 +1045,9 @@ impl Action {
                 | Self::DeleteFile { .. }
                 | Self::CreateFolder { .. }
                 | Self::ComposeImagePdf { .. }
+                | Self::MergePdfDocuments { .. }
                 | Self::ExportPdfTables { .. }
+                | Self::ReviewDocumentCollection { .. }
                 | Self::ChangeSetting { .. }
         ) || matches!(self, Self::OrganizeFolder { organization } if !organization.preview)
     }
@@ -1000,10 +1079,23 @@ impl Action {
                 format!("Open the {folder:?} folder in Finder")
             }
             Self::OpenLocalItem { .. } => "Open the reviewed local item".into(),
+            Self::InsertDocumentImage { .. } => "Insert the reviewed Finder image".into(),
+            Self::SetEditorLineWrap { .. } => "Set the reviewed line-wrapping state".into(),
             Self::ShowPdfMatch { .. } => "Show the matching PDF passage".into(),
             Self::ComposeImagePdf { .. } => "Combine the reviewed images into a PDF".into(),
+            Self::MergePdfDocuments { .. } => "Merge the reviewed PDFs in order".into(),
             Self::ExportPdfTables { .. } => "Export PDF tables to a workbook".into(),
+            Self::ReviewDocumentCollection { .. } => "Create a cited literature review".into(),
+            Self::WatchEditor { .. } => "Review the work in the current editor".into(),
+            Self::FindApplicationCapabilities { .. } => "Look up installed app capabilities".into(),
             Self::ReadDocuments { .. } => "Read the selected document set".into(),
+            Self::ResearchPublic { .. } => "Research public sources".into(),
+            Self::RestoreWorkSession { .. } => "Restore the recorded working session".into(),
+            Self::SaveWorkSession { .. } => "Save the current working session".into(),
+            Self::InspectFileActivity { .. } => "Read verified file activity".into(),
+            Self::InspectStoredData {} => "Read Sage’s stored data inventory".into(),
+            Self::DisableSageFeature { feature } => format!("Disable {}", feature.label()),
+            Self::ReadImageText { .. } => "Recognize text in the reviewed local image".into(),
             Self::OrganizeFolder { organization } if organization.downloaded_rename.is_some() => {
                 if organization.preview { "Preview the download rename".into() } else { "Find and rename a Chrome download".into() }
             },
@@ -1013,6 +1105,8 @@ impl Action {
                 "Organize files in one folder".into()
             },
             Self::WatchBrowserDownload { .. } => "Watch the reviewed Chrome download".into(),
+            Self::InspectBrowserForm {} => "Inspect the paired browser form".into(),
+            Self::FillBrowserForm { answers, .. } => format!("Enter {} reviewed blank form fields", answers.len()),
             Self::OpenBrowserTab {
                 application,
                 url,

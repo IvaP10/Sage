@@ -1,31 +1,80 @@
-// Compile with PDFNavigation.swift, LocalItemOpening.swift and the generated
-// IPC binding. No NSApplication, PDFView or window is created in this check.
+// Compile with PDFNavigation.swift, PDFPageSearch.swift, LocalItemOpening.swift
+// and the generated IPC binding. No NSApplication, PDFView or window is created.
+import AppKit
 import CoreGraphics
 import CoreText
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 import PDFKit
+import UniformTypeIdentifiers
 
 @main
 struct PDFNavigationSmoke {
     static func main() {
         do {
-            if CommandLine.arguments.dropFirst() == ["--match-reviewed-passage"] { try matchReviewedPassage() }
-            else { try run() }
+            let arguments = Array(CommandLine.arguments.dropFirst())
+            if arguments == ["--match-reviewed-passage"] {
+                try matchReviewedPassage()
+            } else if arguments.count == 2, arguments[0] == "--render-reviewed-match" {
+                try matchReviewedPassage(renderTo: URL(fileURLWithPath: arguments[1]))
+            } else {
+                try run()
+            }
         } catch { fail(error.localizedDescription) }
     }
 
-    private static func matchReviewedPassage() throws {
+    private static func matchReviewedPassage(renderTo: URL? = nil) throws {
         let data = FileHandle.standardInput.readDataToEndOfFile()
         guard data.count <= 32_768, let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawReview = object["review_json"] as? String else { throw PDFNavigationError.invalidReview }
         let review = try JSONDecoder().decode(PDFNavigationReview.self, from: Data(rawReview.utf8))
-        let passage = try PDFNavigationPassage.decode(object["semantic_passage"])
+        let passage = try object["semantic_passage"].map(PDFNavigationPassage.decode)
+        let location = try object["located_match"].map(PDFLocatedMatch.decode)
         try review.validate()
-        let result = try PDFNavigationMatch.search(review: review, passage: passage, deadline: PDFNavigationReview.now() + 10_000)
+        let result = try PDFNavigationMatch.search(
+            review: review, passage: passage, location: location, deadline: PDFNavigationReview.now() + 10_000
+        )
+        if case .scan(let located) = result.highlight {
+            let color = NSColor(calibratedRed: 1, green: 0.78, blue: 0.21, alpha: 0.32)
+            let overlay = try PDFNavigationScanHighlight.install(located, on: result.page, color: color)
+            check(overlay.read(document: result.document, page: result.page) == result.receipt)
+            if let renderTo { try render(result.page, to: renderTo) }
+            guard let mark = overlay.annotations.first else { fail("Expected a scan highlight.") }
+            let bounds = mark.bounds
+            mark.bounds = bounds.offsetBy(dx: 1, dy: 0)
+            check(overlay.read(document: result.document, page: result.page) == nil)
+            mark.bounds = bounds
+            check(overlay.read(document: result.document, page: result.page) == result.receipt)
+            result.page.removeAnnotation(mark)
+            check(overlay.read(document: result.document, page: result.page) == nil)
+        }
         let response = try JSONSerialization.data(withJSONObject: ["page": result.receipt.page, "match_sha256": result.receipt.sha256])
         print(String(decoding: response, as: UTF8.self))
+    }
+
+    private static func render(_ page: PDFPage, to url: URL) throws {
+        guard let reference = page.pageRef, let geometry = PDFCropTransform(reference),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { throw PDFNavigationError.invalidPDF }
+        let scale = 1_000 / max(geometry.displayedSize.width, geometry.displayedSize.height)
+        let width = Int(geometry.displayedSize.width * scale)
+        let height = Int(geometry.displayedSize.height * scale)
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw PDFNavigationError.invalidPDF
+        }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.scaleBy(x: CGFloat(width) / geometry.displayedSize.width,
+                        y: CGFloat(height) / geometry.displayedSize.height)
+        page.draw(with: .cropBox, to: context)
+        guard let image = context.makeImage(),
+              let file = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else { throw PDFNavigationError.invalidPDF }
+        CGImageDestinationAddImage(file, image, nil)
+        guard CGImageDestinationFinalize(file) else { throw PDFNavigationError.invalidPDF }
     }
 
     private static func run() throws {
@@ -43,16 +92,17 @@ struct PDFNavigationSmoke {
         let deadline = PDFNavigationReview.now() + 10_000
         let first = try PDFNavigationMatch.search(review: review, deadline: deadline)
         check(first.receipt.page == 1)
-        check(first.selection.string?.split(whereSeparator: \.isWhitespace).joined(separator: " ") == "Résumé setup")
-        check(first.selection.bounds(for: first.page).width > 0)
-        check(PDFNavigationSelection.read(document: first.document, page: first.page, selection: first.selection) == first.receipt)
+        guard let firstSelection = first.selection else { fail("Expected selectable text.") }
+        check(firstSelection.string?.split(whereSeparator: \.isWhitespace).joined(separator: " ") == "Résumé setup")
+        check(firstSelection.bounds(for: first.page).width > 0)
+        check(PDFNavigationSelection.read(document: first.document, page: first.page, selection: firstSelection) == first.receipt)
         let wrongPage = first.document.page(at: 1)!
-        check(PDFNavigationSelection.read(document: first.document, page: wrongPage, selection: first.selection) == nil)
+        check(PDFNavigationSelection.read(document: first.document, page: wrongPage, selection: firstSelection) == nil)
 
         let secondReview = try Self.review(source, session: session, occurrence: 2)
         let second = try PDFNavigationMatch.search(review: secondReview, deadline: deadline)
         check(second.receipt.page == 2)
-        check(second.selection.string == "RÉSUMÉ SETUP")
+        check(second.selection?.string == "RÉSUMÉ SETUP")
         check(first.receipt.sha256 != second.receipt.sha256)
         let repeatSearch = try PDFNavigationMatch.search(review: secondReview, deadline: deadline)
         check(second.receipt == repeatSearch.receipt)

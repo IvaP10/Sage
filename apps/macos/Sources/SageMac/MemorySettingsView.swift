@@ -7,11 +7,17 @@ struct MemorySettingsView: View {
     @State private var editing: MemoryRecord?
     @State private var editText = ""
     @State private var deleting: MemoryRecord?
+    @State private var managing: Bool
+
+    init(model: AppModel, initiallyManaging: Bool = false) {
+        self.model = model
+        _managing = State(initialValue: initiallyManaging)
+    }
 
     var body: some View {
         SettingsCard(title: "Memory", systemImage: "brain") {
             Toggle("Use memory", isOn: Binding(get: { model.memoryEnabled }, set: { model.knowledge("configure", enabled: $0) }))
-            DisclosureGroup("Manage memories") {
+            DisclosureGroup("Manage memories", isExpanded: $managing) {
                 VStack(alignment: .leading, spacing: 12) {
                     TextField("Search memories", text: $search).textFieldStyle(.plain).modifier(SageInputSurface())
                     ForEach(model.memories.filter { search.isEmpty || ($0.subject + " " + $0.content).localizedCaseInsensitiveContains(search) }) { memory in

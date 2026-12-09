@@ -9,9 +9,9 @@ use crate::{
     domain::{Action, ActionGraph, ActionProposal, LocalFileInputs, LocalFileSelection, Task},
     execution::{bridge::AdapterBridge, io::bounded_read},
     finder_selection::{self, FilenameOrder},
-    image_pdf,
     model::PlanningContext,
     model_arguments::{ArgumentFeedback, ArgumentIssue},
+    pdf_assembly,
     resources::ResourceResolver,
 };
 
@@ -120,7 +120,7 @@ impl Request {
                 [path],
             ) => {
                 let path = PathBuf::from(path);
-                image_pdf::validate(&Action::ComposeImagePdf {
+                pdf_assembly::validate(&Action::ComposeImagePdf {
                     images: SELECTED_INPUT,
                     destination: path.clone(),
                 })
@@ -151,7 +151,7 @@ impl Request {
                 binding.paths().len()
             )));
         }
-        let mut images = image_pdf::inspect_selection(resolver, binding.paths().to_vec()).await?;
+        let mut images = pdf_assembly::inspect_selection(resolver, binding.paths().to_vec()).await?;
         images.sort_by(|first, second| self.order.compare(&first.path, &second.path));
         if images
             .iter()
@@ -167,7 +167,7 @@ impl Request {
         let review = Review {
             binding,
             order: self.order,
-            images_sha256: image_pdf::images_digest(&images)?,
+            images_sha256: pdf_assembly::images_digest(&images)?,
         };
         let paths = images
             .into_iter()
@@ -230,7 +230,7 @@ async fn default_destination(
             match std::fs::symlink_metadata(&path) {
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return resolver.prepare_image_pdf_destination(&path);
+                    return resolver.prepare_new_pdf_path(&path);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -338,11 +338,11 @@ pub(crate) async fn prepare(
     proposal: &mut ActionProposal,
 ) -> CoreResult<()> {
     let Some(review) = proposal.metadata.remove(SELECTION_REVIEW) else {
-        return image_pdf::prepare(resolver, proposal).await;
+        return pdf_assembly::prepare(resolver, proposal).await;
     };
     let review: Review = serde_json::from_str(&review)?;
     review.binding.recheck(adapters).await?;
-    image_pdf::prepare_ordered(
+    pdf_assembly::prepare_ordered(
         resolver,
         proposal,
         Some((review.order, review.images_sha256)),

@@ -315,6 +315,7 @@ impl Qwen35LinearAttentionState {
 pub enum Qwen35ProjectionMatrix {
     F32(CpuMatrix),
     GroupedQ4(QuantizedQ4Matrix),
+    Gguf(crate::gguf::GgufMatrix),
 }
 
 impl Qwen35ProjectionMatrix {
@@ -326,7 +327,7 @@ impl Qwen35ProjectionMatrix {
                 group_size,
                 matrix.values(),
             )?)),
-            quantized @ Self::GroupedQ4(_) => Ok(quantized),
+            quantized @ (Self::GroupedQ4(_) | Self::Gguf(_)) => Ok(quantized),
         }
     }
 
@@ -334,6 +335,7 @@ impl Qwen35ProjectionMatrix {
         match self {
             Self::F32(matrix) => matrix.rows(),
             Self::GroupedQ4(matrix) => matrix.rows(),
+            Self::Gguf(matrix) => matrix.rows,
         }
     }
 
@@ -341,6 +343,7 @@ impl Qwen35ProjectionMatrix {
         match self {
             Self::F32(matrix) => matrix.columns(),
             Self::GroupedQ4(matrix) => matrix.columns(),
+            Self::Gguf(matrix) => matrix.columns,
         }
     }
 
@@ -348,6 +351,7 @@ impl Qwen35ProjectionMatrix {
         match self {
             Self::F32(matrix) => matrix.project_into(input, None, output).map_err(Into::into),
             Self::GroupedQ4(matrix) => matrix.project_into(input, output).map_err(Into::into),
+            Self::Gguf(matrix) => matrix.project_rows(input, None, output),
         }
     }
 
@@ -386,7 +390,7 @@ impl Qwen35ProjectionMatrix {
             Self::GroupedQ4(matrix) if !matrix.has_metal_backend() => {
                 Some(matrix.project_argmax_cpu(input)?)
             }
-            Self::GroupedQ4(_) => return Ok(None),
+            Self::GroupedQ4(_) | Self::Gguf(_) => return Ok(None),
         };
         let (row, _) = winner
             .ok_or_else(|| Qwen35Error::Model("Qwen generation output head has no rows".into()))?;
@@ -439,7 +443,32 @@ impl Qwen35ProjectionMatrix {
             Self::GroupedQ4(matrix) => matrix
                 .project_selected_rows_into(input, selected_rows, output)
                 .map_err(Into::into),
+            Self::Gguf(matrix) => matrix.project_rows(input, Some(selected_rows), output),
         }
+    }
+
+    fn project_prefill_into(&self, input: &[f32], output: &mut [f32]) -> Qwen35Result<()> {
+        let width = self.columns();
+        let batch = input.len() / width;
+        if !(1..=sage_metal::KQUANT_BATCH_LIMIT).contains(&batch)
+            || input.len() != width * batch
+            || output.len() != self.rows() * batch
+        {
+            output.zeroize();
+            return Err(Qwen35Error::Model(
+                "Qwen prefill projection shapes differ".into(),
+            ));
+        }
+        if let Self::Gguf(matrix) = self {
+            return matrix.project_batch(input, batch, output);
+        }
+        for (input, output) in input
+            .chunks_exact(width)
+            .zip(output.chunks_exact_mut(self.rows()))
+        {
+            self.project_into(input, output)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn project_batch_with_bias_into(
@@ -466,6 +495,20 @@ impl Qwen35ProjectionMatrix {
         }
 
         match self {
+            Self::Gguf(matrix) => {
+                let tile = sage_metal::KQUANT_BATCH_LIMIT;
+                let result = input
+                    .chunks(matrix.columns * tile)
+                    .zip(output.chunks_mut(matrix.rows * tile))
+                    .try_for_each(|(input, output)| {
+                        matrix.project_batch(input, input.len() / matrix.columns, output)?;
+                        output.chunks_exact_mut(matrix.rows).try_for_each(|row| add_residual(row, bias))
+                    });
+                if let Err(error) = result {
+                    output.fill(0.);
+                    return Err(error);
+                }
+            }
             Self::F32(matrix) => {
                 for batch in 0..batch_size {
                     let input_start = batch * matrix.columns();
@@ -559,18 +602,11 @@ impl Qwen35ProjectionMatrix {
         }
         match self {
             Self::F32(matrix) => matrix.project(input, Some(bias)).map_err(Into::into),
-            Self::GroupedQ4(matrix) => {
-                let mut output = matrix.project(input)?;
-                for (value, offset) in output.iter_mut().zip(bias) {
-                    *value += *offset;
-                    if !value.is_finite() {
-                        output.zeroize();
-                        return Err(Qwen35Error::Model(
-                            "Qwen biased projection produced a non-finite result".into(),
-                        ));
-                    }
-                }
-                Ok(output)
+            Self::GroupedQ4(_) | Self::Gguf(_) => {
+                let mut output = Zeroizing::new(vec![0.; self.rows()]);
+                self.project_into(input, &mut output)?;
+                add_residual(&mut output, bias)?;
+                Ok(std::mem::take(&mut *output))
             }
         }
     }
@@ -579,6 +615,7 @@ impl Qwen35ProjectionMatrix {
         match self {
             Self::F32(matrix) => matrix.row_into(row, output).map_err(Into::into),
             Self::GroupedQ4(matrix) => matrix.row_into(row, output).map_err(Into::into),
+            Self::Gguf(matrix) => matrix.row_into(row, output),
         }
     }
 }
@@ -779,6 +816,67 @@ impl Qwen35LinearAttentionBlock {
             output.zeroize();
         }
         result
+    }
+
+    fn prefill_into<C>(
+        &mut self,
+        normalized: &[f32],
+        output: &mut [f32],
+        cancelled: &mut C,
+    ) -> Qwen35Result<()>
+    where
+        C: FnMut() -> bool,
+    {
+        let batch = normalized.len() / self.hidden_size;
+        let qkv_width = self.qkv_projection_scratch.len();
+        let value_width = self.gate_projection_scratch.len();
+        let heads = self.decay_projection_scratch.len();
+        let mut qkv = Zeroizing::new(vec![0.; batch * qkv_width]);
+        let mut gates = Zeroizing::new(vec![0.; batch * value_width]);
+        let mut decay = Zeroizing::new(vec![0.; batch * heads]);
+        let mut beta = Zeroizing::new(vec![0.; batch * heads]);
+        self.weights
+            .qkv_projection
+            .project_prefill_into(normalized, &mut qkv)?;
+        self.weights
+            .gate_projection
+            .project_prefill_into(normalized, &mut gates)?;
+        self.weights
+            .decay_projection
+            .project_prefill_into(normalized, &mut decay)?;
+        self.weights
+            .beta_projection
+            .project_prefill_into(normalized, &mut beta)?;
+        let mut gated = Zeroizing::new(vec![0.; batch * value_width]);
+        for (index, output) in gated.chunks_exact_mut(value_width).enumerate() {
+            if cancelled() {
+                return Err(Qwen35Error::Cancelled);
+            }
+            let qkv = &qkv[index * qkv_width..(index + 1) * qkv_width];
+            let gate = &gates[index * value_width..(index + 1) * value_width];
+            let decay = &decay[index * heads..(index + 1) * heads];
+            let beta = &beta[index * heads..(index + 1) * heads];
+            self.state.step_into(
+                qkv,
+                &self.weights.convolution,
+                decay,
+                beta,
+                &self.weights.a_log,
+                &self.weights.dt_bias,
+                &mut self.recurrent_scratch,
+            )?;
+            self.state.normalize_gated_output_into(
+                &self.recurrent_scratch,
+                gate,
+                &self.weights.norm_weight,
+                self.norm_epsilon,
+                output,
+            )?;
+        }
+        self.clear_scratch();
+        self.weights
+            .output_projection
+            .project_prefill_into(&gated, output)
     }
 
     pub fn clear(&mut self) {
@@ -1037,6 +1135,32 @@ impl Qwen35FullAttentionBlock {
                 "Qwen full-attention hidden state has the wrong shape or non-finite values".into(),
             ));
         }
+        self.weights
+            .query_gate_projection
+            .project_into(normalized_hidden, &mut self.query_gate_scratch)?;
+        self.weights
+            .key_projection
+            .project_into(normalized_hidden, &mut self.key_projection_scratch)?;
+        self.weights
+            .value_projection
+            .project_into(normalized_hidden, &mut self.value_projection_scratch)?;
+        self.attend_projected(positions, shared_angles)?;
+        let projected = self
+            .weights
+            .output_projection
+            .project_into(self.attention_scratch.output_mut(), output);
+        self.attention_scratch.clear_output();
+        if projected.is_err() {
+            self.cache.clear();
+        }
+        projected
+    }
+
+    fn attend_projected(
+        &mut self,
+        positions: Option<[u64; 3]>,
+        shared_angles: Option<&[(f32, f32)]>,
+    ) -> Qwen35Result<()> {
         if let Some(angles) = shared_angles {
             if angles.len() != self.rotary_dimensions / 2 {
                 return Err(Qwen35Error::Model(
@@ -1059,15 +1183,6 @@ impl Qwen35FullAttentionBlock {
                 "Qwen MRoPE table does not match the attention layer".into(),
             ));
         }
-        self.weights
-            .query_gate_projection
-            .project_into(normalized_hidden, &mut self.query_gate_scratch)?;
-        self.weights
-            .key_projection
-            .project_into(normalized_hidden, &mut self.key_projection_scratch)?;
-        self.weights
-            .value_projection
-            .project_into(normalized_hidden, &mut self.value_projection_scratch)?;
         for head in 0..self.query_heads {
             let start = head * self.head_dimension * 2;
             let raw_query = &self.query_gate_scratch[start..start + self.head_dimension];
@@ -1116,7 +1231,7 @@ impl Qwen35FullAttentionBlock {
             self.cache.clear();
             return Err(error.into());
         }
-        let projected = {
+        {
             let gated = self.attention_scratch.output_mut();
             for (head, gate_head) in self
                 .gate_scratch
@@ -1128,16 +1243,54 @@ impl Qwen35FullAttentionBlock {
                     gated[start + dimension] *= stable_sigmoid(gate_head[dimension]);
                 }
             }
-            self.weights.output_projection.project_into(gated, output)
-        };
-        self.attention_scratch.clear_output();
-        match projected {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.cache.clear();
-                Err(error)
-            }
         }
+        Ok(())
+    }
+
+    fn prefill_into<C>(
+        &mut self,
+        normalized: &[f32],
+        output: &mut [f32],
+        first_position: u64,
+        cancelled: &mut C,
+    ) -> Qwen35Result<()>
+    where
+        C: FnMut() -> bool,
+    {
+        let batch = normalized.len() / self.hidden_size;
+        let query_width = self.query_gate_scratch.len();
+        let key_width = self.key_projection_scratch.len();
+        let output_width = self.weights.output_projection.columns();
+        let mut queries = Zeroizing::new(vec![0.; batch * query_width]);
+        let mut keys = Zeroizing::new(vec![0.; batch * key_width]);
+        let mut values = Zeroizing::new(vec![0.; batch * key_width]);
+        self.weights
+            .query_gate_projection
+            .project_prefill_into(normalized, &mut queries)?;
+        self.weights
+            .key_projection
+            .project_prefill_into(normalized, &mut keys)?;
+        self.weights
+            .value_projection
+            .project_prefill_into(normalized, &mut values)?;
+        let mut gated = Zeroizing::new(vec![0.; batch * output_width]);
+        for (index, row) in gated.chunks_exact_mut(output_width).enumerate() {
+            if cancelled() {
+                return Err(Qwen35Error::Cancelled);
+            }
+            self.query_gate_scratch
+                .copy_from_slice(&queries[index * query_width..(index + 1) * query_width]);
+            self.key_projection_scratch
+                .copy_from_slice(&keys[index * key_width..(index + 1) * key_width]);
+            self.value_projection_scratch
+                .copy_from_slice(&values[index * key_width..(index + 1) * key_width]);
+            self.attend_projected(Some([first_position + index as u64; 3]), None)?;
+            row.copy_from_slice(self.attention_scratch.output_mut());
+            self.clear_step_scratch();
+        }
+        self.weights
+            .output_projection
+            .project_prefill_into(&gated, output)
     }
 
     pub fn context_length(&self) -> usize {
@@ -1245,6 +1398,21 @@ impl Qwen35Mlp {
         result
     }
 
+    fn prefill_into(&self, hidden: &[f32], output: &mut [f32]) -> Qwen35Result<()> {
+        let batch = hidden.len() / self.hidden_size;
+        let values = batch * self.gate_projection.rows();
+        let mut gate = Zeroizing::new(vec![0.; values]);
+        let mut up = Zeroizing::new(vec![0.; values]);
+        self.gate_projection
+            .project_prefill_into(hidden, &mut gate)?;
+        self.up_projection.project_prefill_into(hidden, &mut up)?;
+        silu(&mut gate)?;
+        for (value, up) in gate.iter_mut().zip(up.iter()) {
+            *value *= *up;
+        }
+        self.down_projection.project_prefill_into(&gate, output)
+    }
+
     fn clear_scratch(&mut self) {
         self.gate_scratch.fill(0.0);
         self.up_scratch.fill(0.0);
@@ -1312,6 +1480,22 @@ impl Qwen35TokenMixer {
             output.zeroize();
         }
         result
+    }
+
+    fn prefill_into<C>(
+        &mut self,
+        hidden: &[f32],
+        output: &mut [f32],
+        first_position: u64,
+        cancelled: &mut C,
+    ) -> Qwen35Result<()>
+    where
+        C: FnMut() -> bool,
+    {
+        match self {
+            Self::Linear(block) => block.prefill_into(hidden, output, cancelled),
+            Self::Full(block) => block.prefill_into(hidden, output, first_position, cancelled),
+        }
     }
 
     fn clear(&mut self) {
@@ -1451,6 +1635,51 @@ impl Qwen35DecoderLayer {
         result
     }
 
+    // Batch independent projections while the mixer advances its causal
+    // state in token order within the chunk.
+    fn prefill_into<C>(
+        &mut self,
+        hidden: &[f32],
+        output: &mut [f32],
+        first_position: u64,
+        cancelled: &mut C,
+    ) -> Qwen35Result<()>
+    where
+        C: FnMut() -> bool,
+    {
+        let width = self.hidden_size;
+        let mut normalized = Zeroizing::new(vec![0.; hidden.len()]);
+        for (source, norm) in hidden
+            .chunks_exact(width)
+            .zip(normalized.chunks_exact_mut(width))
+        {
+            rms_norm_zero_centered_into(source, &self.input_norm_weight, self.norm_epsilon, norm)?;
+        }
+        if cancelled() {
+            return Err(Qwen35Error::Cancelled);
+        }
+        self.token_mixer
+            .prefill_into(&normalized, output, first_position, cancelled)?;
+        add_residual(output, hidden)?;
+        for (row, norm) in output
+            .chunks_exact(width)
+            .zip(normalized.chunks_exact_mut(width))
+        {
+            rms_norm_zero_centered_into(
+                row,
+                &self.post_attention_norm_weight,
+                self.norm_epsilon,
+                norm,
+            )?;
+        }
+        let mut update = Zeroizing::new(vec![0.; hidden.len()]);
+        if cancelled() {
+            return Err(Qwen35Error::Cancelled);
+        }
+        self.mlp.prefill_into(&normalized, &mut update)?;
+        add_residual(output, &update)
+    }
+
     pub fn clear(&mut self) {
         self.token_mixer.clear();
         self.clear_scratch();
@@ -1503,6 +1732,22 @@ pub struct Qwen35TextDecoder {
     next_mrope_position: u64,
     mrope_denominators: Vec<f64>,
     mrope_angles: Vec<(f32, f32)>,
+    system_prefix: Option<SystemPrefix>,
+}
+
+/// Sage only retains a short instruction prefix inside the worker that
+/// evaluated it. Prompt content after that prefix is wiped after decoding.
+pub const RETAINED_SYSTEM_PREFIX_LIMIT: usize = 1024;
+
+struct SystemPrefix {
+    tokens: Vec<u32>,
+    hidden: Zeroizing<Vec<f32>>,
+    recurrent: Vec<Option<RecurrentPrefix>>,
+}
+
+struct RecurrentPrefix {
+    convolution: Zeroizing<Vec<f32>>,
+    delta: Zeroizing<Vec<f32>>,
 }
 
 /// One contiguous image-pad run whose token embeddings are replaced by the
@@ -1576,6 +1821,7 @@ impl Qwen35TextDecoder {
             maximum_context,
             context_length: 0,
             next_mrope_position: 0,
+            system_prefix: None,
             mrope_denominators,
             mrope_angles,
         })
@@ -2113,8 +2359,16 @@ impl Qwen35TextDecoder {
             ));
         }
         self.reserve_cache_positions(resulting_length, &mut cancelled)?;
-        for token in token_ids {
-            self.step_token_hidden_controlled(*token, &mut cancelled)?;
+        let batched = matches!(&self.token_embeddings, Qwen35ProjectionMatrix::Gguf(matrix) if matrix.uses_metal());
+        if batched {
+            if let Err(error) = self.prefill_metal(token_ids, &mut cancelled) {
+                self.clear();
+                return Err(error);
+            }
+        } else {
+            for token in token_ids {
+                self.step_token_hidden_controlled(*token, &mut cancelled)?;
+            }
         }
         debug_assert_eq!(self.context_length, resulting_length);
         Ok(())
@@ -2124,6 +2378,46 @@ impl Qwen35TextDecoder {
     /// replace only the exact validated token runs; every token receives its
     /// caller-computed temporal/height/width RoPE position. All spans, shapes,
     /// IDs, positions and bounds are checked before the decoder cache advances.
+    fn prefill_metal<C>(&mut self, token_ids: &[u32], cancelled: &mut C) -> Qwen35Result<()>
+    where
+        C: FnMut() -> bool,
+    {
+        let width = self.hidden_size;
+        let capacity = token_ids.len().min(sage_metal::KQUANT_BATCH_LIMIT) * width;
+        let mut hidden = Zeroizing::new(vec![0.; capacity]);
+        let mut next = Zeroizing::new(vec![0.; capacity]);
+        for chunk in token_ids.chunks(sage_metal::KQUANT_BATCH_LIMIT) {
+            let count = chunk.len() * width;
+            if cancelled() {
+                return Err(Qwen35Error::Cancelled);
+            }
+            for (token, row) in chunk.iter().zip(hidden[..count].chunks_exact_mut(width)) {
+                self.token_embeddings.row_into(*token as usize, row)?;
+            }
+            for layer in &mut self.layers {
+                layer.prefill_into(
+                    &hidden[..count],
+                    &mut next[..count],
+                    self.next_mrope_position,
+                    cancelled,
+                )?;
+                std::mem::swap(&mut hidden, &mut next);
+            }
+            rms_norm_zero_centered_into(
+                &hidden[count - width..count],
+                &self.final_norm_weight,
+                self.norm_epsilon,
+                &mut self.hidden_scratch,
+            )?;
+            self.context_length += chunk.len();
+            self.next_mrope_position += chunk.len() as u64;
+        }
+        if cancelled() {
+            return Err(Qwen35Error::Cancelled);
+        }
+        Ok(())
+    }
+
     pub fn prefill_embedded_prompt_controlled<C>(
         &mut self,
         prompt: &Qwen35EmbeddedPrompt<'_>,
@@ -2235,7 +2529,82 @@ impl Qwen35TextDecoder {
         Ok(())
     }
 
+    fn prepare_system_prefix<C>(&mut self, tokens: &[u32], cancelled: &mut C) -> Qwen35Result<()>
+    where
+        C: FnMut() -> bool,
+    {
+        if self
+            .system_prefix
+            .as_ref()
+            .is_some_and(|prefix| prefix.tokens == tokens && self.context_length == tokens.len())
+        {
+            return Ok(());
+        }
+
+        self.clear();
+        self.prefill_hidden_controlled(tokens, &mut *cancelled)?;
+        let snapshot = |state: &[f32]| -> Qwen35Result<Zeroizing<Vec<f32>>> {
+            let mut retained = Zeroizing::new(Vec::new());
+            retained.try_reserve_exact(state.len()).map_err(|_| {
+                Qwen35Error::ResourceUnavailable("Could not reserve the local model prefix".into())
+            })?;
+            retained.extend_from_slice(state);
+            Ok(retained)
+        };
+
+        let mut recurrent = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            if cancelled() {
+                return Err(Qwen35Error::Cancelled);
+            }
+            let state = match &layer.token_mixer {
+                Qwen35TokenMixer::Linear(block) => Some(RecurrentPrefix {
+                    convolution: snapshot(block.state.convolution.history())?,
+                    delta: snapshot(block.state.recurrence.values())?,
+                }),
+                Qwen35TokenMixer::Full(_) => None,
+            };
+            recurrent.push(state);
+        }
+        self.system_prefix = Some(SystemPrefix {
+            tokens: tokens.to_vec(),
+            hidden: snapshot(&self.hidden_scratch)?,
+            recurrent,
+        });
+        Ok(())
+    }
+
+    fn restore_system_prefix(&mut self) -> Qwen35Result<()> {
+        let prefix = self.system_prefix.as_ref().ok_or_else(|| {
+            Qwen35Error::Model("Native generation lost its system instruction prefix".into())
+        })?;
+        let positions = prefix.tokens.len();
+        for (layer, saved) in self.layers.iter_mut().zip(&prefix.recurrent) {
+            match (&mut layer.token_mixer, saved) {
+                (Qwen35TokenMixer::Linear(block), Some(saved)) => {
+                    block
+                        .state
+                        .convolution
+                        .restore_history(&saved.convolution)?;
+                    block.state.recurrence.restore_values(&saved.delta)?;
+                }
+                (Qwen35TokenMixer::Full(block), None) => block.cache.truncate(positions)?,
+                _ => {
+                    return Err(Qwen35Error::Model(
+                        "Native model prefix shape changed".into(),
+                    ));
+                }
+            }
+        }
+        self.hidden_scratch.copy_from_slice(&prefix.hidden);
+        self.hidden_scratch_next.as_mut_slice().zeroize();
+        self.context_length = positions;
+        self.next_mrope_position = positions as u64;
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
+        self.system_prefix = None;
         for layer in &mut self.layers {
             layer.clear();
         }
@@ -2388,7 +2757,83 @@ where
     )
 }
 
+/// Reuse only the exact leading system tokens from a prior settled turn.
+/// The worker controls the boundary between these instructions and the user
+/// message. Every plan still goes through the per-turn grammar and broker.
+pub fn generate_greedy_with_system_prefix<F, C>(
+    decoder: &mut Qwen35TextDecoder,
+    prompt: &[u32],
+    system_tokens: usize,
+    stop_tokens: &BTreeSet<u32>,
+    maximum_new_tokens: usize,
+    allowed_tokens: F,
+    cancelled: C,
+) -> Qwen35Result<Vec<u32>>
+where
+    F: FnMut(&[u32], &mut Vec<u32>) -> Qwen35Result<bool>,
+    C: FnMut() -> bool,
+{
+    if system_tokens == 0
+        || system_tokens >= prompt.len()
+        || system_tokens > RETAINED_SYSTEM_PREFIX_LIMIT
+    {
+        decoder.clear();
+        return Err(Qwen35Error::Model(
+            "Invalid native model instruction prefix".into(),
+        ));
+    }
+    let (prefix, user_and_assistant) = prompt.split_at(system_tokens);
+    let result = decode_greedy_tokens(
+        decoder,
+        prompt,
+        stop_tokens,
+        maximum_new_tokens,
+        |decoder, cancelled| {
+            decoder.prepare_system_prefix(prefix, cancelled)?;
+            decoder.prefill_hidden_controlled(user_and_assistant, cancelled)
+        },
+        allowed_tokens,
+        cancelled,
+    )
+    .and_then(|generated| {
+        decoder.restore_system_prefix()?;
+        Ok(generated)
+    });
+    if result.is_err() {
+        decoder.clear();
+    }
+    result
+}
+
 fn generate_greedy_with_prefill<F, C, P>(
+    decoder: &mut Qwen35TextDecoder,
+    prompt_token_ids: &[u32],
+    stop_token_ids: &BTreeSet<u32>,
+    maximum_new_tokens: usize,
+    prefill: P,
+    allowed_tokens: F,
+    cancelled: C,
+) -> Qwen35Result<Vec<u32>>
+where
+    F: FnMut(&[u32], &mut Vec<u32>) -> Qwen35Result<bool>,
+    C: FnMut() -> bool,
+    P: FnOnce(&mut Qwen35TextDecoder, &mut C) -> Qwen35Result<()>,
+{
+    decoder.clear();
+    let result = decode_greedy_tokens(
+        decoder,
+        prompt_token_ids,
+        stop_token_ids,
+        maximum_new_tokens,
+        prefill,
+        allowed_tokens,
+        cancelled,
+    );
+    decoder.clear();
+    result
+}
+
+fn decode_greedy_tokens<F, C, P>(
     decoder: &mut Qwen35TextDecoder,
     prompt_token_ids: &[u32],
     stop_token_ids: &BTreeSet<u32>,
@@ -2402,7 +2847,6 @@ where
     C: FnMut() -> bool,
     P: FnOnce(&mut Qwen35TextDecoder, &mut C) -> Qwen35Result<()>,
 {
-    decoder.clear();
     if prompt_token_ids.is_empty()
         || maximum_new_tokens == 0
         || maximum_new_tokens > SAGE_OUTPUT_LIMIT as usize
@@ -2422,66 +2866,63 @@ where
         .ok_or_else(|| {
             Qwen35Error::Model("Greedy generation exceeds its admitted context".into())
         })?;
-    let result = (|| {
-        decoder.reserve_cache_positions(cache_positions, &mut cancelled)?;
-        prefill(decoder, &mut cancelled)?;
-        let mut logits: Option<Zeroizing<Vec<f32>>> = None;
-        let mut selected_rows = Vec::new();
-        let mut allowed_token_ids = Vec::new();
-        let mut generated = Vec::with_capacity(maximum_new_tokens);
-        for index in 0..maximum_new_tokens {
-            if cancelled() {
-                return Err(Qwen35Error::Cancelled);
-            }
-            allowed_token_ids.clear();
-            let has_constraints = allowed_tokens(&generated, &mut allowed_token_ids)?;
-            let allowed = has_constraints.then_some(allowed_token_ids.as_slice());
-            let token = if allowed.is_none()
-                && let Some(token) = decoder
-                    .token_embeddings
-                    .project_argmax(&decoder.hidden_scratch)?
-            {
-                token
-            } else {
-                let logits = logits
-                    .get_or_insert_with(|| Zeroizing::new(vec![0.0; decoder.vocabulary_size()]));
-                let selected = decoder.project_generation_logits(
-                    &decoder.hidden_scratch,
-                    allowed,
-                    &mut selected_rows,
-                    logits,
-                )?;
-                match (selected, allowed) {
-                    (true, Some(allowed_ids)) => {
-                        let sparse_logits = logits.get(..allowed_ids.len()).ok_or_else(|| {
-                            Qwen35Error::Model("Sparse token projection is incomplete".into())
-                        })?;
-                        greedy_token_from_allowed_logits(
-                            sparse_logits,
-                            allowed_ids,
-                            decoder.vocabulary_size(),
-                        )?
-                    }
-                    (true, None) => {
-                        return Err(Qwen35Error::Model(
-                            "Sparse token projection has no allow-list".into(),
-                        ));
-                    }
-                    (false, allowed_ids) => greedy_token_from_logits(logits, allowed_ids)?,
-                }
-            };
-            if stop_token_ids.contains(&token) {
-                return Ok(generated);
-            }
-            generated.push(token);
-            if index + 1 < maximum_new_tokens {
-                decoder.step_token_hidden_controlled(token, &mut cancelled)?;
-            }
+
+    decoder.reserve_cache_positions(cache_positions, &mut cancelled)?;
+    prefill(decoder, &mut cancelled)?;
+    let mut logits: Option<Zeroizing<Vec<f32>>> = None;
+    let mut selected_rows = Vec::new();
+    let mut allowed_token_ids = Vec::new();
+    let mut generated = Vec::with_capacity(maximum_new_tokens);
+    for index in 0..maximum_new_tokens {
+        if cancelled() {
+            return Err(Qwen35Error::Cancelled);
         }
-        Ok(generated)
-    })();
-    decoder.clear();
-    result
+        allowed_token_ids.clear();
+        let has_constraints = allowed_tokens(&generated, &mut allowed_token_ids)?;
+        let allowed = has_constraints.then_some(allowed_token_ids.as_slice());
+        let token = if allowed.is_none()
+            && let Some(token) = decoder
+                .token_embeddings
+                .project_argmax(&decoder.hidden_scratch)?
+        {
+            token
+        } else {
+            let logits =
+                logits.get_or_insert_with(|| Zeroizing::new(vec![0.0; decoder.vocabulary_size()]));
+            let selected = decoder.project_generation_logits(
+                &decoder.hidden_scratch,
+                allowed,
+                &mut selected_rows,
+                logits,
+            )?;
+            match (selected, allowed) {
+                (true, Some(allowed_ids)) => {
+                    let sparse_logits = logits.get(..allowed_ids.len()).ok_or_else(|| {
+                        Qwen35Error::Model("Sparse token projection is incomplete".into())
+                    })?;
+                    greedy_token_from_allowed_logits(
+                        sparse_logits,
+                        allowed_ids,
+                        decoder.vocabulary_size(),
+                    )?
+                }
+                (true, None) => {
+                    return Err(Qwen35Error::Model(
+                        "Sparse token projection has no allow-list".into(),
+                    ));
+                }
+                (false, allowed_ids) => greedy_token_from_logits(logits, allowed_ids)?,
+            }
+        };
+        if stop_token_ids.contains(&token) {
+            return Ok(generated);
+        }
+        generated.push(token);
+        if index + 1 < maximum_new_tokens {
+            decoder.step_token_hidden_controlled(token, &mut cancelled)?;
+        }
+    }
+    Ok(generated)
 }
 
 fn add_residual(residual: &mut [f32], update: &[f32]) -> Qwen35Result<()> {
@@ -4767,6 +5208,69 @@ mod tests {
         );
         assert!(selected_rows.is_empty());
         assert_eq!(logits.as_slice(), dense.as_slice());
+    }
+
+    #[test]
+    fn retained_system_prefix_reuses_only_exact_tokens_and_wipes_the_suffix() {
+        let build = || {
+            let embeddings = CpuMatrix::new(3, 2, vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            Qwen35TextDecoder::new(
+                embeddings.into(),
+                vec![1.0; 2],
+                vec![tiny_decoder_layer_with_context(1.0, 8)],
+                1e-6,
+                8,
+            )
+            .unwrap()
+        };
+        let stop = std::collections::BTreeSet::from([2]);
+        let allowed = |generated: &[u32], output: &mut Vec<u32>| {
+            output.extend(if generated.is_empty() {
+                &[0u32, 1][..]
+            } else {
+                &[2][..]
+            });
+            Ok(true)
+        };
+        let mut cached = build();
+        // Exercise a miss, a hit with different user content, and a changed system prefix.
+        for prompt in [[0, 1], [0, 0], [1, 0]] {
+            let mut fresh = build();
+            let actual = super::generate_greedy_with_system_prefix(
+                &mut cached,
+                &prompt,
+                1,
+                &stop,
+                3,
+                allowed,
+                || false,
+            )
+            .unwrap();
+            let expected =
+                super::generate_greedy(&mut fresh, &prompt, &stop, 3, allowed, || false).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(cached.context_length(), 1);
+            assert_eq!(cached.system_prefix.as_ref().unwrap().tokens, [prompt[0]]);
+            let Qwen35TokenMixer::Full(block) = &cached.layers[0].token_mixer else {
+                unreachable!()
+            };
+            assert_eq!(block.cache.context_length(), 1);
+        }
+
+        assert!(
+            super::generate_greedy_with_system_prefix(
+                &mut cached,
+                &[1, 0],
+                1,
+                &stop,
+                3,
+                allowed,
+                || true
+            )
+            .is_err()
+        );
+        assert!(cached.system_prefix.is_none());
+        assert_eq!(cached.context_length(), 0);
     }
 
     #[test]

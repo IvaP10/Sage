@@ -532,6 +532,12 @@ impl LocalStore {
     }
 
     pub(crate) fn skill_draft(task: &Task, name: &str) -> CoreResult<Skill> {
+        if task.current_actions().any(|(_, state)| crate::browser_form::is_form(&state.proposal.action)) {
+            return Err(CoreError::InvalidAction("Use a fresh request to review the current paired form.".into()));
+        }
+        if task.current_actions().any(|(_, state)| matches!(state.proposal.action, crate::domain::Action::WatchEditor { .. })) {
+            return Err(CoreError::InvalidAction("Start a fresh request to review the current editor.".into()));
+        }
         if task.is_setup_check()
             || task.status != TaskStatus::Succeeded
             || task.undo.is_some()
@@ -579,11 +585,18 @@ impl LocalStore {
                 node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
             }
             if matches!(node.proposal.action, crate::domain::Action::ComposeImagePdf { .. }) {
-                node.proposal.metadata.remove(crate::image_pdf::REVIEW);
+                node.proposal.metadata.remove(crate::pdf_assembly::IMAGE_REVIEW);
+            }
+            if matches!(node.proposal.action, crate::domain::Action::MergePdfDocuments { .. }) {
+                node.proposal.metadata.remove(crate::pdf_assembly::MERGE_REVIEW);
                 node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
             }
             if matches!(node.proposal.action, crate::domain::Action::ExportPdfTables { .. }) {
                 node.proposal.metadata.remove(crate::pdf_tables::REVIEW);
+                node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
+            }
+            if matches!(node.proposal.action, crate::domain::Action::ReviewDocumentCollection { .. }) {
+                node.proposal.metadata.remove(crate::document_review::REVIEW);
                 node.proposal.expected_outcome = crate::domain::ExpectedOutcome::UserAnswered;
             }
         }

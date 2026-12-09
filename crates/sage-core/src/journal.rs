@@ -155,6 +155,7 @@ pub(crate) fn write_dispatch(
 ) -> CoreResult<()> {
     let proposal = &prepared.intent.proposal;
     LocalStore::validate_task_checkpoint_dispatch_owner(db, proposal.task_id)?;
+    crate::session_restore::verify_source(db, proposal)?;
     if prepared.policy_version != POLICY_VERSION
         || prepared.action_digest != crate::policy::approval_digest(proposal)?
     {

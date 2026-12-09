@@ -320,7 +320,11 @@ async fn exercise(provider: Option<Arc<dyn ModelProvider>>) {
 }
 
 pub(crate) fn pdf_fixture(title: &str, text: &str) -> Vec<u8> {
-    let stream = format!("BT /F1 12 Tf 18 TL 50 730 Td ({title}) Tj T* ({text}) Tj ET\n");
+    let lines = std::iter::once(title).chain(text.lines()).map(|line| {
+        let escaped = line.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+        format!("({escaped}) Tj")
+    }).collect::<Vec<_>>().join(" T* ");
+    let stream = format!("BT /F1 12 Tf 18 TL 50 730 Td {lines} ET\n");
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),

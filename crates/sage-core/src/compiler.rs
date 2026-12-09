@@ -32,14 +32,21 @@ pub struct ExecutorAvailability {
     pub native_editing: bool,
     pub native_window_control: bool,
     pub local_item_opening: bool,
+    pub open_document_image: bool,
+    pub editor_line_wrap: bool,
     pub pdf_navigation: bool,
     pub image_pdf: bool,
+    pub image_text: bool,
+    pub pdf_merge: bool,
     pub pdf_tables: bool,
+    pub editor_watch: bool,
     pub native_activation: bool,
     pub native_toggle: bool,
     pub browser_tab_opening: bool,
     pub browser_download_watch: bool,
+    pub browser_form_continuation: bool,
     pub native_inspection: bool,
+    pub application_capabilities: bool,
     pub conversation_navigation: bool,
     pub browser_dom: bool,
 }
@@ -53,14 +60,21 @@ impl Default for ExecutorAvailability {
             native_editing: false,
             native_window_control: false,
             local_item_opening: false,
+            open_document_image: false,
+            editor_line_wrap: false,
             pdf_navigation: false,
             image_pdf: false,
+            image_text: false,
+            pdf_merge: false,
             pdf_tables: false,
+            editor_watch: false,
             native_activation: false,
             native_toggle: false,
             browser_tab_opening: false,
             browser_download_watch: false,
+            browser_form_continuation: false,
             native_inspection: false,
+            application_capabilities: false,
             conversation_navigation: false,
             browser_dom: true,
         }
@@ -96,6 +110,11 @@ impl ActionCompiler {
                 "Resolve the document set into individual scoped reads before compilation".into(),
             ));
         }
+        if matches!(proposal.action, Action::RestoreWorkSession { .. }) {
+            return Err(CoreError::InvalidAction(
+                "Resolve the working session into individual opens before compilation".into(),
+            ));
+        }
         if matches!(proposal.action, Action::ControlApplicationWindow { .. })
             && !availability.native_window_control
         {
@@ -124,10 +143,28 @@ impl ActionCompiler {
                 "The packaged Sage image and PDF worker is unavailable".into(),
             ));
         }
+        if matches!(proposal.action, Action::MergePdfDocuments { .. }) && !availability.pdf_merge {
+            return Err(CoreError::ExecutorUnavailable(
+                "PDF merging needs the packaged Sage document helpers".into(),
+            ));
+        }
         if matches!(proposal.action, Action::ExportPdfTables { .. }) && !availability.pdf_tables {
             return Err(CoreError::ExecutorUnavailable(
                 "PDF table export needs the packaged Sage document helpers".into(),
             ));
+        }
+        if matches!(proposal.action, Action::ReadImageText { .. }) && !availability.image_text {
+            return Err(CoreError::ExecutorUnavailable(
+                "The local image text helper is unavailable.".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::WatchEditor { .. }) && !availability.editor_watch {
+            return Err(CoreError::ExecutorUnavailable(
+                "Editor assistance needs the connected Sage client with Accessibility access.".into(),
+            ));
+        }
+        if matches!(proposal.action, Action::FindApplicationCapabilities { .. }) && !availability.application_capabilities {
+            return Err(crate::application_capabilities::unavailable());
         }
         if matches!(
             &proposal.action,
@@ -148,6 +185,9 @@ impl ActionCompiler {
         let mut candidates = Vec::new();
         if matches!(proposal.action, Action::OpenConversation { .. }) && !availability.conversation_navigation {
             return Err(CoreError::ExecutorUnavailable("Conversation navigation requires a connected compatible Sage UI".into()));
+        }
+        if crate::browser_form::is_form(&proposal.action) && !availability.browser_form_continuation {
+            return Err(CoreError::ExecutorUnavailable("Update and pair the Sage Chrome companion to review a form.".into()));
         }
         if matches!(proposal.action, Action::InspectApplication { .. })
             && !availability.native_inspection
@@ -184,7 +224,22 @@ impl ActionCompiler {
             ));
         }
         match &proposal.action {
+            Action::DisableSageFeature { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration, ExecutionDomain::Native, "reviewed Sage settings controller",
+            )),
+            Action::InspectStoredData {} => candidates.push(candidate(
+                InteractionTier::StructuredIntegration, ExecutionDomain::Native, "encrypted local data inventory",
+            )),
+            Action::InspectFileActivity { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration, ExecutionDomain::Native, "verified encrypted file activity read",
+            )),
+            Action::SaveWorkSession { .. } if availability.accessibility => candidates.push(candidate(
+                InteractionTier::StructuredIntegration, ExecutionDomain::Native, "reviewed working-session metadata capture",
+            )),
             Action::OpenConversation { .. } => candidates.push(candidate(InteractionTier::StructuredIntegration, ExecutionDomain::Native, "exact native Sage conversation navigation")),
+            Action::FindApplicationCapabilities { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration, ExecutionDomain::Native, "search and recheck installed app declarations and verified controls",
+            )),
             Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => candidates.push(candidate(
                 InteractionTier::StructuredIntegration, ExecutionDomain::Native, "reviewed device share"
             )),
@@ -235,6 +290,8 @@ impl ActionCompiler {
             }
             Action::NavigateUrl { .. }
             | Action::InspectBrowserPage {}
+            | Action::InspectBrowserForm {}
+            | Action::FillBrowserForm { .. }
             | Action::SearchBrowserPage { .. }
             | Action::FindBrowserText { .. }
             | Action::SetBrowserControl { .. }
@@ -258,10 +315,12 @@ impl ActionCompiler {
                 "native question",
             )),
             Action::ReadFile { .. }
+            | Action::ReadImageText { .. }
             | Action::ListDirectory { .. }
             | Action::SearchFiles { .. }
             | Action::OrganizeFolder { .. }
             | Action::FetchPublic { .. }
+            | Action::ResearchPublic { .. }
             | Action::WriteFile { .. }
             | Action::CopyFile { .. }
             | Action::CompareFiles { .. }
@@ -291,6 +350,16 @@ impl ActionCompiler {
                     "signed Finder standard-folder opening",
                 ));
             }
+            Action::InsertDocumentImage { .. } if availability.open_document_image => candidates.push(candidate(
+                InteractionTier::StructuredIntegration,
+                ExecutionDomain::Native,
+                "verify the imported image in the same signed open document",
+            )),
+            Action::SetEditorLineWrap { .. } if availability.editor_line_wrap => candidates.push(candidate(
+                InteractionTier::Accessibility,
+                ExecutionDomain::Native,
+                "checkable menu command and same-editor layout evidence",
+            )),
             Action::OpenLocalItem { .. } => candidates.push(candidate(
                 InteractionTier::StructuredIntegration,
                 ExecutionDomain::Native,
@@ -306,10 +375,24 @@ impl ActionCompiler {
                 ExecutionDomain::Native,
                 "assemble the ordered images and independently verify the PDF before publishing",
             )),
+            Action::MergePdfDocuments { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration,
+                ExecutionDomain::Native,
+                "import the ordered PDF pages and independently verify the result before publishing",
+            )),
             Action::ExportPdfTables { .. } => candidates.push(candidate(
                 InteractionTier::StructuredIntegration,
                 ExecutionDomain::Native,
                 "inspect PDF table layout, read selectable or scanned cells and verify the workbook",
+            )),
+            Action::ReviewDocumentCollection { .. } => candidates.push(candidate(
+                InteractionTier::StructuredIntegration, ExecutionDomain::Native,
+                "read the approved collection and verify the cited review on disk",
+            )),
+            Action::WatchEditor { .. } => candidates.push(candidate(
+                InteractionTier::Accessibility,
+                ExecutionDomain::Native,
+                "observe one approved editor and check suggestions against the current excerpt",
             )),
             Action::WatchBrowserDownload { .. } => candidates.push(candidate(
                 InteractionTier::StructuredIntegration,

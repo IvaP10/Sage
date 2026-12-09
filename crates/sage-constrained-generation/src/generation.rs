@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use sage_qwen_tokenizer::{Qwen35Tokenizer, TextPieceCandidateWorkspace};
 use sage_qwen35_runtime::qwen35::{
     Qwen35EmbeddedPrompt, Qwen35TextDecoder, generate_greedy, generate_greedy_with_embedded_prompt,
+    generate_greedy_with_system_prefix,
 };
 use serde_json::Value;
 
@@ -22,14 +23,22 @@ const MAX_JSON_NESTING: usize = 64;
 const TOKEN_MASK_CANCEL_CHECK_INTERVAL: usize = 256;
 
 enum PlannerDecoderPrompt<'a> {
-    Text(&'a [u32]),
+    Text {
+        token_ids: &'a [u32],
+        system_prefix: usize,
+    },
     Embedded(&'a Qwen35EmbeddedPrompt<'a>),
 }
 
 struct JsonGenerationPolicy<'a> {
     end_of_turn_token_id: u32,
     maximum_new_tokens: usize,
-    planner_schema: Option<(&'a Value, &'a [&'a str])>,
+    schema: Option<SchemaProfile<'a>>,
+}
+
+enum SchemaProfile<'a> {
+    Planner(&'a Value, &'a [&'a str]),
+    Evidence(&'a Value),
 }
 
 /// Caller-owned policy and observation hooks for schema-constrained decoding.
@@ -822,11 +831,14 @@ where
     generate_json_greedy_validated(
         decoder,
         tokenizer,
-        PlannerDecoderPrompt::Text(prompt_token_ids),
+        PlannerDecoderPrompt::Text {
+            token_ids: prompt_token_ids,
+            system_prefix: 0,
+        },
         JsonGenerationPolicy {
             end_of_turn_token_id,
             maximum_new_tokens,
-            planner_schema: None,
+            schema: None,
         },
         validate_complete,
         |_| {},
@@ -848,17 +860,70 @@ where
     U: FnMut(&str),
     C: FnMut() -> bool,
 {
+    generate_schema_greedy_with_system_prefix(decoder, tokenizer, prompt_token_ids, 0, options)
+}
+
+pub fn generate_schema_greedy_with_system_prefix<C, U, V>(
+    decoder: &mut Qwen35TextDecoder,
+    tokenizer: &Qwen35Tokenizer,
+    prompt_token_ids: &[u32],
+    system_prefix: usize,
+    options: SchemaGenerationOptions<'_, V, U, C>,
+) -> DecodeResult<String>
+where
+    V: Fn(&str) -> bool,
+    U: FnMut(&str),
+    C: FnMut() -> bool,
+{
     generate_json_greedy_validated(
         decoder,
         tokenizer,
-        PlannerDecoderPrompt::Text(prompt_token_ids),
+        PlannerDecoderPrompt::Text {
+            token_ids: prompt_token_ids,
+            system_prefix,
+        },
         JsonGenerationPolicy {
             end_of_turn_token_id: options.end_of_turn_token_id,
             maximum_new_tokens: options.maximum_new_tokens,
-            planner_schema: Some((options.schema, options.independent_read_kinds)),
+            schema: Some(SchemaProfile::Planner(
+                options.schema,
+                options.independent_read_kinds,
+            )),
         },
         options.validate_complete,
         options.answer_update,
+        options.cancelled,
+    )
+}
+
+/// Generate a typed evidence record from the same isolated decoder. The
+/// record has no action envelope and never goes to the answer preview.
+pub fn generate_evidence_greedy<C, U, V>(
+    decoder: &mut Qwen35TextDecoder,
+    tokenizer: &Qwen35Tokenizer,
+    prompt_token_ids: &[u32],
+    system_prefix: usize,
+    options: SchemaGenerationOptions<'_, V, U, C>,
+) -> DecodeResult<String>
+where
+    V: Fn(&str) -> bool,
+    U: FnMut(&str),
+    C: FnMut() -> bool,
+{
+    generate_json_greedy_validated(
+        decoder,
+        tokenizer,
+        PlannerDecoderPrompt::Text {
+            token_ids: prompt_token_ids,
+            system_prefix,
+        },
+        JsonGenerationPolicy {
+            end_of_turn_token_id: options.end_of_turn_token_id,
+            maximum_new_tokens: options.maximum_new_tokens,
+            schema: Some(SchemaProfile::Evidence(options.schema)),
+        },
+        options.validate_complete,
+        |_| {},
         options.cancelled,
     )
 }
@@ -884,10 +949,41 @@ where
         JsonGenerationPolicy {
             end_of_turn_token_id: options.end_of_turn_token_id,
             maximum_new_tokens: options.maximum_new_tokens,
-            planner_schema: Some((options.schema, options.independent_read_kinds)),
+            schema: Some(SchemaProfile::Planner(
+                options.schema,
+                options.independent_read_kinds,
+            )),
         },
         options.validate_complete,
         options.answer_update,
+        options.cancelled,
+    )
+}
+
+/// Decode a local evidence record using one visual prompt. The image cannot
+/// select an operation and partial output is never sent as an answer preview.
+pub fn generate_evidence_with_embedded_prompt<C, U, V>(
+    decoder: &mut Qwen35TextDecoder,
+    tokenizer: &Qwen35Tokenizer,
+    prompt: &Qwen35EmbeddedPrompt<'_>,
+    options: SchemaGenerationOptions<'_, V, U, C>,
+) -> DecodeResult<String>
+where
+    V: Fn(&str) -> bool,
+    U: FnMut(&str),
+    C: FnMut() -> bool,
+{
+    generate_json_greedy_validated(
+        decoder,
+        tokenizer,
+        PlannerDecoderPrompt::Embedded(prompt),
+        JsonGenerationPolicy {
+            end_of_turn_token_id: options.end_of_turn_token_id,
+            maximum_new_tokens: options.maximum_new_tokens,
+            schema: Some(SchemaProfile::Evidence(options.schema)),
+        },
+        options.validate_complete,
+        |_| {},
         options.cancelled,
     )
 }
@@ -922,8 +1018,13 @@ where
     let stop_ids = BTreeSet::from([policy.end_of_turn_token_id]);
     let mut grammar = JsonPrefixState::default();
     let mut planner_schema = policy
-        .planner_schema
-        .map(|(schema, independent_reads)| PlannerSchemaPrefix::new(schema, independent_reads))
+        .schema
+        .map(|profile| match profile {
+            SchemaProfile::Planner(schema, independent_reads) => {
+                PlannerSchemaPrefix::new(schema, independent_reads)
+            }
+            SchemaProfile::Evidence(schema) => PlannerSchemaPrefix::for_evidence(schema),
+        })
         .transpose()?;
     let mut consumed = 0usize;
     let mut output_bytes = Vec::new();
@@ -1004,9 +1105,24 @@ where
             &mut runtime_constraint,
             &is_cancelled,
         )?,
-        PlannerDecoderPrompt::Text(prompt_token_ids) => generate_greedy(
+        PlannerDecoderPrompt::Text {
+            token_ids,
+            system_prefix: 0,
+        } => generate_greedy(
             decoder,
-            prompt_token_ids,
+            token_ids,
+            &stop_ids,
+            policy.maximum_new_tokens,
+            &mut runtime_constraint,
+            &is_cancelled,
+        )?,
+        PlannerDecoderPrompt::Text {
+            token_ids,
+            system_prefix,
+        } => generate_greedy_with_system_prefix(
+            decoder,
+            token_ids,
+            system_prefix,
             &stop_ids,
             policy.maximum_new_tokens,
             &mut runtime_constraint,

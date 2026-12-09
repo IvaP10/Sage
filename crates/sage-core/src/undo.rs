@@ -84,6 +84,7 @@ impl PreparedUndo {
             | RollbackOperation::RemoveCopiedFile { path, .. }
             | RollbackOperation::RemoveGeneratedPdf { path, .. }
             | RollbackOperation::RemoveGeneratedWorkbook { path, .. }
+            | RollbackOperation::RemoveGeneratedReport { path, .. }
             | RollbackOperation::RemoveCreatedFolder { path, .. } => path,
             _ => {
                 return Err(CoreError::PermissionRequired(
@@ -169,10 +170,14 @@ impl PreparedUndo {
             }
             | RollbackOperation::RemoveGeneratedWorkbook {
                 expected_sha256, expected_identity, parent_identity, ..
+            }
+            | RollbackOperation::RemoveGeneratedReport {
+                expected_sha256, expected_identity, parent_identity, ..
             } => {
                 let maximum = match operation {
                     RollbackOperation::RemoveGeneratedPdf { .. } =>
-                        crate::document_worker_process::image_pdf::MAX_PDF_BYTES as u64,
+                        crate::pdf_assembly::MAX_PDF_BYTES as u64,
+                    RollbackOperation::RemoveGeneratedReport { .. } => crate::document_review::MAX_REPORT_BYTES,
                     _ => sage_protocol::pdf_tables::MAX_WORKBOOK_BYTES as u64,
                 };
                 if before.as_ref() != Some(expected_identity)
@@ -285,11 +290,12 @@ impl PreparedUndo {
                 expected_sha256, ..
             } => self.path.remove_verified(expected_sha256),
             RollbackOperation::RemoveGeneratedPdf { expected_sha256, .. } => self.path.remove_verified_bounded(
-                expected_sha256, crate::document_worker_process::image_pdf::MAX_PDF_BYTES as u64,
+                expected_sha256, crate::pdf_assembly::MAX_PDF_BYTES as u64,
             ),
             RollbackOperation::RemoveGeneratedWorkbook { expected_sha256, .. } => self.path.remove_verified_bounded(
                 expected_sha256, sage_protocol::pdf_tables::MAX_WORKBOOK_BYTES as u64,
             ),
+            RollbackOperation::RemoveGeneratedReport { expected_sha256, .. } => self.path.remove_verified_bounded(expected_sha256, crate::document_review::MAX_REPORT_BYTES),
             RollbackOperation::RemoveCreatedFolder { identity, .. } => {
                 self.path.remove_empty_verified(identity)
             }
@@ -485,17 +491,17 @@ fn validate_inverse(task: &Task, plan: &RollbackPlan) -> CoreResult<()> {
         .ok_or_else(|| {
             CoreError::PermissionRequired("Undo does not belong to a recorded action".into())
         })?;
-    if let Action::ComposeImagePdf { destination, .. } = &proposal.action {
-        let review = crate::image_pdf::Review::from_proposal(proposal)?;
+    if crate::pdf_assembly::supports(&proposal.action) {
+        let review = crate::pdf_assembly::Review::from_proposal(proposal)?;
         if let [RollbackOperation::RemoveGeneratedPdf {
             path, expected_sha256, expected_identity, parent_identity,
         }] = plan.operations.as_slice()
             && proposal.task_id == task.id
-            && Path::new(path) == destination
+            && Path::new(path) == review.destination
             && &review.parent_identity == parent_identity
             && !expected_identity.directory
             && expected_identity.size > 0
-            && expected_identity.size <= crate::document_worker_process::image_pdf::MAX_PDF_BYTES as u64
+            && expected_identity.size <= crate::pdf_assembly::MAX_PDF_BYTES as u64
             && crate::features::valid_lower_hex_digest(expected_sha256)
             && task.tool_results.iter().rev()
                 .find(|result| result.action_id == plan.action_id && result.verdict == crate::contracts::Verdict::Confirmed)
@@ -523,6 +529,26 @@ fn validate_inverse(task: &Task, plan: &RollbackPlan) -> CoreResult<()> {
             return Ok(());
         }
         return Err(CoreError::ApprovalRejected("Undo does not match the recorded workbook creation".into()));
+    }
+    if matches!(proposal.action, Action::ReviewDocumentCollection { .. }) {
+        let review = crate::document_review::Review::from_proposal(proposal)?;
+        if let [RollbackOperation::RemoveGeneratedReport {
+            path, expected_sha256, expected_identity, parent_identity,
+        }] = plan.operations.as_slice()
+            && proposal.task_id == task.id
+            && Path::new(path) == review.destination
+            && &review.output_parent == parent_identity
+            && !expected_identity.directory
+            && (1..=crate::document_review::MAX_REPORT_BYTES).contains(&expected_identity.size)
+            && crate::features::valid_lower_hex_digest(expected_sha256)
+            && task.tool_results.iter().rev()
+                .find(|result| result.action_id == plan.action_id && result.verdict == crate::contracts::Verdict::Confirmed)
+                .is_none_or(|result| result.output["report_sha256"].as_str() == Some(expected_sha256)
+                    && serde_json::from_value::<FileIdentity>(result.output["identity"].clone()).is_ok_and(|value| &value == expected_identity))
+        {
+            return Ok(());
+        }
+        return Err(CoreError::ApprovalRejected("Undo does not match the recorded literature review".into()));
     }
     let before: Option<FileIdentity> =
         serde_json::from_str(proposal.metadata.get("file_precondition").ok_or_else(|| {
@@ -863,7 +889,7 @@ fn invalidate_context(tx: &rusqlite::Transaction<'_>, task: &Task) -> CoreResult
     Ok(())
 }
 
-fn available_undo(db: &rusqlite::Connection, task_id: Uuid) -> CoreResult<Option<Uuid>> {
+pub(crate) fn available_undo(db: &rusqlite::Connection, task_id: Uuid) -> CoreResult<Option<Uuid>> {
     let pending: Option<String> = db.query_row("SELECT action_id FROM undo_journal WHERE task_id=?1 AND phase!='verified' ORDER BY rowid DESC LIMIT 1", [task_id.to_string()], |row| row.get(0)).optional()?;
     let selected = if pending.is_some() {
         pending

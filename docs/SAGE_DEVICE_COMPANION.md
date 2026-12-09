@@ -1,10 +1,14 @@
 # Sage device companions
 
-Updated 18 November 2026. This records the sharing and pairing implementation, including the iPhone companion source. Physical-device acceptance and remote Mac control remain open.
+Updated 9 December 2026. This records the sharing and pairing implementation, including the iPhone companion source. Physical-device acceptance and remote Mac control remain open.
 
 The user requested a lightweight companion, similar in purpose to the browser extension, on an iPhone and other Macs. Sage should ask for the device once and optionally remember a sharing default to resolve later references such as “my iPhone.” The user subsequently declined a default for their supplied device. Its saved records are retained with the default flag cleared; no replacement was selected. Names and default choices are per-user data, never product constants. Heavy distributed compute remains excluded; lightweight Mac control is part of the requested scope. No second Mac is available for live tests.
 
 ## Implemented now
+
+A first share to “my iPhone,” “my iPad” or “my Mac” can ask which device should receive a current item, an HTTPS link or an absolute file path. Entering an existing saved name uses it for that share. Entering a new AirDrop name opens a separate review to save a default. Replying “remember” followed by a saved name offers to make that record the default. “AirDrop once” opens the system picker after the transfer review. A paired transfer requires an existing authenticated companion. The transfer review covers the selected record and content.
+
+Chat can also save a named device, rename its saved label or clear a sharing default. A rename keeps the device ID and its AirDrop hint or paired route. A request to clear the default for a different name leaves the current default in place. Settings changes read the current directory, review the exact edit and independently verify the stored result.
 
 `companion_devices.rs` stores a bounded device directory in the encrypted Core database. Each record has a user-chosen type and name, a sharing route, and an optional default for that device type. Whole-directory revisions prevent an old setup screen from replacing a newer default. Authenticated native commands and exactly reviewed broker operations can update the directory. A stored preference creates no capability, permission, or remote-control grant.
 

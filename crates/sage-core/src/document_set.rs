@@ -86,7 +86,7 @@ impl Request {
         {
             return None;
         }
-        Self::parse(&task.request)
+        Self::parse(crate::local_only::directive(&task.request).unwrap_or(&task.request))
     }
 
     fn parse(request: &str) -> Option<Self> {
@@ -160,7 +160,7 @@ fn analysis_words(text: &str) -> Option<Vec<&str>> {
     let instruction = words.strip_prefix(&["please"]).unwrap_or(&words);
     let reads = matches!(
         *instruction.first()?,
-        "analyze" | "analyse" | "compare" | "summarize" | "review" | "read" | "extract"
+        "analyze" | "analyse" | "compare" | "summarize" | "summarise" | "explain" | "review" | "read" | "extract"
     );
     let other_effects = instruction.iter().any(|word| {
         matches!(
@@ -232,7 +232,7 @@ pub(crate) async fn expand(
     }
     if graph.nodes.len() != 1
         || !graph.nodes[0].depends_on.is_empty()
-        || !standalone_analysis(&task.request)
+        || !standalone_analysis(crate::local_only::directive(&task.request).unwrap_or(&task.request))
         || task
             .current_actions()
             .any(|(_, state)| state.proposal.metadata.contains_key(MEMBER))
@@ -362,15 +362,7 @@ pub(crate) fn excerpts<'a>(
     let mut best = None;
     let mut best_score = 0;
     for (location, body) in sections {
-        let location = visible(location, 72);
-        let location = match location.split_once(':') {
-            Some((kind @ ("page" | "slide" | "paragraph"), number))
-                if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) =>
-            {
-                format!("{kind} {number}")
-            }
-            _ => location,
-        };
+        let location = crate::document_worker_process::display_location(visible(location, 72));
         for candidate in body.split_inclusive(['\n', '.', '!', '?']) {
             let excerpt = visible(candidate, 460);
             if excerpt.is_empty() {

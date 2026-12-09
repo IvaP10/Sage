@@ -27,6 +27,15 @@ pub enum Evidence {
     ConversationState {
         state: crate::conversation_control::ConversationState,
     },
+    ApplicationCapabilities { request_digest: String, result_digest: String },
+    FileActivity { query_sha256: String, page_sha256: String },
+    StoredDataInventory { inventory_sha256: String },
+    SageFeatureDisabled { feature: crate::sage_preferences::Feature },
+    WorkSessionCaptured {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<crate::workspace_capture::Snapshot>,
+    },
+    DocumentReviewPublished { review_digest: String, result_digest: String, source_count: u32 },
     ApplicationWindowState {
         target: crate::application_target::ApplicationTarget,
         process_id: u32,
@@ -49,6 +58,15 @@ pub enum Evidence {
         target: crate::browser_target::BrowserTarget,
         snapshot_sha256: String,
     },
+    BrowserFormInspected {
+        target: crate::browser_target::BrowserTarget,
+        snapshot_sha256: String,
+    },
+    BrowserFormFilled {
+        target: crate::browser_target::BrowserTarget,
+        snapshot_id: uuid::Uuid,
+        field_count: u32,
+    },
     DirectoryPage {
         path: String,
         page_size: u32,
@@ -68,6 +86,8 @@ pub enum Evidence {
         folder_url_sha256: String,
     },
     OpenedLocalItem { review_digest: String, path_sha256: String, process_id: u32 },
+    DocumentImageInserted { review_digest: String, document_id_sha256: String, source_sha256: String, process_id: u32, image_count: u32 },
+    EditorLineWrap { target: crate::application_target::ApplicationTarget, process_id: u32, readback: crate::editor_line_wrap::Readback },
     BrowserDownloadCompleted {
         review_digest: String,
         stamp_sha256: String,
@@ -87,6 +107,13 @@ pub enum Evidence {
         bytes: u64,
         page_count: u32,
     },
+    PdfMerged {
+        review_digest: String,
+        sha256: String,
+        stamp_sha256: String,
+        bytes: u64,
+        source_page_counts: Vec<u32>,
+    },
     PdfTablesExported {
         review_digest: String,
         sha256: String,
@@ -95,6 +122,7 @@ pub enum Evidence {
         bytes: u64,
         coverage: sage_protocol::pdf_tables::Coverage,
     },
+    EditorWatchCompleted { report: crate::editor_watch::Report },
     ClosedApplication {
         target: crate::application_target::ApplicationTarget,
         process_id: u32,
@@ -154,6 +182,11 @@ pub enum Evidence {
         url: String,
         status: u16,
         sha256: String,
+    },
+    PublicResearch {
+        request_sha256: String,
+        report_sha256: String,
+        response_sha256: Vec<String>,
     },
     FileState {
         path: String,
@@ -306,6 +339,15 @@ impl Observer for DeterministicObserver {
         receipt: &ExecutionReceipt,
     ) -> CoreResult<Observation> {
         let evidence = match &proposal.expected_outcome {
+            ExpectedOutcome::SageFeatureDisabled { .. } => return Err(CoreError::VerificationFailed(
+                "Sage settings require an independent settings reader".into(),
+            )),
+            ExpectedOutcome::FileActivityRead { .. } | ExpectedOutcome::StoredDataInspected => return Err(CoreError::VerificationFailed(
+                "Local history requires an independent store reader".into(),
+            )),
+            ExpectedOutcome::WorkSessionCaptured { .. } => return Err(CoreError::VerificationFailed(
+                "Saving a working session requires independent readback of the current sources".into(),
+            )),
             ExpectedOutcome::MemorySearch { .. } | ExpectedOutcome::MemoryStored { .. } | ExpectedOutcome::MemoryForgotten { .. } => {
                 return Err(CoreError::VerificationFailed("Memory operations require an independent storage observer".into()));
             }
@@ -326,6 +368,9 @@ impl Observer for DeterministicObserver {
             }
             ExpectedOutcome::ConversationOpened { .. } | ExpectedOutcome::ConversationSearch { .. } | ExpectedOutcome::ConversationUpdated { .. } => {
                 return Err(CoreError::VerificationFailed("Conversation operations require an independent storage observer".into()));
+            }
+            ExpectedOutcome::ApplicationCapabilities { .. } => {
+                return Err(CoreError::VerificationFailed("Installed app capability lookup requires fresh native evidence".into()));
             }
             ExpectedOutcome::AudioOutputChanged { .. } => {
                 return Err(CoreError::VerificationFailed(
@@ -439,6 +484,8 @@ impl Observer for DeterministicObserver {
             ExpectedOutcome::SignedApplication { .. }
             | ExpectedOutcome::OpenedUserFolder { .. }
             | ExpectedOutcome::OpenedLocalItem { .. }
+            | ExpectedOutcome::DocumentImageInserted { .. }
+            | ExpectedOutcome::EditorLineWrap { .. }
             | ExpectedOutcome::ClosedApplication { .. }
             | ExpectedOutcome::OpenedBrowserTab { .. }
             | ExpectedOutcome::BrowserUrlDispatched { .. } => {
@@ -451,13 +498,21 @@ impl Observer for DeterministicObserver {
                     "A fresh Chrome download and destination file observation is required".into(),
                 ));
             }
+            ExpectedOutcome::BrowserFormInspected { .. } | ExpectedOutcome::BrowserFormFilled { .. } => {
+                return Err(CoreError::VerificationFailed("Fresh paired form verification is required.".into()));
+            }
             ExpectedOutcome::PdfMatchShown { .. } => {
                 return Err(CoreError::VerificationFailed(
                     "A fresh visible, highlighted PDF passage observation is required".into(),
                 ));
             }
-            ExpectedOutcome::ImagePdfCreated { .. } => return crate::image_pdf::observe(proposal, receipt).await,
+            ExpectedOutcome::ImagePdfCreated { .. } | ExpectedOutcome::PdfMerged { .. } =>
+                return crate::pdf_assembly::observe(proposal, receipt).await,
             ExpectedOutcome::PdfTablesExported { .. } => return crate::pdf_tables::observe(proposal, receipt).await,
+            ExpectedOutcome::DocumentReviewPublished { .. } => return crate::document_review::observe(proposal, receipt).await,
+            ExpectedOutcome::EditorWatchCompleted { .. } => vec![Evidence::EditorWatchCompleted {
+                report: serde_json::from_value(receipt.transient_data.clone())?,
+            }],
             ExpectedOutcome::FolderOrganization { .. } => vec![crate::folder_organization::observe(proposal, receipt, None).await?],
             ExpectedOutcome::ApplicationControlValue { .. } => {
                 return Err(CoreError::VerificationFailed(
@@ -484,6 +539,9 @@ impl Observer for DeterministicObserver {
                 return Err(CoreError::VerificationFailed(
                     "A fresh signed application UI observation is required".into(),
                 ));
+            }
+            ExpectedOutcome::PublicResearch { request_sha256 } => {
+                vec![crate::public_research::observe(&proposal.action, request_sha256, receipt)?]
             }
             ExpectedOutcome::PublicResource { url } => {
                 let document: crate::network::FetchedResource =
@@ -589,6 +647,9 @@ impl Observer for DeterministicObserver {
                 }]
             }
             ExpectedOutcome::DocumentRead { path, identity, maximum_bytes } => {
+                if matches!(proposal.action, crate::domain::Action::ReadImageText { .. }) {
+                    crate::document_worker_process::image_text::validate_receipt(&receipt.transient_data)?;
+                }
                 vec![crate::document_set::verify_read(path, identity, *maximum_bytes, receipt).await?]
             }
             ExpectedOutcome::FilesCompared {
@@ -947,6 +1008,12 @@ fn summarize(evidence: &[Evidence]) -> String {
             Evidence::ConversationView { .. } => "Verified the requested conversation is visible in Sage".into(),
             Evidence::ConversationSearch { .. } => "Verified a bounded conversation metadata search".into(),
             Evidence::ConversationState { state } => format!("Conversation {:?}: pinned={}, archived={}", state.title, state.pinned, state.archived),
+            Evidence::ApplicationCapabilities { .. } => "Verified matching installed app declarations and controls".into(),
+            Evidence::FileActivity { .. } => "Verified the scoped file activity page".into(),
+            Evidence::StoredDataInventory { .. } => "Verified the local data inventory".into(),
+            Evidence::SageFeatureDisabled { feature } => format!("Verified that {} is off", feature.label()),
+            Evidence::WorkSessionCaptured { .. } => "Verified the saved working-session metadata".into(),
+            Evidence::DocumentReviewPublished { source_count, .. } => format!("Verified the saved Markdown review and {source_count} source identities"),
             Evidence::ApplicationWindowState {target,state,..} => format!("Verified window in {} is {}",target.identifier,if state.minimized {"minimized"}else{"restored"}),
             Evidence::AudioOutputState { state, .. } => state.summary(),
             Evidence::DirectoryPage {
@@ -962,10 +1029,15 @@ fn summarize(evidence: &[Evidence]) -> String {
                 "Observed the {folder:?} folder in a visible window of {}", target.identifier
             ),
             Evidence::OpenedLocalItem { process_id, .. } => format!("Observed the exact local item in signed process {process_id}"),
+            Evidence::DocumentImageInserted { process_id, .. } => format!("Observed the inserted image in the reviewed document of signed process {process_id}"),
+            Evidence::EditorLineWrap { process_id, .. } => format!("Observed the reviewed wrapping command in signed process {process_id}"),
             Evidence::BrowserDownloadCompleted { bytes, .. } => format!("Verified a completed Chrome download of {bytes} bytes"),
             Evidence::PdfMatchShown { page, .. } => format!("Verified the highlighted PDF match on page {page}"),
             Evidence::ImagePdfCreated { page_count, .. } => format!("Verified the ordered PDF with {page_count} pages"),
+            Evidence::PdfMerged { source_page_counts, .. } =>
+                format!("Verified page order across {} source PDFs", source_page_counts.len()),
             Evidence::PdfTablesExported { coverage, .. } => format!("Verified {} tables in the saved workbook", coverage.table_count()),
+            Evidence::EditorWatchCompleted { report } => report.summary(),
             Evidence::FolderOrganization { .. } => "Verified the proposed file moves against the folder".into(),
             Evidence::ClosedApplication { target, process_id, .. } => format!(
                 "Verified {} process {} exited normally", target.identifier, process_id),
@@ -1010,6 +1082,7 @@ fn summarize(evidence: &[Evidence]) -> String {
                 "Application text field {} on {} matches approved digest {} with cursor at {} and selection length {}",
                 control_id, target.identifier, value_sha256, selection_location, selection_length
             ),
+            Evidence::PublicResearch { .. } => "Verified bounded public research excerpts".into(),
             Evidence::FetchedResource { url, status, .. } => {
                 format!("Fetched {url}; HTTP {status}")
             }
@@ -1071,6 +1144,8 @@ fn summarize(evidence: &[Evidence]) -> String {
             }
             Evidence::BrowserState { url } => format!("browser URL: {url}"),
             Evidence::BrowserInspection { target, .. } => format!("inspected paired document at {}", target.url),
+            Evidence::BrowserFormInspected { .. } => "Inspected the paired form".into(),
+            Evidence::BrowserFormFilled { field_count, .. } => format!("Verified {field_count} form values"),
             Evidence::BrowserControlValue {
                 target,
                 selector,

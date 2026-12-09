@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{files::PinnedPath, io::bounded_read};
+use super::{
+    files::PinnedPath,
+    io::bounded_read,
+    screenshot_metadata::{self, ScreenshotMetadata},
+};
 use crate::{CoreError, CoreResult, contracts::FileIdentity};
 
 pub const MAX_RESULTS: u32 = 25;
@@ -33,13 +37,23 @@ const MAX_QUERY_BYTES: usize = 512;
 const MAX_EXTENSIONS: usize = 8;
 const MAX_EXTENSION_BYTES: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSearchFilter {
     #[serde(default)]
     pub extensions: Vec<String>,
     #[serde(default)]
     pub timestamp: Option<TimestampWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<FileOrigin>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top_level: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOrigin {
+    Screenshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +73,11 @@ pub struct TimestampWindow {
 
 impl FileSearchFilter {
     fn matches_extension(&self, path: &Path) -> bool {
+        if self.origin == Some(FileOrigin::Screenshot)
+            && crate::document_worker_process::image_text::ImageFormat::for_path(path).is_none()
+        {
+            return false;
+        }
         self.extensions.is_empty()
             || path
                 .extension()
@@ -72,6 +91,10 @@ impl FileSearchFilter {
 }
 
 impl TimestampWindow {
+    pub(crate) fn contains(&self, time: DateTime<Utc>) -> bool {
+        time >= self.from && time < self.before
+    }
+
     fn matches(&self, metadata: &cap_std::fs::Metadata) -> Option<bool> {
         let time = match self.field {
             FileTimestamp::Created => metadata.created(),
@@ -79,7 +102,7 @@ impl TimestampWindow {
         }
         .ok()?
         .into_std();
-        Some(time >= self.from.into() && time < self.before.into())
+        Some(self.contains(time.into()))
     }
 }
 
@@ -119,10 +142,20 @@ pub(crate) fn argument_issue(
         return issue("/max_results", "Use the declared positive result limit.");
     }
     let filter = filter?;
-    if filter.extensions.is_empty() && filter.timestamp.is_none() {
+    if filter.extensions.is_empty() && filter.timestamp.is_none() && filter.origin.is_none() {
         return issue(
             "/filter",
-            "Supply an extension or a timestamp window, or omit the filter for a text search.",
+            "Supply an extension, timestamp window or file origin, or omit the filter for a text search.",
+        );
+    }
+    if filter.origin == Some(FileOrigin::Screenshot)
+        && (!cfg!(target_os = "macos")
+            || !query.is_empty()
+            || !matches!(&filter.timestamp, Some(window) if window.field == FileTimestamp::Created))
+    {
+        return issue(
+            "/filter/origin",
+            "Screenshot search requires macOS, an empty query and a creation-time window.",
         );
     }
     if filter.extensions.len() > MAX_EXTENSIONS
@@ -173,7 +206,7 @@ pub(crate) fn input_schema(bound_metadata: Option<&FileSearchFilter>) -> Value {
         "Use an empty string for metadata-only search. Add text to match filenames or content of eligible files."
     );
     filtered["properties"]["filter"] = json!({"type":"object","additionalProperties":false,
-        "description":"Use at least one extension or a timestamp window. This filters regular files.",
+        "description":"Use an extension, a timestamp window or a file origin. This filters regular files.",
         "properties":{
             "extensions":{"type":"array","minItems":0,"maxItems":MAX_EXTENSIONS,
                 "description":"Use file extensions such as txt or .txt. Matching is case-insensitive. An empty list skips extension filtering.",
@@ -189,7 +222,19 @@ pub(crate) fn input_schema(bound_metadata: Option<&FileSearchFilter>) -> Value {
         filtered["properties"]["filter"] = json!({"type":"object","const":filter});
         return filtered;
     }
-    json!({"anyOf":[unfiltered,filtered]})
+    // Preserve the existing filter shape. The local decoder needs each
+    // alternative to have a closed set of required fields.
+    let mut scoped = filtered.clone();
+    let filter = &mut scoped["properties"]["filter"];
+    filter["properties"]["origin"] = json!({
+        "type":["string","null"],"enum":["screenshot",null],
+        "description":"Screenshot matches macOS capture metadata. Use an empty query and a creation timestamp window."
+    });
+    filter["properties"]["top_level"] = json!({
+        "type":"boolean","description":"When true, search files directly in the selected folder."
+    });
+    filter["required"] = json!(["extensions", "timestamp", "origin", "top_level"]);
+    json!({"anyOf":[unfiltered,filtered,scoped]})
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +258,8 @@ pub struct SearchHit {
     pub excerpt: String,
     pub file_identity: FileIdentity,
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) screenshot: Option<ScreenshotMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -461,6 +508,7 @@ pub(crate) async fn inspect_with_cache(
                         excerpt: excerpt(&section.text),
                         file_identity: file_identity.clone(),
                         sha256: Some(sha256.clone()),
+                        screenshot: None,
                     },
                 )
             {
@@ -545,6 +593,13 @@ fn scan_directory(
             break;
         }
         let name = entry.file_name();
+        if crate::local_only::files::active() && crate::local_only::files::check(&absolute_path.join(&name)).is_err() {
+            report.complete = false;
+            report.skipped_entries = report.skipped_entries.saturating_add(1);
+            *visited_entries = visited_entries.saturating_add(1);
+            if *visited_entries >= MAX_ENTRIES { return Ok(()); }
+            continue;
+        }
         let kind = entry.file_type()?;
         entries.push((
             name.as_encoded_bytes().to_vec(),
@@ -563,7 +618,15 @@ fn scan_directory(
             report.complete = false;
             return Ok(());
         }
+        let screenshot_search =
+            filter.is_some_and(|filter| filter.origin == Some(FileOrigin::Screenshot));
+        if is_directory && filter.is_some_and(|filter| filter.top_level) {
+            continue;
+        }
         if is_symlink {
+            if screenshot_search {
+                continue;
+            }
             report.complete = false;
             report.skipped_entries = report.skipped_entries.saturating_add(1);
             continue;
@@ -575,6 +638,9 @@ fn scan_directory(
         };
         let child_path = absolute_path.join(&name);
         if crate::policy::protected_path_reason(&child_path).is_some() {
+            if screenshot_search {
+                continue;
+            }
             report.complete = false;
             report.skipped_entries = report.skipped_entries.saturating_add(1);
             continue;
@@ -589,14 +655,8 @@ fn scan_directory(
         let path_reportable = visible_path == relative_text
             && visible_path.chars().count() <= MAX_RESULT_PATH_CHARS
             && !visible_path.chars().any(char::is_control);
-        if visible_path != relative_text {
-            report.redacted_paths = report.redacted_paths.saturating_add(1);
-        }
-        if visible_path.chars().count() > MAX_RESULT_PATH_CHARS
-            || visible_path.chars().any(char::is_control)
-        {
-            report.complete = false;
-            report.skipped_entries = report.skipped_entries.saturating_add(1);
+        if !screenshot_search {
+            record_path_visibility(report, &visible_path, &relative_text);
         }
 
         if is_directory {
@@ -627,6 +687,7 @@ fn scan_directory(
                         excerpt: excerpt(&format!("Folder name: {name_text}")),
                         file_identity: child_identity,
                         sha256: None,
+                        screenshot: None,
                     },
                 )
             {
@@ -692,6 +753,29 @@ fn scan_directory(
                 }
             }
             if query.is_empty() {
+                let screenshot = if screenshot_search {
+                    match screenshot_metadata::observe(&file) {
+                        Ok(Some(metadata))
+                            if filter
+                                .timestamp
+                                .as_ref()
+                                .is_some_and(|window| window.contains(metadata.created_at)) =>
+                        {
+                            Some(metadata)
+                        }
+                        Ok(_) => continue,
+                        Err(_) => {
+                            report.skipped_entries = report.skipped_entries.saturating_add(1);
+                            report.complete = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if screenshot.is_some() {
+                    record_path_visibility(report, &visible_path, &relative_text);
+                }
                 if path_reportable
                     && !push_hit(
                         report,
@@ -702,9 +786,18 @@ fn scan_directory(
                             line: None,
                             location: None,
                             region: None,
-                            excerpt: "File metadata matches".into(),
+                            excerpt: screenshot.as_ref().map_or_else(
+                                || "File metadata matches".into(),
+                                |metadata| {
+                                    format!(
+                                        "Screenshot created {}",
+                                        metadata.created_at.to_rfc3339()
+                                    )
+                                },
+                            ),
                             file_identity,
                             sha256: None,
+                            screenshot,
                         },
                     )
                 {
@@ -742,6 +835,7 @@ fn scan_directory(
                         )),
                         file_identity,
                         sha256: None,
+                        screenshot: None,
                     },
                 )
             {
@@ -777,6 +871,7 @@ fn scan_directory(
                     excerpt: excerpt(&format!("File name: {name_text}")),
                     file_identity: file_identity.clone(),
                     sha256: Some(sha256.clone()),
+                    screenshot: None,
                 },
             )
         {
@@ -828,6 +923,7 @@ fn scan_directory(
                         excerpt: excerpt.chars().take(MAX_EXCERPT_CHARS).collect(),
                         file_identity: file_identity.clone(),
                         sha256: Some(sha256.clone()),
+                        screenshot: None,
                     },
                 ) {
                     return Ok(());
@@ -837,6 +933,18 @@ fn scan_directory(
     }
     pinned.validate_directory_handle(directory)?;
     Ok(())
+}
+
+fn record_path_visibility(report: &mut SearchReport, visible_path: &str, original: &str) {
+    if visible_path != original {
+        report.redacted_paths = report.redacted_paths.saturating_add(1);
+    }
+    if visible_path.chars().count() > MAX_RESULT_PATH_CHARS
+        || visible_path.chars().any(char::is_control)
+    {
+        report.complete = false;
+        report.skipped_entries = report.skipped_entries.saturating_add(1);
+    }
 }
 
 fn push_hit(report: &mut SearchReport, max_results: u32, hit: SearchHit) -> bool {
@@ -1015,6 +1123,7 @@ mod tests {
                 from,
                 before,
             }),
+            ..FileSearchFilter::default()
         };
         let query = "requested subject";
         let report = inspect(None, root.clone(), query.into(), 10, Some(filter.clone()))

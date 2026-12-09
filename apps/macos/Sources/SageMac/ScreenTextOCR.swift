@@ -27,10 +27,9 @@ struct ScreenTextCapture: Sendable {
 /// Captures one unambiguous window on an explicit screen-reference request.
 /// The image stays in memory for local Vision OCR and is never written to disk.
 actor ScreenTextOCR {
-    private let maximumWidth = 1_920.0
-    private let maximumHeight = 1_200.0
-    private let maximumRegions = 24
-    private let maximumTextBytes = 2_500
+    private enum CaptureError: Error {
+        case ambiguousWindow, invalidFrame
+    }
 
     func inspect(
         processID: pid_t,
@@ -42,53 +41,17 @@ actor ScreenTextOCR {
             guard !focusedElementSecure else {
                 return .unavailable("Local OCR was skipped because the focused field is marked secure.")
             }
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false,
-                onScreenWindowsOnly: true
-            )
-            let candidates = content.windows.filter {
-                $0.isOnScreen && $0.owningApplication?.processID == processID
-            }
-            let window: SCWindow
-            if !windowTitle.isEmpty {
-                let matches = candidates.filter { $0.title == windowTitle }
-                guard matches.count == 1, let match = matches.first else {
-                    return .unavailable("The active window could not be matched uniquely for local OCR.")
-                }
-                window = match
-            } else {
-                guard candidates.count == 1, let onlyWindow = candidates.first else {
-                    return .unavailable("Screen OCR needs one identifiable active-app window.")
-                }
-                window = onlyWindow
-            }
-
-            let frame = window.frame
-            guard frame.width.isFinite, frame.height.isFinite,
-                  frame.width > 0, frame.height > 0 else {
-                return .unavailable("The active window has no capturable area.")
-            }
-            let scale = min(
-                1,
-                min(maximumWidth / frame.width, maximumHeight / frame.height)
-            )
-            let configuration = SCStreamConfiguration()
-            configuration.width = max(1, Int((frame.width * scale).rounded(.down)))
-            configuration.height = max(1, Int((frame.height * scale).rounded(.down)))
-            configuration.showsCursor = false
-            configuration.ignoreShadowsSingleWindow = true
-
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let image = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: configuration
-            )
+            let image = try await windowImage(processID: processID, title: windowTitle)
             try Task.checkCancellation()
-            let capture = try recognize(image)
+            let capture = try Self.recognize(image, languageCorrection: true, maximumLineCharacters: 96)
             try Task.checkCancellation()
             return capture
         } catch is CancellationError {
             throw CancellationError()
+        } catch CaptureError.ambiguousWindow {
+            return .unavailable("The active window could not be matched uniquely for local OCR.")
+        } catch CaptureError.invalidFrame {
+            return .unavailable("The active window has no capturable area.")
         } catch {
             return .unavailable(
                 "Screen capture is unavailable. Check Screen Recording permission and try again."
@@ -96,10 +59,76 @@ actor ScreenTextOCR {
         }
     }
 
-    private func recognize(_ image: CGImage) throws -> ScreenTextCapture {
+    func formulaFrame(processID: pid_t, windowTitle: String) async throws -> ScreenFormula.Evidence? {
+        try Task.checkCancellation()
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        let image: CGImage
+        do {
+            image = try await windowImage(processID: processID, title: windowTitle)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ScreenFormula.Refusal.uncertain
+        }
+        try Task.checkCancellation()
+        let formula = try Self.formula(in: image)
+        try Task.checkCancellation()
+        return formula
+    }
+
+    static func formula(in image: CGImage) throws -> ScreenFormula.Evidence? {
+        let capture = try recognize(image, languageCorrection: false, maximumLineCharacters: 256)
+        return try ScreenFormula.fromRecognition(capture)
+    }
+
+    func diagramFrame(processID: pid_t, windowTitle: String) async throws -> ScreenDiagram.Snapshot {
+        try Task.checkCancellation()
+        guard CGPreflightScreenCaptureAccess() else { throw ScreenDiagram.Refusal.accessUnavailable }
+        do {
+            let image = try await windowImage(processID: processID, title: windowTitle)
+            try Task.checkCancellation()
+            return try Self.diagram(in: image)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let refusal as ScreenDiagram.Refusal {
+            throw refusal
+        } catch {
+            throw ScreenDiagram.Refusal.uncertain
+        }
+    }
+
+    static func diagram(in image: CGImage) throws -> ScreenDiagram.Snapshot {
+        let capture = try recognize(image, languageCorrection: false, maximumLineCharacters: 144)
+        try Task.checkCancellation()
+        return try ScreenDiagram.read(image, recognition: capture)
+    }
+
+    private func windowImage(processID: pid_t, title: String) async throws -> CGImage {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        try Task.checkCancellation()
+        let matches = content.windows.filter {
+            $0.isOnScreen && $0.owningApplication?.processID == processID && (title.isEmpty || $0.title == title)
+        }
+        guard matches.count == 1, let window = matches.first else { throw CaptureError.ambiguousWindow }
+        let frame = window.frame
+        guard frame.width.isFinite, frame.height.isFinite,
+              frame.width > 0, frame.height > 0 else { throw CaptureError.invalidFrame }
+        let scale = min(1, 1_920 / frame.width, 1_200 / frame.height)
+        let configuration = SCStreamConfiguration()
+        configuration.width = max(1, Int((frame.width * scale).rounded(.down)))
+        configuration.height = max(1, Int((frame.height * scale).rounded(.down)))
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        return try await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration
+        )
+    }
+
+    private static func recognize(_ image: CGImage, languageCorrection: Bool,
+                                  maximumLineCharacters: Int) throws -> ScreenTextCapture {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
+        request.usesLanguageCorrection = languageCorrection
         try VNImageRequestHandler(cgImage: image).perform([request])
 
         let observations = (request.results ?? []).sorted { left, right in
@@ -111,12 +140,14 @@ actor ScreenTextOCR {
         var regions: [ScreenTextRegion] = []
         var lines: [String] = []
         var textBytes = 0
+        let maximumRegions = 24
+        let maximumTextBytes = 2_500
         var truncated = observations.count > maximumRegions
 
         for observation in observations.prefix(maximumRegions) {
             guard let candidate = observation.topCandidates(1).first else { continue }
-            if candidate.string.count > 96 { truncated = true }
-            let text = String(candidate.string.prefix(96))
+            if candidate.string.count > maximumLineCharacters { truncated = true }
+            let text = String(candidate.string.prefix(maximumLineCharacters))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             let addedBytes = text.utf8.count + (lines.isEmpty ? 0 : 1)

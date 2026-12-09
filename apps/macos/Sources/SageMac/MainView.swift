@@ -718,6 +718,14 @@ struct MainView: View {
                             if let response = TaskPresentation.response(for: task, messages: model.messages, streamed: model.streamedResponses[task.taskID]) {
                                 conversationMessage(content: response, role: "assistant", id: task.taskID, taskID: task.taskID)
                             }
+                            if let advice = model.editorGuidance[task.taskID], !isFinished(task.status) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Editor suggestions").font(.subheadline.weight(.semibold))
+                                    Text(verbatim: advice).font(.callout).textSelection(.enabled)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 8)
+                            }
                             if !isFinished(task.status) { taskProgress(task) }
                         }
                         Color.clear.frame(height: 1).id("conversation-bottom")
@@ -764,14 +772,30 @@ struct MainView: View {
         SageConversationMessage(content: task.request, role: "user")
     }
 
-    private func conversationMessage(content: String, role: String, id: String, taskID: String?) -> some View {
+    @ViewBuilder private func conversationMessage(content: String, role: String, id: String, taskID: String?) -> some View {
         let task = model.tasks.first { $0.taskID == taskID }
-        return SageConversationMessage(
+        SageConversationMessage(
             content: content, role: role, responseID: role == "assistant" ? id : "",
             retry: task == nil ? nil : { if let task { model.retryTask(taskID: task.taskID) } },
             retryEnabled: task.map { isFinished($0.status) } == true
                 && model.connectionState == .connected && model.interactionModeReady && !model.isSubmitting
         )
+        if role == "assistant", let task, task.fileActivityReport, model.supportsFileActivity {
+            SageFileActivityView(model: model, taskID: task.taskID)
+        }
+        if role == "assistant", let task, task.storedDataReport, model.supportsStoredData {
+            SageStoredDataView(model: model, taskID: task.taskID)
+        }
+        if role == "assistant", let task, !task.suggestedWorkSetup.isEmpty {
+            Button("Review work setup") {
+                model.composerText = task.suggestedWorkSetup
+                model.composerFocusToken = UUID()
+            }
+            .buttonStyle(SageBorderedButtonStyle())
+            .help("Put the setup request in the message box")
+            .disabled(!model.composerText.isEmpty || model.isSubmitting)
+            .padding(.bottom, 12)
+        }
     }
 
     private func taskProgress(_ task: Sage_Ipc_V2_TaskUpdate) -> some View {

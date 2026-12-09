@@ -28,6 +28,8 @@
   <false/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Sage uses Automation to insert approved images into the open document you choose.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Sage uses the microphone only when you activate voice input, push-to-talk, or wake-word listening.</string>
   <key>NSScreenCaptureUsageDescription</key>

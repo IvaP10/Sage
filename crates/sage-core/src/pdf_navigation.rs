@@ -1,7 +1,9 @@
 //! Reviewed local PDF navigation with independent native viewer readback.
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
 use chrono::Utc;
@@ -9,12 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{
     CoreError, CoreResult,
     capability::{CapabilityGrant, CapabilityOperation, CapabilityResource},
+    document_worker_process::pdf_location::{self, LocatedMatch},
     domain::{Action, ActionProposal, ExecutionDomain, Provenance, ProvenanceSource},
-    execution::{ExecutionReceipt, bridge::AdapterBridge, files::PinnedPath, io::bounded_read},
+    execution::{
+        ExecutionReceipt,
+        bridge::AdapterBridge,
+        files::PinnedPath,
+        io::{bounded_read, bounded_stream_read},
+    },
     features::valid_lower_hex_digest,
     local_item_open::{self, ItemStamp},
     model_configuration::ModelConfiguration,
@@ -24,6 +33,7 @@ use crate::{
 
 pub(crate) const FEATURE: &str = "pdf_navigation_v1";
 pub(crate) const PASSAGE_FEATURE: &str = "pdf_passage_navigation_v1";
+pub(crate) const SCAN_FEATURE: &str = "pdf_ocr_navigation_v1";
 pub(crate) const RESOLVE: &str = "resolve_pdf_reference";
 pub(crate) const OBSERVE: &str = "observe_pdf_navigation";
 pub(crate) const REVIEW: &str = "pdf_navigation_review";
@@ -32,7 +42,7 @@ pub(crate) const MAX_OCCURRENCE: u32 = 100;
 
 const NATIVE: &str = "native";
 const EXECUTOR: &str = "sage-pdf-navigation";
-const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = pdf_location::MAX_PDF_BYTES;
 pub(crate) const MAX_PAGES: u32 = 1000;
 const MAX_REVIEW_BYTES: usize = 16 * 1024;
 const MAX_SEMANTIC_BYTES: u64 = crate::document_worker_process::MAX_SOURCE_BYTES as u64;
@@ -151,6 +161,8 @@ pub struct Review {
     native_session: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     semantic: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    search_scans: bool,
 }
 
 impl Review {
@@ -193,15 +205,32 @@ impl Review {
         Ok(())
     }
 
-    async fn read_text_source(&self) -> CoreResult<Vec<u8>> {
+    async fn read_source(&self) -> CoreResult<Zeroizing<Vec<u8>>> {
         let review = self.clone();
-        bounded_read(move |_| {
+        bounded_stream_read(move |cancelled| {
             let pin = PinnedPath::open(&review.path)?;
             if ItemStamp::read_pinned(&pin)? != review.stamp {
                 return Err(changed_pdf());
             }
-            let source = pin.read(MAX_SEMANTIC_BYTES)?;
-            if ItemStamp::read_pinned(&pin)? != review.stamp
+            let bytes = review
+                .stamp
+                .regular_file_bytes()
+                .ok_or_else(invalid_review)?;
+            let mut file = pin.bounded_read_handle(bytes)?.take(bytes + 1);
+            let mut source = Zeroizing::new(Vec::with_capacity(bytes as usize));
+            let mut buffer = Zeroizing::new([0_u8; 64 * 1024]);
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(CoreError::Cancelled);
+                }
+                let count = file.read(&mut *buffer)?;
+                if count == 0 {
+                    break;
+                }
+                source.extend_from_slice(&buffer[..count]);
+            }
+            if source.len() as u64 != bytes
+                || ItemStamp::read_pinned(&pin)? != review.stamp
                 || inspect(&review.path)? != review.stamp
             {
                 return Err(changed_pdf());
@@ -230,7 +259,9 @@ pub(crate) async fn resolve_source_reference(
     adapters: &AdapterBridge,
     session: &str,
 ) -> CoreResult<PathBuf> {
-    let observation = adapters.request_in_session(NATIVE, session, RESOLVE, json!({})).await?;
+    let observation = adapters
+        .request_in_session(NATIVE, session, RESOLVE, json!({}))
+        .await?;
     Ok(serde_json::from_value::<ForegroundPdf>(observation)?.path)
 }
 
@@ -279,6 +310,7 @@ async fn resolve_review(
         occurrence: *occurrence,
         native_session: session.to_owned(),
         semantic,
+        search_scans: adapters.supports_feature(NATIVE, SCAN_FEATURE).await,
     })
 }
 
@@ -346,15 +378,20 @@ pub(crate) async fn refresh(
 
 pub(crate) fn preview(proposal: &ActionProposal) -> CoreResult<String> {
     let review = Review::from_proposal(proposal)?;
+    let scan_detail = if review.search_scans {
+        "\nText recognition runs locally on scanned pages."
+    } else {
+        ""
+    };
     if review.semantic {
         return Ok(format!(
-            "Use your local model to find and show a passage in Sage's PDF viewer\nFile: {}\nSubject: {}",
+            "Use your local model to find and show a passage in Sage's PDF viewer\nFile: {}\nSubject: {}{scan_detail}",
             review.path.display(),
             review.query,
         ));
     }
     Ok(format!(
-        "Search and show a match in Sage's PDF viewer\nFile: {}\nPhrase: {}\nMatch: {}",
+        "Search and show a match in Sage's PDF viewer\nFile: {}\nPhrase: {}\nMatch: {}{scan_detail}",
         review.path.display(),
         review.query,
         review.occurrence,
@@ -400,6 +437,8 @@ impl ViewMatch {
 #[serde(deny_unknown_fields)]
 struct PublicResult {
     page: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recognized_text: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -449,36 +488,69 @@ fn approved_review(
     Ok((review, digest))
 }
 
-pub(crate) async fn select_passage(
+#[derive(Default)]
+pub(crate) struct NavigationTarget {
+    passage: Option<crate::pdf_passage::Selection>,
+    located: Option<LocatedMatch>,
+}
+
+pub(crate) fn needs_preparation(proposal: &ActionProposal) -> CoreResult<bool> {
+    let review = Review::from_proposal(proposal)?;
+    Ok(review.semantic || review.search_scans)
+}
+
+pub(crate) async fn locate_target(
     proposal: &ActionProposal,
     grant: &CapabilityGrant,
     model: &ModelConfiguration,
-) -> CoreResult<crate::pdf_passage::Selection> {
+) -> CoreResult<NavigationTarget> {
     let (review, _) = approved_review(proposal, grant)?;
-    if !review.semantic {
+    if !(review.semantic || review.search_scans) {
         return Err(invalid_review());
     }
-    let source = review.read_text_source().await?;
-    let selection = crate::pdf_passage::select(
-        Some(model),
-        proposal.task_id,
-        &review.query,
-        source,
-        grant.expires_at,
-    )
-    .await?;
+    let source = review.read_source().await?;
+    let mut target = NavigationTarget::default();
+    if review.semantic {
+        target.passage = Some(
+            crate::pdf_passage::select(
+                Some(model),
+                proposal.task_id,
+                &review.query,
+                source.to_vec(),
+                grant.expires_at,
+                review.search_scans,
+            )
+            .await?,
+        );
+    }
+    if review.search_scans {
+        if grant.expires_at <= Utc::now() {
+            return Err(invalid_review());
+        }
+        let (phrase, page) = target
+            .passage
+            .as_ref()
+            .map_or((review.query.as_str(), None), |passage| {
+                (passage.passage.text.as_str(), Some(passage.passage.page))
+            });
+        target.located =
+            Some(pdf_location::locate(&source, phrase, review.occurrence, page).await?);
+    }
     review.require_fresh_stamp().await?;
-    Ok(selection)
+    Ok(target)
 }
 
 pub(crate) async fn execute(
     adapters: &AdapterBridge,
     proposal: &ActionProposal,
     grant: &CapabilityGrant,
-    passage: Option<crate::pdf_passage::Selection>,
+    target: Option<NavigationTarget>,
 ) -> CoreResult<ExecutionReceipt> {
     let (review, digest) = approved_review(proposal, grant)?;
-    if review.semantic != passage.is_some() {
+    let target = target.unwrap_or_default();
+    if review.semantic != target.passage.is_some()
+        || review.search_scans != target.located.is_some()
+    {
         return Err(invalid_review());
     }
     let mut payload = json!({
@@ -486,10 +558,25 @@ pub(crate) async fn execute(
         "review_json":encoded(&proposal.metadata)?,
         "capability":grant,
     });
-    let selected_page = if let Some(passage) = passage {
+    let mut selected_page = if let Some(passage) = &target.passage {
         let page = passage.passage.page;
         payload["semantic_passage"] = serde_json::to_value(passage)?;
         Some(page)
+    } else {
+        None
+    };
+    let highlight_digest = if let Some(located) = &target.located {
+        if !located.valid()
+            || target.passage.as_ref().is_some_and(|passage| {
+                passage.passage.page != located.page
+                    || passage.source_sha256 != located.source_sha256
+            })
+        {
+            return Err(changed_pdf());
+        }
+        selected_page = Some(located.page);
+        payload["located_match"] = serde_json::to_value(located)?;
+        located.highlight_digest()
     } else {
         None
     };
@@ -503,15 +590,27 @@ pub(crate) async fn execute(
             .await?,
     )?;
     selection.validate(&digest)?;
-    if selected_page.is_some_and(|page| page != selection.page) {
+    if selected_page.is_some_and(|page| page != selection.page)
+        || highlight_digest
+            .as_ref()
+            .is_some_and(|digest| digest != &selection.match_sha256)
+    {
         return Err(changed_pdf());
     }
     let page = selection.page;
+    let recognized_text = highlight_digest.is_some();
     Ok(ExecutionReceipt {
         executor: EXECUTOR.into(),
-        summary: format!("Highlighted the PDF match on page {page}"),
+        summary: if recognized_text {
+            format!("Highlighted recognized text on PDF page {page}")
+        } else {
+            format!("Highlighted the PDF match on page {page}")
+        },
         transient_data: serde_json::to_value(NavigationReceipt {
-            public_result: PublicResult { page },
+            public_result: PublicResult {
+                page,
+                recognized_text,
+            },
             selection,
         })?,
         rollback: None,
@@ -620,6 +719,7 @@ mod tests {
             transient_data: serde_json::to_value(NavigationReceipt {
                 public_result: PublicResult {
                     page: selection.page,
+                    recognized_text: false,
                 },
                 selection,
             })

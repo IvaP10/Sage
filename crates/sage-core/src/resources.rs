@@ -122,7 +122,7 @@ impl ResourceResolver {
         self.prepare_file_observation_path(path, false)
     }
 
-    pub(crate) fn prepare_image_pdf_destination(&self, path: &Path) -> CoreResult<PathBuf> {
+    pub(crate) fn prepare_new_pdf_path(&self, path: &Path) -> CoreResult<PathBuf> {
         let canonical = self.prepare_file_observation_path(path, true)?;
         if crate::execution::files::PinnedPath::open(&canonical)?.exists() {
             return Err(CoreError::PolicyDenied(
@@ -206,6 +206,9 @@ impl ResourceResolver {
             Action::ReadFile { path, max_bytes } => Action::ReadFile {
                 path: self.resolve(path, false)?,
                 max_bytes: *max_bytes,
+            },
+            Action::ReadImageText { path } => Action::ReadImageText {
+                path: self.resolve(path, false)?,
             },
             Action::OpenLocalItem { path, application } => Action::OpenLocalItem {
                 path: {
@@ -380,6 +383,7 @@ impl ResourceResolver {
 
     fn resolve_path(&self, path: &Path, may_not_exist: bool, listing: bool) -> CoreResult<PathBuf> {
         validate_file_path(path)?;
+        crate::local_only::files::check(path)?;
 
         let canonical = if path.exists() {
             path.canonicalize()?
@@ -448,16 +452,29 @@ pub(crate) fn target_resource(action: &Action) -> String {
         Action::InspectDevicePreferences {} | Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => "sage:devices".into(),
         Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => "sage:companion-share".into(),
         Action::WatchBrowserDownload { .. } => "chrome:downloads".into(),
+        Action::WatchEditor { .. } => "current editor".into(),
         Action::ShowPdfMatch { path, .. } => path.as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| "current local PDF".into()),
-        Action::ComposeImagePdf { destination, .. } => destination.to_string_lossy().into_owned(),
+        Action::ComposeImagePdf { destination, .. } | Action::MergePdfDocuments { destination, .. } =>
+            destination.to_string_lossy().into_owned(),
         Action::ExportPdfTables { destination, .. } => destination.as_ref()
             .map_or_else(|| "PDF table workbook".into(), |path| path.to_string_lossy().into_owned()),
+        Action::ReviewDocumentCollection { review } => review.destination.as_ref()
+            .map_or_else(|| "local literature review".into(), |path| path.to_string_lossy().into_owned()),
         Action::ReadDocuments { .. } => "document set".into(),
+        Action::RestoreWorkSession { .. } => "sage:working-session".into(),
+        Action::SaveWorkSession { .. } => "sage:work-sessions".into(),
+        Action::InspectFileActivity { .. } => "sage:file-activity".into(),
+        Action::InspectStoredData {} => "sage:stored-data".into(),
+        Action::DisableSageFeature { feature } => match feature {
+            crate::sage_preferences::Feature::CloudModels => "sage:models".into(),
+            crate::sage_preferences::Feature::WakeWordListening => "sage:wake-word".into(),
+        },
         Action::OrganizeFolder { organization } => organization.root.to_string_lossy().into_owned(),
         Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => "sage:models".into(),
         Action::SearchConversations { .. } => "sage:conversations".into(),
+        Action::FindApplicationCapabilities { .. } => "sage:installed_application_capabilities".into(),
         Action::OpenConversation { id, .. } => format!("sage:conversation-view:{id}"),
         Action::UpdateConversation { id, .. } => format!("sage:conversation:{id}"),
         Action::EditApplication { application, .. }
@@ -465,7 +482,10 @@ pub(crate) fn target_resource(action: &Action) -> String {
             .clone()
             .unwrap_or_else(|| "current foreground application".into()),
         Action::FetchPublic { url, .. } => url.clone(),
+        Action::ResearchPublic { .. } => crate::public_research::Target::from_action(action)
+            .map_or_else(|_| String::from("public research"), |target| target.routes.join("\n")),
         Action::ReadFile { path, .. }
+        | Action::ReadImageText { path }
         | Action::ListDirectory { path, .. }
         | Action::OpenLocalItem { path, .. }
         | Action::WriteFile { path, .. }
@@ -490,6 +510,8 @@ pub(crate) fn target_resource(action: &Action) -> String {
         Action::OpenBrowserTab { url, .. } => url.clone(),
         Action::OpenApplication { application }
         | Action::OpenUserFolder { application, .. }
+        | Action::InsertDocumentImage { application }
+        | Action::SetEditorLineWrap { application, .. }
         | Action::InspectApplication { application }
         | Action::SetApplicationControl { application, .. }
         | Action::ActivateApplicationControl { application, .. }
@@ -501,6 +523,7 @@ pub(crate) fn target_resource(action: &Action) -> String {
         | Action::SendMessage { application, .. } => application.clone(),
         Action::NavigateUrl { url, .. } => url.clone(),
         Action::InspectBrowserPage {} => "paired browser page".into(),
+        Action::InspectBrowserForm {} | Action::FillBrowserForm { .. } => "paired browser form".into(),
         Action::SearchBrowserPage { .. } => "paired browser search".into(),
         Action::SetBrowserControl { .. }
         | Action::FillBrowserField { .. }

@@ -110,7 +110,7 @@ impl RunContract {
             });
         }
         let (path, effect) = match action {
-            Action::ReadFile { path, .. } | Action::ListDirectory { path, .. } => {
+            Action::ReadFile { path, .. } | Action::ReadImageText { path } | Action::ListDirectory { path, .. } => {
                 (path, Effect::Read)
             }
             Action::WriteFile {
@@ -192,10 +192,14 @@ pub enum PreparedTarget {
     CompanionShare { review: crate::companion_devices::CompanionShareReview },
     AirDropShare { review_digest: String },
     LocalItemOpen { review: Box<crate::local_item_open::Review> },
+    DocumentImage { review: Box<crate::document_image::Review> },
     BrowserDownload { review: Box<crate::browser_download::Review> },
     PdfNavigation { review: Box<crate::pdf_navigation::Review> },
-    ImagePdf { review: Box<crate::image_pdf::Review> },
+    ImagePdf { review: Box<crate::pdf_assembly::Review> },
+    PdfMerge { review: Box<crate::pdf_assembly::Review> },
     PdfTables { review: Box<crate::pdf_tables::Review> },
+    DocumentReview { review: Box<crate::document_review::Review> },
+    EditorWatch { review: Box<crate::editor_watch::Review> },
     FolderOrganization { root: PathBuf },
     SageState {
         key: String,
@@ -225,6 +229,9 @@ pub enum PreparedTarget {
     },
     Network {
         url: String,
+    },
+    PublicResearch {
+        target: crate::public_research::Target,
     },
     User,
 }
@@ -346,7 +353,7 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::Read, Effect::Modify]),
             ),
-            Action::ReadFile { path, .. } | Action::ListDirectory { path, .. } => {
+            Action::ReadFile { path, .. } | Action::ReadImageText { path } | Action::ListDirectory { path, .. } => {
                 (file(path)?, BTreeSet::from([Effect::Read]))
             }
             Action::SearchFiles { root, .. } => {
@@ -646,6 +653,10 @@ impl PreparedAction {
                 PreparedTarget::Network { url: url.clone() },
                 BTreeSet::from([Effect::Read, Effect::ReleaseData]),
             ),
+            Action::ResearchPublic { .. } => (
+                PreparedTarget::PublicResearch { target: crate::public_research::Target::from_action(&proposal.action)? },
+                BTreeSet::from([Effect::Read, Effect::ReleaseData]),
+            ),
             Action::InspectApplication { .. } => (
                 PreparedTarget::Application {
                     identity: crate::application_target::ApplicationTarget::from_proposal(
@@ -654,9 +665,40 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::Read]),
             ),
+            Action::FindApplicationCapabilities { .. } => (
+                PreparedTarget::SageState { key: crate::application_capabilities::RESOURCE.into() },
+                BTreeSet::from([Effect::Read]),
+            ),
+            Action::SaveWorkSession { .. } => (
+                PreparedTarget::SageState { key: crate::workspace_capture::RESOURCE_KEY.into() },
+                BTreeSet::from([Effect::Read, Effect::Create]),
+            ),
+            Action::InspectFileActivity { .. } => (
+                PreparedTarget::SageState { key: crate::file_activity::RESOURCE.into() },
+                BTreeSet::from([Effect::Read]),
+            ),
+            Action::InspectStoredData {} => (
+                PreparedTarget::SageState { key: crate::stored_data::RESOURCE.into() },
+                BTreeSet::from([Effect::Read]),
+            ),
+            Action::DisableSageFeature { feature } => (
+                PreparedTarget::SageState { key: match feature {
+                    crate::sage_preferences::Feature::CloudModels => "models".into(),
+                    crate::sage_preferences::Feature::WakeWordListening => "wake-word".into(),
+                } },
+                BTreeSet::from([Effect::Modify]),
+            ),
             Action::OpenLocalItem { .. } => (
                 PreparedTarget::LocalItemOpen { review: Box::new(crate::local_item_open::Review::from_proposal(proposal)?) },
                 BTreeSet::from([Effect::ControlApplication, Effect::ReleaseData]),
+            ),
+            Action::InsertDocumentImage { .. } => (
+                PreparedTarget::DocumentImage { review: Box::new(crate::document_image::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::Read, Effect::ControlApplication, Effect::Modify, Effect::ReleaseData]),
+            ),
+            Action::SetEditorLineWrap { .. } => (
+                PreparedTarget::Application { identity: crate::editor_line_wrap::Review::from_proposal(proposal)?.target },
+                BTreeSet::from([Effect::ControlApplication, Effect::Modify]),
             ),
             Action::WatchBrowserDownload { .. } => (
                 PreparedTarget::BrowserDownload { review: Box::new(crate::browser_download::Review::from_proposal(proposal)?) },
@@ -667,12 +709,24 @@ impl PreparedAction {
                 BTreeSet::from([Effect::Read, Effect::ControlApplication]),
             ),
             Action::ComposeImagePdf { .. } => (
-                PreparedTarget::ImagePdf { review: Box::new(crate::image_pdf::Review::from_proposal(proposal)?) },
+                PreparedTarget::ImagePdf { review: Box::new(crate::pdf_assembly::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::Read, Effect::Create]),
+            ),
+            Action::MergePdfDocuments { .. } => (
+                PreparedTarget::PdfMerge { review: Box::new(crate::pdf_assembly::Review::from_proposal(proposal)?) },
                 BTreeSet::from([Effect::Read, Effect::Create]),
             ),
             Action::ExportPdfTables { .. } => (
                 PreparedTarget::PdfTables { review: Box::new(crate::pdf_tables::Review::from_proposal(proposal)?) },
                 BTreeSet::from([Effect::Read, Effect::Create]),
+            ),
+            Action::ReviewDocumentCollection { .. } => (
+                PreparedTarget::DocumentReview { review: Box::new(crate::document_review::Review::from_proposal(proposal)?) },
+                BTreeSet::from([Effect::Read, Effect::Create]),
+            ),
+            Action::WatchEditor { .. } => (
+                PreparedTarget::EditorWatch { review: Box::new(crate::editor_watch::Review::from_metadata(&proposal.metadata)?) },
+                BTreeSet::from([Effect::Read]),
             ),
             Action::OpenApplication { .. }
             | Action::CloseApplication { .. }
@@ -757,7 +811,7 @@ impl PreparedAction {
                 },
                 BTreeSet::from([Effect::ControlApplication, Effect::ExternalCommitment]),
             ),
-            Action::InspectBrowserPage {} => {
+            Action::InspectBrowserPage {} | Action::InspectBrowserForm {} => {
                 let document: crate::browser_target::BrowserTarget = serde_json::from_str(
                     proposal.metadata.get("browser_target").ok_or_else(|| {
                         CoreError::CapabilityRejected(
@@ -805,6 +859,7 @@ impl PreparedAction {
             | Action::ActivateBrowserControl { .. }
             | Action::SetBrowserControl { .. }
             | Action::FillBrowserField { .. }
+            | Action::FillBrowserForm { .. }
             | Action::SelectBrowserOption { .. }
             | Action::ScrollBrowserPage { .. } => {
                 let document: crate::browser_target::BrowserTarget = serde_json::from_str(
@@ -823,6 +878,7 @@ impl PreparedAction {
                     Action::SetBrowserControl { .. }
                         | Action::SearchBrowserPage { .. }
                         | Action::FillBrowserField { .. }
+                        | Action::FillBrowserForm { .. }
                         | Action::SelectBrowserOption { .. }
                         | Action::FollowBrowserLink { .. }
                         | Action::ActivateBrowserControl { .. }

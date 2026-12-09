@@ -246,6 +246,149 @@ private actor FocusedReferencePreparation {
         )
     }
 
+    private struct FormulaText: Equatable {
+        let source: ScreenFormula.Source
+        let text: String
+        let location: Int?
+        let length: Int?
+    }
+
+    private struct FocusedView {
+        let window: AXUIElement
+        let focus: AXUIElement
+        let title: String
+        let text: FormulaText?
+
+        func matches(_ other: Self) -> Bool {
+            CFEqual(window, other.window) && CFEqual(focus, other.focus)
+                && title.utf8.elementsEqual(other.title.utf8) && text == other.text
+        }
+    }
+
+    func currentFormula(
+        processID: pid_t, scope: ScreenFormula.Scope, allowOCR: Bool, ocr: ScreenTextOCR, deadline: Date
+    ) async throws -> (ScreenFormula.Evidence, ScreenFormula.Source) {
+        let root = AXUIElementCreateApplication(processID)
+        let first = try focusedView(root, processID: processID, formulaScope: scope, deadline: deadline)
+        if let text = first.text, let evidence = try ScreenFormula.fromText(text.text) {
+            guard first.matches(try focusedView(root, processID: processID, formulaScope: scope, deadline: deadline)) else {
+                throw ScreenFormula.Refusal.changed
+            }
+            return (evidence, text.source)
+        }
+        if scope == .selection { throw ScreenFormula.Refusal.noSelection }
+        if first.text?.source == .selection || !allowOCR { throw ScreenFormula.Refusal.noFormula }
+        guard let recognized = try await ocr.formulaFrame(processID: processID, windowTitle: first.title) else {
+            throw ScreenFormula.Refusal.noFormula
+        }
+        guard first.matches(try focusedView(root, processID: processID, formulaScope: scope, deadline: deadline)),
+              let repeated = try await ocr.formulaFrame(processID: processID, windowTitle: first.title),
+              repeated == recognized,
+              first.matches(try focusedView(root, processID: processID, formulaScope: scope, deadline: deadline)) else {
+            throw ScreenFormula.Refusal.changed
+        }
+        return (recognized, .screenOCR)
+    }
+
+    func currentDiagram(processID: pid_t, ocr: ScreenTextOCR, deadline: Date) async throws -> ScreenDiagram.Snapshot {
+        let root = AXUIElementCreateApplication(processID)
+        let first = try focusedView(root, processID: processID, formulaScope: nil, deadline: deadline)
+        let diagram = try await ocr.diagramFrame(processID: processID, windowTitle: first.title)
+        guard first.matches(try focusedView(root, processID: processID, formulaScope: nil, deadline: deadline)) else {
+            throw ScreenDiagram.Refusal.changed
+        }
+        return diagram
+    }
+
+    private func focusedView(
+        _ root: AXUIElement, processID: pid_t, formulaScope: ScreenFormula.Scope?, deadline: Date
+    ) throws -> FocusedView {
+        try Task.checkCancellation()
+        let remaining = min(0.85, deadline.timeIntervalSinceNow)
+        guard processID > 0, AXIsProcessTrusted(), remaining > 0 else {
+            throw ScreenFormula.Refusal.accessUnavailable
+        }
+        queryDeadline = ContinuousClock.now.advanced(by: .seconds(remaining))
+        defer { queryDeadline = nil }
+        guard let window = element(root, kAXFocusedWindowAttribute), hasOwner(window, processID: processID),
+              string(window, kAXRoleAttribute) == kAXWindowRole,
+              (attribute(window, kAXMinimizedAttribute) as? NSNumber)?.boolValue != true,
+              let focus = element(root, kAXFocusedUIElementAttribute), hasOwner(focus, processID: processID) else {
+            throw ScreenFormula.Refusal.accessUnavailable
+        }
+        guard !secure(focus), !secure(window) else { throw ScreenFormula.Refusal.protected }
+        let focusRole = string(focus, kAXRoleAttribute)
+        guard !focusRole.isEmpty,
+              CFEqual(window, focus) || [kAXWindowAttribute, kAXTopLevelUIElementAttribute]
+                .contains(where: { element(focus, $0).map { CFEqual($0, window) } == true }) else {
+            throw ScreenFormula.Refusal.accessUnavailable
+        }
+        let title = string(window, kAXTitleAttribute)
+        let text = try formulaScope.flatMap { try formulaText(focus, scope: $0) }
+        try Task.checkCancellation()
+        guard Date() < deadline, let current = element(root, kAXFocusedWindowAttribute), CFEqual(window, current),
+              let currentFocus = element(root, kAXFocusedUIElementAttribute), CFEqual(focus, currentFocus),
+              !secure(currentFocus) else { throw ScreenFormula.Refusal.changed }
+        return FocusedView(window: window, focus: focus, title: title, text: text)
+    }
+
+    private func formulaText(_ focus: AXUIElement, scope: ScreenFormula.Scope) throws -> FormulaText? {
+        let selectedRange = formulaRange(focus, kAXSelectedTextRangeAttribute)
+        if let selectedRange, selectedRange.length > ScreenFormula.maximumVisibleUnits {
+            throw ScreenFormula.Refusal.uncertain
+        }
+        if let selected = attribute(focus, kAXSelectedTextAttribute) as? String, !selected.isEmpty {
+            guard selected.utf8.count <= ScreenFormula.maximumSelectionBytes,
+                  selectedRange.map({ $0.length == selected.utf16.count }) ?? true else {
+                throw ScreenFormula.Refusal.uncertain
+            }
+            return FormulaText(source: .selection, text: selected, location: selectedRange?.location,
+                               length: selectedRange?.length)
+        }
+        if selectedRange.map({ $0.length > 0 }) == true { throw ScreenFormula.Refusal.uncertain }
+        guard scope == .current, var visible = formulaRange(focus, kAXVisibleCharacterRangeAttribute),
+              (1...ScreenFormula.maximumVisibleUnits).contains(visible.length),
+              let parameter = AXValueCreate(.cfRange, &visible),
+              let excerpt = formulaParameter(focus, kAXStringForRangeParameterizedAttribute, parameter) as? String,
+              excerpt.utf16.count == visible.length else { return nil }
+        let end = visible.location + visible.length
+        let count = (attribute(focus, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue
+        let startIsComplete = visible.location == 0 || visibleLine(focus, at: visible.location)?.location == visible.location
+        let endIsComplete = count == end || visibleLine(focus, at: end - 1).map({ $0.location + $0.length <= end }) == true
+        let text = ScreenFormula.completeVisibleLines(
+            excerpt, startsAtLineBoundary: startIsComplete, endsAtLineBoundary: endIsComplete
+        )
+        return FormulaText(source: .visibleText, text: text, location: visible.location, length: visible.length)
+    }
+
+    private func formulaRange(_ focus: AXUIElement, _ name: String) -> CFRange? {
+        decodeFormulaRange(attribute(focus, name) as CFTypeRef?)
+    }
+
+    private func visibleLine(_ focus: AXUIElement, at offset: Int) -> CFRange? {
+        guard let line = formulaParameter(focus, kAXLineForIndexParameterizedAttribute, NSNumber(value: offset)) as? NSNumber,
+              line.intValue >= 0,
+              let range = decodeFormulaRange(formulaParameter(focus, kAXRangeForLineParameterizedAttribute, line)),
+              range.location <= offset, offset < range.location + range.length else { return nil }
+        return range
+    }
+
+    private func formulaParameter(_ focus: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+        guard configureQuery(focus) else { return nil }
+        var value: CFTypeRef?
+        return AXUIElementCopyParameterizedAttributeValue(focus, name as CFString, parameter, &value) == .success
+            ? value : nil
+    }
+
+    private func decodeFormulaRange(_ raw: CFTypeRef?) -> CFRange? {
+        guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let value = unsafeDowncast(raw, to: AXValue.self)
+        var range = CFRange()
+        guard AXValueGetType(value) == .cfRange, AXValueGetValue(value, .cfRange, &range),
+              range.location >= 0, range.length >= 0, range.location <= Int.max - range.length else { return nil }
+        return range
+    }
+
     /// Only the item's path or address. No window contents, selected text,
     /// clipboard, screen capture or application action is needed.
     func shareItem(processID: pid_t, finderSelection: Bool) -> NativeShareReference? {
@@ -326,6 +469,53 @@ private actor FocusedReferencePreparation {
             node = parent
         }
         return nil
+    }
+
+    /// Read paths from the focused standard window without reading document contents.
+    func workSessionPaths(processID: pid_t, finder: Bool, deadline: Date) throws -> (paths: [String], omitted: Int) {
+        let remaining = min(1.25, deadline.timeIntervalSinceNow)
+        guard remaining > 0, processID > 0, AXIsProcessTrusted() else {
+            throw SageClientError.protocolError("The active workspace needs Accessibility access.")
+        }
+        try Task.checkCancellation()
+        queryDeadline = ContinuousClock.now.advanced(by: .seconds(remaining))
+        defer { queryDeadline = nil }
+        let root = AXUIElementCreateApplication(processID)
+        let changed = SageClientError.protocolError("The active workspace window could not be verified.")
+        func focusedWindow() throws -> AXUIElement? {
+            guard configureQuery(root) else { throw changed }
+            var raw: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(root, kAXFocusedWindowAttribute as CFString, &raw)
+            if status == .noValue || status == .attributeUnsupported { return nil }
+            guard status == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw changed }
+            let window = unsafeDowncast(raw, to: AXUIElement.self)
+            guard hasOwner(window, processID: processID) else { throw changed }
+            return window
+        }
+        func paths(in window: AXUIElement) throws -> (paths: [String], omitted: Int) {
+            guard string(window, kAXRoleAttribute) == (kAXWindowRole as String),
+                  string(window, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
+                  let minimized = attribute(window, kAXMinimizedAttribute) as? NSNumber,
+                  CFGetTypeID(minimized) == CFBooleanGetTypeID(), !minimized.boolValue else { return ([], 0) }
+            if finder {
+                return (try selectedFinderPaths(root: root, window: window, processID: processID) ?? [], 0)
+            }
+            guard case .file(let path)? = NativeShareReference(attribute(window, kAXDocumentAttribute)) else { return ([], 0) }
+            guard !windowHasUnsavedChanges(window), LocalItemOpening.validPath(path) else { return ([], 1) }
+            return ([path], 0)
+        }
+        guard let window = try focusedWindow() else {
+            guard try focusedWindow() == nil else { throw changed }
+            return ([], 0)
+        }
+        let first = try paths(in: window)
+        guard let secondWindow = try focusedWindow(), CFEqual(window, secondWindow) else { throw changed }
+        let second = try paths(in: secondWindow)
+        try Task.checkCancellation()
+        guard let finalWindow = try focusedWindow(), CFEqual(window, finalWindow),
+              first.paths.map({ Data($0.utf8) }) == second.paths.map({ Data($0.utf8) }),
+              first.omitted == second.omitted else { throw changed }
+        return first
     }
 
     private func selectedFilePaths(_ node: AXUIElement, processID: pid_t) throws -> [String]? {
@@ -1004,10 +1194,13 @@ final class PlatformAdapter {
     private var preparedCloses: [String: PreparedClose] = [:]
     private let applicationPreparation = ApplicationIdentityPreparation()
     private let referencePreparation = FocusedReferencePreparation()
+    private let editorWatch = EditorWatchReader()
     private let discoveryPreparation = InterfaceDiscoveryPreparation()
     private let controlHighlightOverlay = ControlHighlightOverlayController()
     private let textEntryPreparation = NativeTextEntryPreparation()
     private let editingPreparation = NativeEditingPreparation()
+    private let documentImages = NativeDocumentImagePreparation()
+    private let lineWrap = NativeEditorLineWrap()
     private let windowPreparation = NativeWindowPreparation()
     private let pdfNavigation = PDFNavigationController()
     private let controlActivation = NativeControlActivation()
@@ -1037,6 +1230,93 @@ final class PlatformAdapter {
             case "readiness":
                 data = ["accessibility_allowed": AXIsProcessTrusted()]
             case "reference": data = try await reference(payload)
+            case ScreenDiagram.operation:
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      decoded?.isEmpty == true else { throw failure("Invalid current diagram request.") }
+                data = try await currentDiagram(deadline: requestDeadline(request))
+            case ApplicationMenu.operation:
+                guard !request.hasGrant, !request.hasBrowserTarget, decoded?.isEmpty == true,
+                      let app = currentExternalApplication(), !app.isTerminated, !app.isHidden,
+                      app.processIdentifier > 0, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      excludedReference(app) == nil, let bundle = app.bundleURL,
+                      let rawName = app.localizedName, let name = ApplicationMenu.boundedTitle(rawName) else {
+                    throw ApplicationMenu.ReadError.unavailable
+                }
+                let target = if request.hasApplicationTarget { request.applicationTarget }
+                    else { try await applicationPreparation.inspect(bundle) }
+                try await validateControlApplication(app, target: target)
+                let processID = app.processIdentifier
+                let deadline = requestDeadline(request)
+                let scanner = Task.detached(priority: .utility) {
+                    try ApplicationMenu.read(processID: processID, deadline: deadline)
+                }
+                let snapshot = try await withTaskCancellationHandler {
+                    try await scanner.value
+                } onCancel: { scanner.cancel() }
+                let observedAt = Date()
+                try await validateControlApplication(app, target: target)
+                guard !app.isHidden, Date() < deadline else { throw ApplicationMenu.ReadError.changed }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
+                result.effectState = .notDispatched
+                let entries = snapshot.entries.map { entry in
+                    var row: [String: Any] = ["path": entry.path]
+                    if let enabled = entry.enabled { row["enabled"] = enabled }
+                    return row
+                }
+                data = ["application_name": name, "truncated": snapshot.truncated, "entries": entries,
+                        "observed_at_unix_ms": Int64(observedAt.timeIntervalSince1970 * 1_000)]
+            case "read_current_formula":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["scope"], let raw = payload["scope"] as? String,
+                      let scope = ScreenFormula.Scope(rawValue: raw) else {
+                    throw failure("Invalid current formula request.")
+                }
+                data = try await currentFormula(scope, deadline: requestDeadline(request))
+            case "prepare_editor_watch":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      decoded?.isEmpty == true, AXIsProcessTrusted(),
+                      let app = currentExternalApplication(), !app.isTerminated,
+                      app.processIdentifier > 0,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      let bundle = app.bundleURL, let name = app.localizedName,
+                      excludedReference(app) == nil else { throw EditorWatchError.unavailable }
+                let target = try await applicationPreparation.inspect(bundle)
+                try await validateControlApplication(app, target: target)
+                let anchor = try await editorWatch.prepare(
+                    processID: app.processIdentifier, name: name, deadline: requestDeadline(request)
+                )
+                try Task.checkCancellation()
+                guard currentExternalApplication()?.processIdentifier == app.processIdentifier,
+                      Date() < requestDeadline(request), excludedReference(app) == nil else {
+                    throw EditorWatchError.changed
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(app.processIdentifier)
+                data = ["anchor": try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+            case "refresh_editor_watch":
+                guard !request.hasGrant, request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["anchor"] else { throw EditorWatchError.changed }
+                let anchor = try decodeEditorAnchor(payload)
+                guard let app = currentExternalApplication(), app.processIdentifier == anchor.process_id else {
+                    throw EditorWatchError.changed
+                }
+                try await validateControlApplication(app, target: request.applicationTarget)
+                try await editorWatch.refresh(anchor, deadline: requestDeadline(request))
+                try Task.checkCancellation()
+                guard currentExternalApplication()?.processIdentifier == anchor.process_id,
+                      Date() < requestDeadline(request) else { throw EditorWatchError.changed }
+                data = ["bound": true]
+            case "sample_editor_watch", "finish_editor_watch":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["watch_id"], let raw = payload["watch_id"] as? String,
+                      let id = UUID(uuidString: raw) else { throw EditorWatchError.changed }
+                if request.operation == "finish_editor_watch" {
+                    await editorWatch.finish(id)
+                    data = [:]
+                } else {
+                    data = try await sampleEditorWatch(id, deadline: requestDeadline(request)).json
+                }
             case "resolve_pdf_reference":
                 guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
                       decoded?.isEmpty == true else { throw failure("Invalid current PDF request") }
@@ -1047,6 +1327,75 @@ final class PlatformAdapter {
                 data = try await resolveFinderSelection(
                     deadline: Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1000)
                 )
+            case NativeDocumentImagePreparation.prepareOperation:
+                guard !request.hasGrant, request.hasApplicationTarget, !request.hasBrowserTarget,
+                      decoded?.isEmpty == true else { throw DocumentImageError.changed }
+                let target = request.applicationTarget
+                let app = try documentImageApplication(target)
+                let deadline = requestDeadline(request)
+                let anchor = try await documentImages.prepare(target: target, processID: app.processIdentifier, deadline: deadline)
+                try Task.checkCancellation()
+                guard Date() < deadline, try documentImageApplication(target).isEqual(app) else {
+                    throw DocumentImageError.changed
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(app.processIdentifier)
+                data = ["anchor": try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+            case NativeDocumentImagePreparation.recheckOperation, NativeDocumentImagePreparation.observeOperation:
+                let observing = request.operation == NativeDocumentImagePreparation.observeOperation
+                guard !request.hasGrant, request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == (observing ? ["anchor", "review_digest"] : ["anchor"]),
+                      let raw = payload["anchor"] else { throw DocumentImageError.changed }
+                let target = request.applicationTarget
+                let app = try documentImageApplication(target)
+                let deadline = requestDeadline(request)
+                let anchor = try JSONDecoder().decode(NativeDocumentImageAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+                if observing {
+                    guard let digest = payload["review_digest"] as? String,
+                          LocalItemOpening.validDigest(digest) else { throw DocumentImageError.changed }
+                    let proof = try await documentImages.observe(anchor, target: target, processID: app.processIdentifier,
+                                                                reviewDigest: digest, deadline: deadline)
+                    data = ["review_digest": digest, "document_id_sha256": anchor.documentIDSHA256,
+                            "source_sha256": proof.sha256, "image_count": proof.count]
+                } else {
+                    try await documentImages.recheck(anchor, target: target, processID: app.processIdentifier, deadline: deadline)
+                    data = ["bound": true]
+                }
+                try Task.checkCancellation()
+                guard Date() < deadline, try documentImageApplication(target).isEqual(app) else {
+                    throw DocumentImageError.changed
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(app.processIdentifier)
+            case NativeEditorLineWrap.prepareOperation:
+                guard !request.hasGrant, request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["enabled"], let enabled = payload["enabled"] as? NSNumber,
+                      CFGetTypeID(enabled) == CFBooleanGetTypeID() else { throw NativeLineWrapError.changed }
+                let target = request.applicationTarget
+                let app = try await controlApplication(target)
+                let anchor = try await lineWrap.prepare(target: target, processID: app.processIdentifier,
+                                                        enabled: enabled.boolValue, deadline: requestDeadline(request))
+                try await validateControlApplication(app, target: target)
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(app.processIdentifier)
+                data = ["anchor": try JSONSerialization.jsonObject(with: JSONEncoder().encode(anchor))]
+            case NativeEditorLineWrap.recheckOperation, NativeEditorLineWrap.observeOperation:
+                guard !request.hasGrant, request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["anchor"], let raw = payload["anchor"] else { throw NativeLineWrapError.changed }
+                let target = request.applicationTarget
+                let app = try await controlApplication(target)
+                let anchor = try JSONDecoder().decode(NativeLineWrapAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+                let deadline = requestDeadline(request)
+                if request.operation == NativeEditorLineWrap.observeOperation {
+                    let readback = try await lineWrap.observe(anchor, target: target, processID: app.processIdentifier, deadline: deadline)
+                    data = ["readback": try JSONSerialization.jsonObject(with: JSONEncoder().encode(readback))]
+                } else {
+                    try await lineWrap.recheck(anchor, target: target, processID: app.processIdentifier, deadline: deadline)
+                    data = ["bound": true]
+                }
+                try await validateControlApplication(app, target: target)
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(app.processIdentifier)
             case "observe_pdf_navigation":
                 guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget else {
                     throw failure("Invalid PDF view observation request")
@@ -1074,6 +1423,21 @@ final class PlatformAdapter {
                 }
                 data = ["application_id": identifier, "process_id": processID, "content": item.json]
             case "observe": data = try observe(payload)
+            case "read_application_capabilities", "verify_application_capabilities":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      Set(payload.keys) == ["query", "learned"], request.json.utf8.count <= 24 * 1024 else {
+                    throw failure("Invalid installed app capability request")
+                }
+                let lookup = try JSONDecoder().decode(InstalledApplicationCapabilities.Request.self, from: Data(request.json.utf8))
+                let deadline = requestDeadline(request)
+                let scanner = Task.detached(priority: .utility) {
+                    try InstalledApplicationCapabilities.search(lookup, deadline: deadline)
+                }
+                let report = try await withTaskCancellationHandler {
+                    try await scanner.value
+                } onCancel: { scanner.cancel() }
+                try Task.checkCancellation()
+                data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(report)) as? [String: Any] ?? [:]
             case "foreground_application_context":
                 guard payload.isEmpty,
                       let app = currentExternalApplication(), !app.isTerminated,
@@ -1093,6 +1457,29 @@ final class PlatformAdapter {
                 data = ["available":true, "application_name":name, "application_identifier":identifier,
                         "process_id":app.processIdentifier, "foreground_unchanged":true,
                         "observed_at_unix_ms":Int64(Date().timeIntervalSince1970 * 1000)]
+            case "observe_work_session_application":
+                guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget,
+                      decoded?.isEmpty == true, let app = currentExternalApplication(),
+                      !app.isTerminated, !app.isHidden, app.processIdentifier > 0,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      excludedReference(app) == nil, let bundle = app.bundleURL else {
+                    throw failure("An eligible active app is unavailable.")
+                }
+                let target = try await applicationPreparation.inspect(bundle)
+                try await validateControlApplication(app, target: target)
+                let deadline = requestDeadline(request)
+                let processID = app.processIdentifier
+                let focused = try await referencePreparation.workSessionPaths(
+                    processID: processID, finder: target.identifier == "com.apple.finder", deadline: deadline
+                )
+                try Task.checkCancellation()
+                guard Date() < deadline, !app.isTerminated, !app.isHidden, excludedReference(app) == nil,
+                      currentExternalApplication()?.processIdentifier == processID else {
+                    throw failure("The active application changed during workspace capture.")
+                }
+                result.applicationTarget = target
+                result.observedProcessID = UInt32(processID)
+                data = ["paths": focused.paths, "omitted": focused.omitted]
             case "application_identity":
                 let identifier = payload["application"] as? String ?? ""
                 do {
@@ -1106,6 +1493,11 @@ final class PlatformAdapter {
                     // Ambiguous names and signature failures remain failures.
                     data = ["resolution": "not_found"]
                 }
+            case ScreenshotLocation.operation:
+                guard payload.isEmpty, !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget else {
+                    throw ScreenshotLocation.LocationError.invalid
+                }
+                data = ["root": try ScreenshotLocation.directory()]
             case "prepare_local_item":
                 guard !request.hasGrant, !request.hasApplicationTarget, !request.hasBrowserTarget else {
                     throw LocalItemOpenError.invalidReview
@@ -1381,11 +1773,13 @@ final class PlatformAdapter {
                 }
                 let selector = try nativeTextEntrySelector(payload["selector"])
                 let text = payload["text"] as? String ?? ""
+                let selectionEdit = try textEntrySelectionEdit(payload)
                 try requireAccessibility(firstUse: request)
                 let anchor = try await textEntryPreparation.prepare(
                     processID: processID,
                     selector: selector,
-                    text: text
+                    text: text,
+                    selectionEdit: selectionEdit
                 )
                 try await validateControlApplication(app, target: target)
                 guard request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else { throw failure("Native text preparation expired") }
@@ -1403,6 +1797,9 @@ final class PlatformAdapter {
                 let priorData = try JSONSerialization.data(withJSONObject: priorValue)
                 let priorAnchor = try JSONDecoder().decode(NativeTextEntryAnchor.self, from: priorData)
                 try validateTextEntryAnchor(priorAnchor)
+                guard try textEntrySelectionEdit(payload) == (priorAnchor.selectionEdit == true) else {
+                    throw failure("The selected-text edit differs from the reviewed mode")
+                }
                 let selector = try nativeTextEntrySelector(payload["selector"])
                 let text = payload["text"] as? String ?? ""
                 let anchor = try await textEntryPreparation.refresh(
@@ -1592,7 +1989,9 @@ final class PlatformAdapter {
                 }
             default: throw failure("Unknown adapter operation")
             }
-            result.json = String(decoding: try JSONSerialization.data(withJSONObject: data), as: UTF8.self)
+            let encoding: JSONSerialization.WritingOptions = request.operation == ScreenDiagram.operation
+                ? [.withoutEscapingSlashes] : []
+            result.json = String(decoding: try JSONSerialization.data(withJSONObject: data, options: encoding), as: UTF8.self)
             result.success = true
         } catch { result.error = error.localizedDescription }
         if request.operation == "execute" {
@@ -1607,6 +2006,104 @@ final class PlatformAdapter {
         return frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier
             ? previousApplication
             : frontmost
+    }
+
+    private func currentDiagram(deadline: Date) async throws -> [String: Any] {
+        do {
+            guard UserDefaults.standard.bool(forKey: "screenTextObservationEnabled") else {
+                throw ScreenDiagram.Refusal.disabled
+            }
+            guard let app = currentExternalApplication(), !app.isTerminated, !app.isHidden,
+                  app.processIdentifier > 0, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+                throw ScreenDiagram.Refusal.accessUnavailable
+            }
+            guard excludedReference(app) == nil else { throw ScreenDiagram.Refusal.excluded }
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let diagram = try await referencePreparation.currentDiagram(
+                processID: app.processIdentifier, ocr: screenTextOCR, deadline: deadline
+            )
+            try Task.checkCancellation()
+            guard Date() < deadline, !app.isTerminated, !app.isHidden,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground,
+                  currentExternalApplication()?.processIdentifier == app.processIdentifier else {
+                throw ScreenDiagram.Refusal.changed
+            }
+            guard excludedReference(app) == nil else { throw ScreenDiagram.Refusal.excluded }
+            guard UserDefaults.standard.bool(forKey: "screenTextObservationEnabled") else {
+                throw ScreenDiagram.Refusal.disabled
+            }
+            return diagram.json(processID: app.processIdentifier)
+        } catch let reason as ScreenDiagram.Refusal {
+            return reason.json
+        } catch let reason as ScreenFormula.Refusal {
+            switch reason {
+            case .protected: return ScreenDiagram.Refusal.protected.json
+            case .changed: return ScreenDiagram.Refusal.changed.json
+            default: return ScreenDiagram.Refusal.accessUnavailable.json
+            }
+        }
+    }
+
+    private func currentFormula(_ scope: ScreenFormula.Scope, deadline: Date) async throws -> [String: Any] {
+        do {
+            guard let app = currentExternalApplication(), !app.isTerminated, !app.isHidden,
+                  app.processIdentifier > 0, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+                throw ScreenFormula.Refusal.accessUnavailable
+            }
+            guard excludedReference(app) == nil else { throw ScreenFormula.Refusal.excluded }
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let allowOCR = scope == .current && UserDefaults.standard.bool(forKey: "screenTextObservationEnabled")
+            let (evidence, source) = try await referencePreparation.currentFormula(
+                processID: app.processIdentifier, scope: scope, allowOCR: allowOCR, ocr: screenTextOCR,
+                deadline: deadline
+            )
+            try Task.checkCancellation()
+            guard Date() < deadline, !app.isTerminated, !app.isHidden,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground,
+                  currentExternalApplication()?.processIdentifier == app.processIdentifier else {
+                throw ScreenFormula.Refusal.changed
+            }
+            guard excludedReference(app) == nil else { throw ScreenFormula.Refusal.excluded }
+            if source == .screenOCR && !UserDefaults.standard.bool(forKey: "screenTextObservationEnabled") {
+                throw ScreenFormula.Refusal.changed
+            }
+            return evidence.json(source: source, processID: app.processIdentifier)
+        } catch let refusal as ScreenFormula.Refusal {
+            return refusal.json
+        }
+    }
+
+    private func requestDeadline(_ request: Sage_Ipc_V2_AdapterRequest) -> Date {
+        Date(timeIntervalSince1970: Double(request.expiresAtUnixMs) / 1_000)
+    }
+
+    private func decodeEditorAnchor(_ payload: [String: Any]) throws -> EditorWatchAnchor {
+        guard let value = payload["anchor"] else { throw EditorWatchError.changed }
+        return try JSONDecoder().decode(EditorWatchAnchor.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+
+    private func sampleEditorWatch(_ id: UUID, deadline: Date) async throws -> EditorWatchReader.Sample {
+        guard let scope = await editorWatch.scope(for: id) else { return .ended }
+        guard Date() < scope.expiresAt else { await editorWatch.finish(id); return .expired }
+        let processID = scope.anchor.process_id
+        guard let app = NSRunningApplication(processIdentifier: processID), !app.isTerminated,
+              app.bundleIdentifier == scope.application.identifier, excludedReference(app) == nil else {
+            await editorWatch.finish(id)
+            return .ended
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == processID else { return .paused }
+        let target = scope.application
+        try await Task.detached(priority: .utility) {
+            try SignedApplicationIdentity.validateProcess(processID, target: target)
+        }.value
+        try Task.checkCancellation()
+        guard Date() < deadline, !app.isTerminated, excludedReference(app) == nil else { throw EditorWatchError.changed }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == processID else { return .paused }
+        let reading = try await editorWatch.read(id, deadline: deadline)
+        try Task.checkCancellation()
+        guard Date() < deadline, !app.isTerminated, excludedReference(app) == nil else { throw EditorWatchError.changed }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == processID else { return .paused }
+        return reading
     }
 
     private func resolvePDFReference(deadline: Date) async throws -> [String: Any] {
@@ -1951,6 +2448,36 @@ final class PlatformAdapter {
         return app
     }
 
+    private func documentImageApplication(_ target: Sage_Ipc_V2_ApplicationTarget) throws -> NSRunningApplication {
+        let app = try exactRunning(target)
+        guard excludedReference(app) == nil else { throw DocumentImageError.unavailable }
+        return app
+    }
+
+    private func insertDocumentImage(
+        _ request: Sage_Ipc_V2_AdapterRequest, _ payload: [String: Any]
+    ) async throws -> (NSRunningApplication, [String: Any]) {
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let (review, digest, source) = try NativeDocumentImageReview.authorize(request, payload: payload, now: now)
+        let grant = request.grant
+        usedGrants = usedGrants.filter { $0.value > Date() }
+        guard usedGrants[grant.grantID] == nil else { throw DocumentImageError.changed }
+        let expires = Date(timeIntervalSince1970: Double(grant.expiresAtUnixMs) / 1_000)
+        usedGrants[grant.grantID] = expires
+        let target = request.applicationTarget
+        let app = try documentImageApplication(target)
+        let deadline = min(expires, requestDeadline(request))
+        try await documentImages.execute(review, target: target, processID: app.processIdentifier,
+                                         reviewDigest: digest, sourceSHA256: source, deadline: deadline) { [self] in
+            try Task.checkCancellation()
+            guard Date() < deadline, try documentImageApplication(target).isEqual(app) else {
+                throw DocumentImageError.changed
+            }
+            _ = dispatchedExecutionRequests.insert(request.requestID)
+        }
+        return (app, ["review_digest": digest, "source_sha256": source])
+    }
+
     private func prepareLocalItem(_ payload: [String: Any]) async throws -> (Sage_Ipc_V2_ApplicationTarget, [String: Any]) {
         guard AXIsProcessTrusted(), Set(payload.keys) == ["path", "application"],
               let path = payload["path"] as? String,
@@ -2037,15 +2564,17 @@ final class PlatformAdapter {
         let target = request.applicationTarget
         let actionKind = action["type"] as? String ?? ""
         if actionKind == "open_local_item" { return try await openLocalItem(request, payload) }
-        let expectedOperations: Set<String> = actionKind == "inspect_application" ? ["observe"] : ["observe", "control"]
+        if actionKind == NativeDocumentImagePreparation.action { return try await insertDocumentImage(request, payload) }
+        let expectedOperations: Set<String> = ["inspect_application", "watch_editor"].contains(actionKind)
+            ? ["observe"] : ["observe", "control"]
         guard request.hasGrant, request.hasApplicationTarget, grant.policyVersion == 2, grant.domain == "native",
               UUID(uuidString: grant.grantID) != nil, UUID(uuidString: grant.runID) != nil,
               UUID(uuidString: grant.actionID) != nil, UUID(uuidString: grant.workerSession) != nil,
               grant.operations.count == expectedOperations.count, Set(grant.operations) == expectedOperations,
               grant.actionDigest.utf8.count == 64,
               grant.actionDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              ["open_application", "close_application", "open_user_folder", "inspect_application", "set_application_control", "type_text", "activate_application_control", "set_application_toggle", "edit_application", "control_application_window"].contains(actionKind),
-              action["application"] as? String == target.identifier,
+              ["open_application", "close_application", "open_user_folder", "inspect_application", "watch_editor", "set_application_control", "type_text", "activate_application_control", "set_application_toggle", "edit_application", "control_application_window", NativeEditorLineWrap.action].contains(actionKind),
+              actionKind == "watch_editor" || action["application"] as? String == target.identifier,
               target.identifier != Bundle.main.bundleIdentifier,
               case .application(let identifier) = grant.resource, identifier == target.identifier else {
             throw failure("Typed application grant does not match the prepared action")
@@ -2058,6 +2587,25 @@ final class PlatformAdapter {
         try await Task.detached(priority: .userInitiated) { try SignedApplicationIdentity.validate(target) }.value
         guard !Task.isCancelled, expires > Date(), request.expiresAtUnixMs > Int64(Date().timeIntervalSince1970 * 1000) else {
             throw failure("Application grant expired during validation")
+        }
+        if actionKind == "watch_editor" {
+            guard !request.hasBrowserTarget, Set(payload.keys) == ["action", "anchor"],
+                  let seconds = action["seconds"] as? Int else { throw EditorWatchError.changed }
+            let anchor = try decodeEditorAnchor(payload)
+            guard let app = currentExternalApplication(), app.processIdentifier == anchor.process_id else {
+                throw EditorWatchError.changed
+            }
+            try await validateControlApplication(app, target: target)
+            let watch = try await editorWatch.begin(
+                anchor, application: target, seconds: seconds, grantExpiry: expires,
+                deadline: requestDeadline(request)
+            )
+            if Task.isCancelled || currentExternalApplication()?.processIdentifier != anchor.process_id {
+                await editorWatch.finish(watch)
+                throw EditorWatchError.changed
+            }
+            dispatchedExecutionRequests.insert(request.requestID)
+            return (app, ["watch_id": watch.uuidString])
         }
         if actionKind == "close_application" {
             guard let raw = payload["application_close_anchor"] else { throw failure("Missing application quit binding") }
@@ -2107,6 +2655,24 @@ final class PlatformAdapter {
         }
         if actionKind == "type_text" {
             return try await executeApplicationTextEntry(request, payload, action, target, expires)
+        }
+        if actionKind == NativeEditorLineWrap.action {
+            guard !request.hasBrowserTarget, Set(payload.keys) == ["action", "anchor"], let raw = payload["anchor"],
+                  Set(action.keys) == ["type", "application", "enabled"], let enabled = action["enabled"] as? NSNumber,
+                  CFGetTypeID(enabled) == CFBooleanGetTypeID() else { throw NativeLineWrapError.changed }
+            let anchor = try JSONDecoder().decode(NativeLineWrapAnchor.self, from: JSONSerialization.data(withJSONObject: raw))
+            guard anchor.enabled == enabled.boolValue else { throw NativeLineWrapError.changed }
+            let app = try await controlApplication(target)
+            let deadline = min(expires, requestDeadline(request))
+            try await lineWrap.recheck(anchor, target: target, processID: app.processIdentifier, deadline: deadline)
+            try await foregroundPreparedApplication(app, deadline: deadline)
+            try await lineWrap.execute(anchor, target: target, processID: app.processIdentifier, deadline: deadline) { [self] in
+                try Task.checkCancellation()
+                guard Date() < deadline, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+                      try exactRunning(target).isEqual(app), excludedReference(app) == nil else { throw NativeLineWrapError.changed }
+                _ = dispatchedExecutionRequests.insert(request.requestID)
+            }
+            return (app, ["binding_id": anchor.bindingID.uuidString.lowercased()])
         }
         if actionKind == "control_application_window" {
             guard let raw = payload["application_window_anchor"], let value = action["operation"] as? String,
@@ -2495,6 +3061,14 @@ final class PlatformAdapter {
         try NativeTextEntrySelector.decode(value)
     }
 
+    private func textEntrySelectionEdit(_ payload: [String: Any]) throws -> Bool {
+        guard let field = payload["selection_edit"] else { return false }
+        guard let flag = field as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else {
+            throw failure("Invalid selected-text edit mode")
+        }
+        return true
+    }
+
     private func validateTextEntryAnchor(_ anchor: NativeTextEntryAnchor) throws {
         guard UUID(uuidString: anchor.bindingID) != nil,
               anchor.processID > 0,
@@ -2505,6 +3079,12 @@ final class PlatformAdapter {
               !anchor.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               anchor.label.utf8.count <= 256,
               !anchor.label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              anchor.selectionEdit != false,
+              anchor.selectionEdit != true || anchor.selectionLength == 0,
+              anchor.windowTitle.map({ title in
+                  anchor.selectionEdit == true && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && title.utf8.count <= 512 && !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+              }) ?? true,
               anchor.selectionLocation <= 1_048_576,
               anchor.selectionLength <= 1_048_576,
               anchor.expectedSelectionLocation <= 1_052_672 else {

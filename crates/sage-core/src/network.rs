@@ -224,13 +224,12 @@ impl FetchedResource {
 }
 
 pub async fn fetch_public(value: &str, max_bytes: u64) -> CoreResult<FetchedResource> {
-    use sha2::{Digest, Sha256};
     let url = public_url(value)?;
     if !(1..=1_048_576).contains(&max_bytes) {
         return Err(denied("Invalid download budget"));
     }
     let client = safe_http_client(url.as_str()).await?;
-    let mut response = client
+    let response = client
         .get(url.clone())
         .header(
             reqwest::header::ACCEPT,
@@ -240,8 +239,17 @@ pub async fn fetch_public(value: &str, max_bytes: u64) -> CoreResult<FetchedReso
         .send()
         .await
         .map_err(|_| CoreError::ExecutionFailed("Public HTTPS request failed".into()))?;
+    read_public_response(response, &url, max_bytes).await
+}
+
+pub(crate) async fn read_public_response(
+    mut response: reqwest::Response,
+    url: &url::Url,
+    max_bytes: u64,
+) -> CoreResult<FetchedResource> {
+    use sha2::{Digest, Sha256};
     let status = response.status().as_u16();
-    if !response.status().is_success() || response.url() != &url {
+    if !response.status().is_success() || response.url() != url {
         return Err(CoreError::ExecutionFailed(
             "Public request failed or redirected; approve the actual destination separately".into(),
         ));

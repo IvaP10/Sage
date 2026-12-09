@@ -2,6 +2,8 @@ mod auth;
 mod codec;
 pub(crate) mod dispatch;
 mod server;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use server::protocol_v2_tests::{file_activity_command, native_report_command};
 mod writer;
 
 pub use auth::{

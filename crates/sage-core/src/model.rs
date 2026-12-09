@@ -144,6 +144,13 @@ pub struct TurnContext {
     pub destination: Option<String>,
 }
 
+/// An ephemeral, bounded image from a broker-authorized local observation.
+/// Pixels are excluded from serializable planner and tool-result state.
+pub struct LocalImage {
+    pub(crate) shape: sage_inference_protocol::Qwen35RgbShape,
+    pub(crate) pixels: zeroize::Zeroizing<Vec<u8>>,
+}
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn descriptor(&self) -> ProviderDescriptor;
@@ -188,6 +195,13 @@ pub trait ModelProvider: Send + Sync {
         _updates: tokio::sync::mpsc::Sender<String>,
     ) -> CoreResult<ModelTurn> {
         self.next_turn(context).await
+    }
+
+    async fn next_visual_turn(&self, _: TurnContext, image: &LocalImage) -> CoreResult<ModelTurn> {
+        if image.shape.byte_count() != Some(image.pixels.len()) {
+            return Err(CoreError::InvalidAction("Invalid local image geometry.".into()));
+        }
+        Err(CoreError::Model("The selected model cannot interpret local images.".into()))
     }
 
     /// Run the already approved external request. Remote providers must
@@ -283,16 +297,26 @@ fn draft_schema_for_tools(tools: Option<&[ToolDescriptor]>, compact: bool) -> se
     } else {
         dependencies.clone()
     };
-    let mut variants=crate::features::manifests().into_iter().filter(|feature|feature.enabled).map(|feature|serde_json::json!({
-        "type":"object","additionalProperties":false,"required":["kind","payload","depends_on"],
-        "properties":{"kind":{"type":"string","enum":[feature.id]},"payload":feature.input_schema,
-            "depends_on":dependency_node}
-    })).filter(|variant| tools.is_none_or(|tools| tools.iter().any(|tool| Some(tool.name.as_str()) == variant["properties"]["kind"]["enum"][0].as_str()))).collect::<Vec<_>>();
-    if let Some(tools) = tools {
-        variants.extend(tools.iter().filter(|tool| crate::skills::is_skill_tool(&tool.name)).map(|tool| serde_json::json!({
+    let action_variant = |name: &str, input_schema: &serde_json::Value| {
+        serde_json::json!({
             "type":"object","additionalProperties":false,"required":["kind","payload","depends_on"],
-            "properties":{"kind":{"type":"string","enum":[tool.name]},"payload":tool.input_schema,"depends_on":dependency_node}
-        })));
+            "properties":{"kind":{"type":"string","enum":[name]},"payload":input_schema,"depends_on":dependency_node}
+        })
+    };
+    let mut variants = crate::features::manifests()
+        .into_iter()
+        .filter(|feature| feature.enabled)
+        .filter_map(|feature| {
+            let input_schema = match tools {
+                None => &feature.input_schema,
+                Some(tools) => &tools.iter().find(|tool| tool.name == feature.id)?.input_schema,
+            };
+            Some(action_variant(&feature.id, input_schema))
+        })
+        .collect::<Vec<_>>();
+    if let Some(tools) = tools {
+        variants.extend(tools.iter().filter(|tool| crate::skills::is_skill_tool(&tool.name))
+            .map(|tool| action_variant(&tool.name, &tool.input_schema)));
     }
     let actions = if variants.is_empty() {
         serde_json::json!({"type":"array","maxItems":0,"items":{"type":"string"}})
@@ -304,37 +328,44 @@ fn draft_schema_for_tools(tools: Option<&[ToolDescriptor]>, compact: bool) -> se
             "actions":actions}});
     if compact {
         schema["$defs"] = serde_json::json!({"d":dependencies});
-        fn remove_redundant_enum_types(value: &mut serde_json::Value) {
-            match value {
-                serde_json::Value::Object(object) => {
-                    if object.get("type").and_then(serde_json::Value::as_str) == Some("string")
-                        && object
-                            .get("enum")
-                            .and_then(serde_json::Value::as_array)
-                            .is_some_and(|values| {
-                                !values.is_empty()
-                                    && values.iter().all(serde_json::Value::is_string)
-                            })
-                    {
-                        object.remove("type");
-                    }
-                    for value in object.values_mut() {
-                        remove_redundant_enum_types(value);
-                    }
-                }
-                serde_json::Value::Array(values) => {
-                    for value in values {
-                        remove_redundant_enum_types(value);
-                    }
-                }
-                _ => {}
-            }
-        }
-        remove_redundant_enum_types(&mut schema);
+        compact_schema_annotations(&mut schema);
         compact_action_envelopes(&mut schema);
         intern_repeated_schema_nodes(&mut schema);
     }
     schema
+}
+
+fn compact_schema_annotations(schema: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    // The available tool catalog retains descriptions for the planner.
+    object.remove("description");
+    if object.get("type").and_then(Value::as_str) == Some("string")
+        && object.get("enum").and_then(Value::as_array).is_some_and(|values| {
+            !values.is_empty() && values.iter().all(Value::is_string)
+        })
+    {
+        object.remove("type");
+    }
+    if let Some(items) = object.get_mut("items") {
+        compact_schema_annotations(items);
+    }
+    for key in ["properties", "$defs"] {
+        if let Some(children) = object.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                compact_schema_annotations(child);
+            }
+        }
+    }
+    for key in ["anyOf", "allOf"] {
+        if let Some(children) = object.get_mut(key).and_then(Value::as_array_mut) {
+            for child in children {
+                compact_schema_annotations(child);
+            }
+        }
+    }
 }
 
 /// Factor only the identical closed action envelope. Standard JSON Schema
@@ -1696,8 +1727,17 @@ mod tests {
                 serde_json::Value::Object(map) => {
                     let mut map = map
                         .iter()
-                        .filter(|(key, _)| key.as_str() != "$defs")
-                        .map(|(key, value)| (key.clone(), expand(value, root, depth + 1)))
+                        .filter(|(key, value)| {
+                            key.as_str() != "$defs"
+                                && !(key.as_str() == "description" && value.is_string())
+                        })
+                        .map(|(key, value)| {
+                            let expanded = match key.as_str() {
+                                "enum" | "const" | "default" | "examples" => value.clone(),
+                                _ => expand(value, root, depth + 1),
+                            };
+                            (key.clone(), expanded)
+                        })
                         .collect::<serde_json::Map<_, _>>();
                     if map.get("type").and_then(serde_json::Value::as_str) == Some("string")
                         && map

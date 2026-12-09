@@ -81,6 +81,7 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
   ];
   const restoredTabs = [];
   const currentTabs = () => [tab, ...adjacentTabs, ...restoredTabs].filter(item => item.id >= 0);
+  let nextWindowQuery;
   let document = "initial-document", mutations = 0, referenceReads = 0, discoveryReads = 0, textChanges = 0, fieldValue = "", selectedOption = "", selectChanges = 0, linkClicks = 0, activeTabId = 7, nextIdentity, nextReference, nextDiscovery, nextUpdate, createdTabCount = 0, createdAddressOverride, readbackAddressOverride;
   let zoomFactor = initialZoom, defaultZoomFactor = defaultZoom, muted = initialMuted, fullscreen = initialFullscreen;
   let scrollX = initialScrollX, scrollY = initialScrollY;
@@ -146,7 +147,11 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
       async query(options = {}) {
         let matches = currentTabs().filter(item => options.windowId === undefined || item.windowId === options.windowId);
         if (options.active) matches = matches.filter(item => item.id === activeTabId);
-        return matches.map(item => ({ ...item, active: item.id === activeTabId }));
+        const result = matches.map(item => ({ ...item, active: item.id === activeTabId }));
+        if (options.windowId !== undefined) {
+          const barrier = nextWindowQuery; nextWindowQuery = undefined; if (barrier) await barrier();
+        }
+        return result;
       },
       async remove(id) {
         const removed = currentTabs().find(item => item.id === id);
@@ -373,6 +378,9 @@ async function browser({ pair = true, initialZoom = 1, defaultZoom = 1, initialM
     },
     advanceClock(milliseconds) { clockAdvance += milliseconds; },
     holdDownloadQuery() { return barrier(value => { nextDownload = value; }); },
+    holdWindowQuery() { return barrier(value => { nextWindowQuery = value; }); },
+    setSessionTab(id, changes) { Object.assign(currentTabs().find(item => item.id === id), changes); },
+    addSessionTab(item) { adjacentTabs.push(item); },
     invalidateCreatedWindow() { invalidCreatedWindow = true; },
     setReadbackWindow(value) { readbackWindowOverride = value; },
     setCreatedAddress(value) { createdAddressOverride = value; },
@@ -755,9 +763,42 @@ test("Stop and Chrome permission removal settle in-flight download reads without
   }
 });
 
+test("working-session inspection reads only eligible addresses in the explicitly paired window", async () => {
+  const b = await browser();
+  b.setSessionTab(6, { url: "https://example.com/reference?q=one#chapter-two" });
+  b.setSessionTab(8, { url: "chrome://downloads/", title: "Private test title" });
+  b.addSessionTab({ id: 20, windowId: 5, index: 0, url: "https://example.com/other-window" });
+  const snapshot = await b.request("observe_work_session_window", {});
+  assert.equal(snapshot.success, true, snapshot.error);
+  assert.deepEqual(structuredClone(snapshot.data), {
+    window_id: 4, paired_tab_id: 7, document_id: "initial-document", navigation_generation: 1,
+    tabs: [{ id: 6, url: "https://example.com/reference?q=one#chapter-two" },
+      { id: 7, url: "https://example.com/start" }], omitted: 1,
+  });
+  assert.equal(b.referenceReads + b.discoveryReads + b.mutations + b.tabCreateCalls, 0);
+  assert.equal((await b.request("observe_work_session_window", { window_id: 5 })).success, false);
+  b.setSessionTab(7, { incognito: true });
+  assert.equal((await b.request("observe_work_session_window", {})).success, false);
+  const unpaired = await browser({ pair: false });
+  assert.equal((await unpaired.request("observe_work_session_window", {})).success, false);
+});
+
+test("the paired browser working set must stay unchanged during observation", async () => {
+  const b = await browser();
+  const held = b.holdWindowQuery();
+  const snapshot = b.start("observe_work_session_window");
+  await held.ready;
+  b.setSessionTab(6, { url: "https://example.com/changed" });
+  held.release();
+  const result = await snapshot.response;
+  assert.equal(result.success, false);
+  assert.match(result.error, /window changed/);
+  assert.deepEqual(structuredClone(result.data), {});
+});
+
 test("approved new-tab open creates once and verifies the exact Chrome tab without reading an existing page", async () => {
   const b = await browser({ pair: false });
-  const url = "https://www.google.com/search?q=YouTube";
+  const url = "https://www.google.com/search?q=YouTube#results";
   const payload = { action: { type: "open_browser_tab", application: "com.google.Chrome", url },
     capability: browserOpenGrant(url) };
   const opened = await b.request("execute", payload);

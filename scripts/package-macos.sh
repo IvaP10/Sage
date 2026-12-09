@@ -86,7 +86,8 @@ disk_image=${SAGE_MACOS_DMG_PATH:-$output_root/Sage-1.0.1-macos-$architecture-pr
 SAGE_BUILD_ID=$(python3 "$repository_root/scripts/build-provenance.py" --source-id)
 export SAGE_BUILD_ID
 cargo build --profile "$rust_profile" --jobs "$build_jobs" --locked \
-  -p sage-core -p sage-browser-worker -p sage-inference-worker -p sage-document-worker
+  -p sage-core -p sage-browser-worker -p sage-inference-worker -p sage-document-worker \
+  --features sage-core/qwen35-worker-generate,sage-inference-worker/qwen35-model-generate
 swift_package_build -c "$configuration" --product SageMac
 swift_package_build -c "$configuration" --product sage-pdf-ocr-worker
 swift_binary_root=$(swift_package_build -c "$configuration" --show-bin-path)

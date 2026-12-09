@@ -3202,21 +3202,25 @@ impl SageCore {
             resolver,
             files,
             documents,
-            observer: Arc::new(crate::companion_share::ShareObserver {
-                share: companion_share.clone(),
-                inner: Arc::new(crate::memory_control::MemoryObserver {
-                    store: store.clone(),
-                    inner: Arc::new(crate::device_control::DevicePreferencesObserver {
+            observer: Arc::new(crate::sage_preferences::PreferencesObserver {
+                models: model.clone(),
+                bridge: adapters.clone(),
+                inner: Arc::new(crate::companion_share::ShareObserver {
+                    share: companion_share.clone(),
+                    inner: Arc::new(crate::memory_control::MemoryObserver {
                         store: store.clone(),
-                        inner: Arc::new(crate::schedule_control::ScheduleObserver {
+                        inner: Arc::new(crate::device_control::DevicePreferencesObserver {
                             store: store.clone(),
-                            inner: Arc::new(crate::model_control::ModelSettingsObserver {
-                                models: model.clone(),
-                                inner: Arc::new(crate::conversation_control::ConversationObserver {
-                                    store: store.clone(),
-                                    inner: Arc::new(crate::system_audio::AudioObserver {
-                                        audio: audio.clone(),
-                                        inner: Arc::new(PlatformObserver(adapters.clone())),
+                            inner: Arc::new(crate::schedule_control::ScheduleObserver {
+                                store: store.clone(),
+                                inner: Arc::new(crate::model_control::ModelSettingsObserver {
+                                    models: model.clone(),
+                                    inner: Arc::new(crate::conversation_control::ConversationObserver {
+                                        store: store.clone(),
+                                        inner: Arc::new(crate::system_audio::AudioObserver {
+                                            audio: audio.clone(),
+                                            inner: Arc::new(PlatformObserver(adapters.clone())),
+                                        }),
                                     }),
                                 }),
                             }),
@@ -3873,7 +3877,20 @@ impl SageCore {
         &self,
         request: &str,
     ) -> CoreResult<Option<crate::learning::ContextualRoutineSuggestion>> {
-        if !crate::context::should_capture_live_reference(request, false, false) {
+        if let Some(name) = crate::session_restore::starting_setup_name(request) {
+            if self.store.is_locked() || self.interaction_mode() == crate::interaction_mode::InteractionMode::Guide {
+                return Ok(None);
+            }
+            return crate::session_restore::suggest_setup(self.store.clone(), name).await;
+        }
+        if crate::screen_formula::requested(request).is_some()
+            || crate::screen_diagram::requested(request)
+            || crate::application_menu::requested(request).is_some()
+            || crate::document_image::requested(request).is_some()
+            || crate::editor_line_wrap::requested(request).is_some()
+            || crate::device_setup::Request::parse(request).is_some()
+            || !crate::context::should_capture_live_reference(request, false, false)
+        {
             return Ok(None);
         }
         let store = self.store.clone();
@@ -5007,6 +5024,7 @@ impl SageCore {
         task.background = background_expiry.is_some();
         task.organization_schedule_id = organization_schedule_id;
         if let Some((previous, _)) = &continuation {
+            task.local_only |= previous.requires_local_processing();
             task.reviewed_skill_bindings = previous.reviewed_skill_bindings.clone();
             self.store.validate_skill_bindings(&task.reviewed_skill_bindings)?;
             task.continuation_of = Some(previous.id);
@@ -5432,6 +5450,15 @@ impl SageCore {
             .map_err(|_| CoreError::InvalidAction("task no longer accepts this answer".into()))
     }
 
+    pub(crate) async fn file_activity_page(&self, task: Uuid, cursor: Option<String>) -> CoreResult<crate::file_activity::Page> {
+        if self.store.is_locked() { return Err(CoreError::PermissionRequired("Open protected history to view file activity.".into())); }
+        crate::file_activity::report(self.store.clone(), task, cursor).await
+    }
+
+    pub(crate) async fn stored_data_inventory(&self, task: Option<Uuid>) -> CoreResult<crate::stored_data::Inventory> {
+        crate::stored_data::read(self.store.clone(), task).await
+    }
+
     pub async fn undo_last_action(&self, task_id: Uuid, action_id: Uuid) -> CoreResult<()> {
         // Keep Resume/Continue admission outside the entire compensation window.
         let _submission = self.submission_lock.lock().await;
@@ -5823,11 +5850,67 @@ impl SageCore {
     ) -> CoreResult<()> {
         self.wait_until_runnable(task_id).await?;
         let initial = self.get_task(task_id).await?;
+        let local_only = initial.requires_local_processing();
+        if !local_only && !initial.background && !initial.workflow_run && !initial.is_setup_check()
+            && initial.actions.is_empty() && initial.tool_results.is_empty()
+            && crate::session_restore::starting_setup_name(&initial.request).is_some()
+            && let Some(suggestion) = self.contextual_routine_suggestion(&initial.request).await?
+            && let [request] = suggestion.requests.as_slice()
+        {
+            self.update_task(task_id, |task| {
+                if task.status.is_terminal() || self.runtime.is_stopped(task_id) { return Err(CoreError::Cancelled); }
+                task.setup_suggestion = Some(request.clone());
+                task.touch();
+                Ok(())
+            }).await?;
+            return self.finish_answer(task_id, suggestion.detail).await;
+        }
+        if !initial.is_setup_check()
+            && initial.model_connection_check.is_none()
+            && !initial.workflow_run
+            && initial.actions.is_empty()
+            && initial.tool_results.is_empty()
+            && crate::screen_diagram::requested(&initial.request)
+        {
+            return self.explain_current_diagram(&initial).await;
+        }
+        if !initial.is_setup_check()
+            && initial.model_connection_check.is_none()
+            && !initial.workflow_run
+            && initial.actions.is_empty()
+            && initial.tool_results.is_empty()
+            && let Some(menu) = crate::application_menu::requested(&initial.request)
+        {
+            return self.read_application_menu(&initial, menu).await;
+        }
+        if !local_only && !initial.is_setup_check()
+            && initial.model_connection_check.is_none()
+            && !initial.workflow_run
+            && initial.actions.is_empty()
+            && initial.tool_results.is_empty()
+            && let Some(scope) = crate::screen_formula::requested(&initial.request)
+        {
+            return self.explain_current_formula(&initial, scope).await;
+        }
         let conversation_request = crate::conversation_request::Request::for_task(&initial);
         let requested_schedule = crate::schedule_request::for_task(&initial);
         let requested_organization = crate::folder_organization_request::for_task(&initial);
         let requested_table_export = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
             .then(|| crate::pdf_tables_request::for_task(&initial)).flatten();
+        let requested_restore = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
+            .then(|| crate::session_restore::requested(&initial)).flatten();
+        let requested_capture = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
+            .then(|| crate::workspace_capture::requested(&initial)).flatten();
+        let requested_activity = crate::file_activity::requested(&initial);
+        let requested_stored_data = crate::stored_data::requested(&initial);
+        let requested_document_review = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
+            .then(|| crate::document_review::request::for_task(&initial)).flatten();
+        let requested_document_image = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
+            .then(|| crate::document_image::for_task(&initial)).flatten();
+        let device_setup = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
+            .then(|| crate::device_setup::Request::for_task(&initial)).flatten();
+        let requested_line_wrap = (self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide)
+            .then(|| crate::editor_line_wrap::for_task(&initial)).flatten();
         let recent_open = if !initial.workflow_run && !initial.is_setup_check()
             && initial.model_connection_check.is_none()
             && self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide
@@ -5880,26 +5963,41 @@ impl SageCore {
         } else {
             None
         };
-        let share_reference = if self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide
+        let share_reference = if !local_only && self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide
             && let Some(source) = crate::share_reference::requested_source(&initial)
         {
             Some(crate::share_reference::capture(&self.adapters, source).await)
         } else {
             None
         };
+        let first_share = if !local_only && self.interaction_mode() != crate::interaction_mode::InteractionMode::Guide {
+            crate::device_setup::FirstShare::for_task(&initial, &self.store)?
+        } else { None };
+        if first_share.is_some() && let Some(Err(error)) = share_reference.as_ref() {
+            return Err(CoreError::ExecutorUnavailable(error.to_string()));
+        }
         let workflow = initial.workflow_run;
         let standalone_pdf_subject = crate::pdf_navigation_request::RequestedPdf::standalone_subject(&initial.request);
         let reference_requested = document_inputs.is_none() && finder_images.is_none()
+            && requested_document_image.is_none()
+            && requested_line_wrap.is_none()
+            && device_setup.is_none()
+            && first_share.is_none()
             && conversation_request.is_none() && requested_schedule.is_none()
             && requested_organization.is_none() && recent_open.is_none() && requested_table_export.is_none()
+            && requested_restore.is_none()
+            && requested_capture.is_none()
+            && requested_activity.is_none() && requested_stored_data.is_none()
+            && requested_activity.is_none()
             && !standalone_pdf_subject && !initial.is_setup_check()
-            && crate::context::should_capture_live_reference(
+            && (crate::context::should_capture_live_reference(
                 &initial.request,
                 workflow,
                 initial.background,
-            )
+            ) || (local_only && !workflow && !initial.background && crate::local_only::current_document(&initial.request)))
             && self.model.descriptor().id != "unconfigured";
-        let reference_kind = crate::context::live_reference_kind(&initial.request);
+        let reference_kind = if local_only && crate::local_only::current_document(&initial.request) { "file" }
+            else { crate::context::live_reference_kind(&initial.request) };
         let include_page_text =
             reference_requested && crate::context::requests_page_text(&initial.request);
         let mut reference_loaded = initial.reference_captured;
@@ -5994,6 +6092,9 @@ impl SageCore {
                         Ok(()) => {}
                         Err(failure)
                             if !workflow
+                                && !crate::session_restore::includes_member(&task, action_id)
+                                && !task.actions.get(&action_id).is_some_and(|state|
+                                    matches!(state.proposal.action, Action::ResearchPublic { .. }))
                                 && failure.recoverable
                                 && repairs
                                     < contract.max_repairs.min(self.config.maximum_replans) =>
@@ -6043,7 +6144,22 @@ impl SageCore {
                     .await?;
                 self.wait_until_runnable(task_id).await?;
                 let current = self.get_task(task_id).await?;
+                if let Some(document) = crate::local_only::document::Document::from_task(&current, &self.store)? {
+                    if self.summarize_local_document(&current, document).await? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if let Some(research) = crate::public_research::VerifiedResearch::from_task(&current)? {
+                    if self.summarize_public_research(&current, research).await? {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if workflow && current.is_complete() {
+                    if let Some(summary) = crate::sage_preferences::verified_summary(&current) {
+                        return self.finalize_task(task_id, crate::finalization::Finish::Answer(summary)).await.map(|_| ());
+                    }
                     if current.actions.values().any(|state| {
                         state
                             .proposal
@@ -6070,11 +6186,41 @@ impl SageCore {
                 if workflow && !current.ready_actions().is_empty() {
                     continue;
                 }
+                if current.is_complete() && let Some(finish) = crate::session_restore::completion(&current)? {
+                    return self.finalize_task(task_id, finish).await.map(|_| ());
+                }
+                if current.is_complete() && let Some(summary) = crate::workspace_capture::completed(&current)? {
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(summary)).await.map(|_| ());
+                }
+                if current.is_complete() && let Some(summary) = crate::file_activity::completed(&current)? {
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(summary)).await.map(|_| ());
+                }
+                if current.is_complete() && crate::stored_data::completed(&current) {
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(
+                        "Here’s what Sage stores on this Mac.".into(),
+                    )).await.map(|_| ());
+                }
                 if current.is_complete()
-                    && let Some(summary) = crate::image_pdf_request::completion(&current)
+                    && let Some(summary) = crate::pdf_assembly_request::completion(&current)
                 {
                     return self.finalize_task(task_id, crate::finalization::Finish::Answer(summary))
                         .await.map(|_| ());
+                }
+                if current.is_complete() && let Some(summary) = crate::browser_form::completed_form(&current) {
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(summary)).await.map(|_| ());
+                }
+                if current.is_complete() && current.current_actions().count() == 1
+                    && let Some(summary) = crate::document_review::completed(&current) {
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(summary)).await.map(|_| ());
+                }
+                if current.is_complete()
+                    && current.current_actions().all(|(_, state)| matches!(state.proposal.action,
+                        Action::FindApplicationCapabilities { .. } | Action::AskUser { .. }))
+                    && crate::application_capabilities::requests_lookup(&current.request)
+                    && let Some(answer) = crate::application_capabilities::answer(
+                        &current, crate::document_worker_process::pdf_assembly::merge_is_available())?
+                {
+                    return self.finalize_task(task_id, crate::finalization::Finish::Answer(answer)).await.map(|_| ());
                 }
                 let requested_open = (current.actions.len() == 1
                     && (crate::local_item_open::RequestedOpen::parse(&current.request).is_some()
@@ -6083,12 +6229,27 @@ impl SageCore {
                 let requested_pdf_match = current.actions.len() == 1
                     && (standalone_pdf_subject
                         || crate::pdf_navigation_request::RequestedPdf::single_highlight_occurrence(&current.request).is_some());
+                if current.is_complete() && requested_line_wrap.is_some()
+                    && let Some(result) = current.tool_results.iter().find(|result| {
+                        result.tool == crate::editor_line_wrap::TOOL && result.verdict == crate::contracts::Verdict::Confirmed
+                    })
+                {
+                    let finish = if result.output["layout_verified"] == true {
+                        crate::finalization::Finish::Answer(result.summary.clone())
+                    } else {
+                        crate::finalization::Finish::Incomplete(result.summary.clone())
+                    };
+                    return self.finalize_task(task_id, finish).await.map(|_| ());
+                }
                 if current.is_complete()
                     && let Some(selection) = current.tool_results.iter().rev().find(|result| {
                         (matches!(result.tool.as_str(),"select_model_connection"|"create_schedule")
                             || (requested_open && result.tool == "open_local_item")
                             || (requested_pdf_match && result.tool == "show_pdf_match")
-                            || (current.actions.len() == 1 && requested_table_export.is_some() && result.tool == "export_pdf_tables"))
+                            || (current.actions.len() == 1 && requested_table_export.is_some() && result.tool == "export_pdf_tables")
+                            || result.tool == crate::editor_watch::TOOL
+                            || (requested_document_image.is_some() && result.tool == crate::document_image::TOOL)
+                            || result.tool == crate::browser_form::FILL)
                             && result.verdict == crate::contracts::Verdict::Confirmed
                     })
                 {
@@ -6111,15 +6272,42 @@ impl SageCore {
                 }
                 None => None,
             };
+            let device_step = match (&device_setup, &first_share) {
+                (Some(setup), _) => Some(setup.next(&task, &self.store)?),
+                (_, Some(setup)) => Some(setup.next(&task, &self.store)?),
+                _ => None,
+            };
+            let device_action = match device_step {
+                Some(crate::device_setup::Step::Plan(action)) => Some(action),
+                Some(crate::device_setup::Step::Finish(finish)) => {
+                    return self.finalize_task(task_id, finish).await.map(|_| ());
+                }
+                None => None,
+            };
             let download_action = crate::browser_download::next_open(&task, recent_open.as_ref())?;
             let bound_action = conversation_action.as_ref()
                 .map(|action| (action, crate::conversation_request::argument_description(action)))
+                .or_else(|| device_action.as_ref().map(|action| (action, crate::device_setup::description(action))))
                 .or_else(|| requested_schedule.as_ref().filter(|_| task.actions.is_empty())
                     .map(|action| (action, crate::schedule_request::DESCRIPTION)))
                 .or_else(|| requested_organization.as_ref().filter(|_| task.actions.is_empty())
                     .map(|action| (action, crate::folder_organization_request::DESCRIPTION)))
                 .or_else(|| requested_table_export.as_ref().filter(|_| task.actions.is_empty())
                     .map(|action| (action, crate::pdf_tables_request::DESCRIPTION)))
+                .or_else(|| requested_restore.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::session_restore::DESCRIPTION)))
+                .or_else(|| requested_capture.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::workspace_capture::DESCRIPTION)))
+                .or_else(|| requested_activity.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::file_activity::DESCRIPTION)))
+                .or_else(|| requested_stored_data.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::stored_data::DESCRIPTION)))
+                .or_else(|| requested_document_review.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::document_review::request::DESCRIPTION)))
+                .or_else(|| requested_document_image.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::document_image::DESCRIPTION)))
+                .or_else(|| requested_line_wrap.as_ref().filter(|_| task.actions.is_empty())
+                    .map(|action| (action, crate::editor_line_wrap::DESCRIPTION)))
                 .or_else(|| download_action.as_ref().map(|action| {
                     let description = if matches!(action, Action::WatchBrowserDownload { .. }) {
                         "Verify the most recent completed Chrome download in the requested file types."
@@ -6153,14 +6341,16 @@ impl SageCore {
                     } else {
                         let highlight_query =
                             crate::context::screen_guidance_query(&initial.request);
-                        let observed = self
+                        let observed = if task.requires_local_processing() {
+                            self.adapters.local_reference(reference_kind).await
+                        } else { self
                             .adapters
                             .reference(
                                 include_page_text,
                                 reference_kind,
                                 highlight_query.as_deref(),
                             )
-                            .await;
+                            .await };
                         reference_observation = Some(crate::context::bind_live_reference_kind(
                             crate::context::select_live_reference(observed),
                             reference_kind,
@@ -6201,13 +6391,12 @@ impl SageCore {
                         .and_then(serde_json::Value::as_bool)
                         != Some(true)
                 {
-                    let refreshed = crate::context::refresh_live_reference(
-                        &previous,
-                        self.adapters
-                            .reference(include_page_text, reference_kind, None)
-                            .await,
-                        reference_kind,
-                    );
+                    let observed = if task.requires_local_processing() {
+                        self.adapters.local_reference(reference_kind).await
+                    } else {
+                        self.adapters.reference(include_page_text, reference_kind, None).await
+                    };
+                    let refreshed = crate::context::refresh_live_reference(&previous, observed, reference_kind);
                     let target_changed = refreshed
                         .state
                         .get("target_changed")
@@ -6258,6 +6447,23 @@ impl SageCore {
             } else {
                 Vec::new()
             };
+            let offline_read = crate::local_only::bound_read(&task, reference_observation.as_ref());
+            if offline_read.is_none() && task.actions.is_empty()
+                && crate::local_only::document::request(&task).is_some()
+                && crate::local_only::current_document(&task.request)
+                && !task.workflow_run
+            {
+                return Err(CoreError::PermissionRequired("Select a saved local document or include its absolute path in the request.".into()));
+            }
+            let bound_action = bound_action.or_else(|| offline_read.as_ref().map(|action| {
+                (action, "Read the exact local document for this task before answering.")
+            }));
+            let direct_document_read = offline_read.as_ref().filter(|action| {
+                !task.workflow_run
+                    && task.model_connection_check.is_none()
+                    && crate::local_only::document::request(&task).is_some()
+                    && bound_action.is_some_and(|(bound, _)| bound == *action)
+            });
             let mut planning = if task.model_connection_check.is_some() {
                 crate::setup::model_context(&task)?
             } else {
@@ -6278,11 +6484,13 @@ impl SageCore {
                 crate::share_reference::describe_capture(&mut planning, capture, requested_share_recipient.as_ref(), &task);
             }
             let requested_file_metadata = crate::file_metadata_request::describe(&task, &mut planning);
+            let requested_screenshot = crate::screenshot_request::RequestedSearch::describe(&self.adapters, &task, &mut planning).await?;
             let requested_local_open = crate::local_item_open::RequestedOpen::describe(&task, &mut planning);
+            let requested_image_text = crate::document_worker_process::image_text::describe_operand(&task, &mut planning);
             let requested_download = crate::browser_download::describe_selector(&task, &mut planning);
             let requested_download_open = crate::browser_download::describe_followup(&task, &mut planning);
             let requested_pdf = crate::pdf_navigation_request::RequestedPdf::describe(&task, &mut planning);
-            let requested_image_pdf = crate::image_pdf_request::OrderedImages::describe(&task, &mut planning);
+            let requested_pdf_assembly = crate::pdf_assembly_request::OrderedSources::describe(&task, &mut planning);
             if let Some(selection) = &finder_images {
                 selection.describe(&task, &mut planning);
             }
@@ -6295,7 +6503,7 @@ impl SageCore {
             } else if let Some(inputs) = &document_inputs {
                 inputs.describe(&mut planning);
             }
-            let requested_image_pdf_open = crate::image_pdf_request::describe_open(&task, &mut planning);
+            let requested_pdf_assembly_open = crate::pdf_assembly_request::describe_open(&task, &mut planning);
             let literal_application_target_absent = if task.model_connection_check.is_none()
                 && let Some(candidate) = crate::intent::compile(&task.request, &[])
             {
@@ -6311,6 +6519,13 @@ impl SageCore {
             }
             if let Some((action, description)) = bound_action {
                 crate::model_arguments::offer_bound_action(action, &mut planning, description)?;
+                if device_action.as_ref() == Some(action) {
+                    planning.current_state[crate::model_arguments::BOUND_STEP] = json!(match action {
+                        Action::InspectDevicePreferences {} => "prerequisite_read",
+                        Action::AskUser { .. } => "missing_user_input",
+                        _ => "reviewed_effect",
+                    });
+                }
             }
             let pending_model = self.model.pin();
             tokio::pin!(pending_model);
@@ -6328,12 +6543,27 @@ impl SageCore {
                 }
             };
             let destination = model.provider.data_destination()?;
+            crate::local_only::enforce_model(&task, model.provider.as_ref(), destination.as_deref())?;
+            let form_phase = task.model_connection_check.is_none()
+                && crate::browser_form::describe_next_phase(&task, &mut planning);
+            let application_lookup = task.model_connection_check.is_none()
+                && bound_action.is_none()
+                && !form_phase
+                && crate::application_capabilities::describe(&task, &mut planning)?;
+            if task.requires_local_processing() {
+                planning.available_tools.retain(|tool| crate::local_only::permits_tool(&tool.name));
+                planning.trusted_constraints.push(crate::local_only::GUIDANCE.into());
+            }
             let tool_catalog = if task.model_connection_check.is_none() {
                 crate::tool_discovery::apply(&mut planning,task.tool_selection.as_ref(),
-                    task.tool_selection_rounds, requested_download_open.is_none() && requested_image_pdf_open.is_none()
+                    task.tool_selection_rounds, requested_download_open.is_none() && requested_pdf_assembly_open.is_none()
+                        && !requested_image_text.as_ref().is_some_and(|read| read.pending_insertion())
+                        && !requested_screenshot.as_ref().is_some_and(|search| search.needs_prepared_followup())
                         && task.tool_results.len()>task.tool_selection_result_count,
                     model.provider.tool_schema_limit())?
             } else { None };
+            crate::plan_bindings::describe_retained_text(&task, &mut planning);
+            crate::plan_bindings::describe_retained_paths(&task, &mut planning);
             if let Some(feedback)=&task.planner_argument_feedback {
                 feedback.validate()?;
                 planning.untrusted_context.push(crate::model::UntrustedContext {
@@ -6384,11 +6614,43 @@ impl SageCore {
             self.wait_until_runnable(task_id).await?;
             model.ensure_current()?;
             let (updates, mut prefixes) = tokio::sync::mpsc::channel(8);
-            let response = model.provider.next_turn_stream_with_release_payload(
-                context,
-                updates,
-                release_payload,
-            );
+            let response = async {
+                if let Some(action) = direct_document_read {
+                    // The exact operand is already bound. Its read still goes
+                    // through the ordinary review, dispatch and verification.
+                    model.ensure_current()?;
+                    let intent = crate::intent::CompiledIntent {
+                        steps: vec![crate::intent::IntentStep {
+                            action: action.clone(),
+                            dependencies: BTreeSet::new(),
+                        }],
+                    };
+                    return Ok(ModelTurn::Actions(intent.graph(
+                        task_id,
+                        "Read the reviewed local document".into(),
+                    )));
+                }
+                let _permit = if destination.is_none() {
+                    let time_left = (contract.expires_at - Utc::now()).to_std().map_err(|_| {
+                        CoreError::PermissionRequired("The approved run expired.".into())
+                    })?;
+                    let priority = if task.background {
+                        crate::generation_queue::Priority::Background
+                    } else {
+                        crate::generation_queue::Priority::Interactive
+                    };
+                    self.reserve_planning_turn(task_id, &model, priority, tokio::time::Instant::now() + time_left).await?
+                } else {
+                    None
+                };
+                model.ensure_current()?;
+                if destination.is_some() {
+                    crate::local_only::enforce_model(&self.get_task(task_id).await?, model.provider.as_ref(), destination.as_deref())?;
+                }
+                model.provider.next_turn_stream_with_release_payload(
+                    context, updates, release_payload,
+                ).await
+            };
             tokio::pin!(response);
             let turn = loop {
                 let changed = self.control_changed.notified();
@@ -6411,15 +6673,34 @@ impl SageCore {
                     crate::model_arguments::require_bound_action(action, &turn)?;
                 }
                 if let ModelTurn::Actions(graph) = &mut turn {
+                    for node in &mut graph.nodes {
+                        node.proposal.metadata.remove(crate::local_only::document::READ_OPERAND);
+                    }
+                    if let Some(Action::ReadFile { path, .. }) = offline_read.as_ref()
+                        && let [node] = graph.nodes.as_mut_slice()
+                        && offline_read.as_ref() == Some(&node.proposal.action)
+                        && let Some(path) = path.to_str()
+                    {
+                        node.proposal.metadata.insert(crate::local_only::document::READ_OPERAND.into(), path.into());
+                    }
                     if matches!(bound_action, Some((Action::CreateSchedule { .. }, _))) {
                         graph.nodes[0].proposal.metadata.insert(crate::schedule_request::FILE_PLAN_MARKER.into(), "1".into());
+                    }
+                    if let Some(setup) = &first_share {
+                        for node in &mut graph.nodes { setup.bind(&mut node.proposal, &task, &self.store)?; }
                     }
                     crate::share_reference::bind_graph(graph, share_reference.as_ref(), &task, &share_clarifications, requested_share_recipient.as_ref())?;
                     crate::finder_image_pdf::bind_graph(graph, finder_images.as_ref())?;
                     if let Some(filter) = &requested_file_metadata {
                         crate::file_metadata_request::validate_proposals(graph, filter)?;
                     }
+                    if let Some(requested) = &requested_screenshot {
+                        requested.validate_proposals(graph)?;
+                    }
                     if let Some(requested) = &requested_local_open {
+                        requested.validate_proposals(graph)?;
+                    }
+                    if let Some(requested) = &requested_image_text {
                         requested.validate_proposals(graph)?;
                     }
                     if let Some(selector) = &requested_download {
@@ -6431,11 +6712,11 @@ impl SageCore {
                     if let Some(requested) = &requested_pdf {
                         requested.validate_proposals(graph)?;
                     }
-                    if let Some(requested) = &requested_image_pdf {
-                        requested.validate_proposals(graph)?;
+                    if let Some(requested) = &requested_pdf_assembly {
+                        requested.validate_proposals(graph, &task)?;
                     }
-                    if let Some(source) = &requested_image_pdf_open {
-                        crate::image_pdf_request::validate_open(graph, source)?;
+                    if let Some(source) = &requested_pdf_assembly_open {
+                        crate::pdf_assembly_request::validate_open(graph, source)?;
                     }
                 }
                 Ok(turn)
@@ -6462,7 +6743,10 @@ impl SageCore {
             if task.planner_argument_feedback.is_some() {
                 self.update_task(task_id,|task|{task.planner_argument_feedback=None;task.touch();Ok(())}).await?;
             }
-            if tool_catalog.is_some() {
+            if tool_catalog.is_some() || form_phase || application_lookup {
+                if application_lookup && !matches!(&turn, ModelTurn::Actions(graph) if graph.nodes.len() == 1) {
+                    return Err(CoreError::Model("The selected model could not prepare an installed app capability lookup.".into()));
+                }
                 if requires_argument_proposal && matches!(turn,ModelTurn::Answer(_)) {
                     return Err(CoreError::Model("The selected model returned prose instead of an argument proposal or clarification. No action was dispatched.".into()));
                 }
@@ -6592,6 +6876,7 @@ impl SageCore {
                             Err(error) => return Err(error),
                         }
                     }
+                    crate::local_only::enforce_document_evidence(&task)?;
                     if document_inputs.is_some() {
                         return Err(CoreError::VerificationFailed(
                             "The selected documents were not read and verified.".into(),
@@ -6601,12 +6886,24 @@ impl SageCore {
                 }
                 ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) | ModelTurn::ToolSelection(_) => unreachable!("planning metadata turns were handled above"),
                 ModelTurn::Actions(mut graph) => {
+                    if graph.nodes.len() != 1 && graph.nodes.iter().any(|node| matches!(node.proposal.action, Action::InspectFileActivity { .. })) {
+                        return Err(CoreError::InvalidAction("Request a file activity report on its own.".into()));
+                    }
+                    if graph.nodes.len() != 1 && graph.nodes.iter().any(|node| matches!(node.proposal.action, Action::InspectStoredData {})) {
+                        return Err(CoreError::InvalidAction("Request the stored data inventory on its own.".into()));
+                    }
+                    if graph.nodes.iter().any(|node| matches!(node.proposal.action, Action::SaveWorkSession { .. }))
+                        && !matches!(graph.nodes.as_slice(), [node] if requested_capture.as_ref() == Some(&node.proposal.action))
+                    {
+                        return Err(CoreError::PermissionRequired("Specify the project name and current sources for a separate working-session save.".into()));
+                    }
                     if document_evidence.is_some() {
                         return Err(CoreError::Model(
                             "The verified document set is ready for an answer.".into(),
                         ));
                     }
                     crate::document_set::expand(&mut graph, &task, document_inputs.as_ref(), &self.adapters).await?;
+                    crate::session_restore::expand(&mut graph, &task, &self.store, self).await?;
                     crate::folder_organization::validate_admission(&graph, &task)?;
                     let download_open_step = match graph.nodes.as_slice() {
                         [node] if requested_download_open.is_some()
@@ -6620,6 +6917,22 @@ impl SageCore {
                             budget_exhausted: true,
                         }).await?;
                         return Ok(());
+                    }
+                    if let Some((Action::SetEditorLineWrap { application, enabled }, _)) = bound_action {
+                        graph.validate(task_id).map_err(CoreError::InvalidAction)?;
+                        let [node] = graph.nodes.as_mut_slice() else {
+                            return Err(CoreError::InvalidAction("Expected a single editor command.".into()));
+                        };
+                        self.wait_until_runnable(task_id).await?;
+                        self.enforce_interaction_mode(&node.proposal.action)?;
+                        let target = self.prepared_application(application).await?;
+                        let review = crate::editor_line_wrap::prepare(&self.adapters, &mut node.proposal, target, *enabled).await?;
+                        if review.already_satisfied() {
+                            crate::editor_line_wrap::refresh(&self.adapters, &node.proposal).await?;
+                            let finish = crate::finalization::Finish::Answer(review.summary(false, review.has_layout()));
+                            if self.finish_verified_analysis(&task, &model, Ok(finish)).await? { return Ok(()); }
+                            return Err(CoreError::Cancelled);
+                        }
                     }
                     self.update_task(task_id, |task| {
                         for (id, digest) in crate::skills::graph_bindings(&graph)? {
@@ -6662,6 +6975,275 @@ impl SageCore {
                 return Ok(());
             }
             receiver.changed().await.map_err(|_| CoreError::Cancelled)?;
+        }
+    }
+
+    async fn summarize_local_document(
+        &self, task: &Task, document: crate::local_only::document::Document,
+    ) -> CoreResult<bool> {
+        let model = crate::model_configuration::pin_local_reasoning(Some(&self.model), "explain the local document").await?;
+        let remaining = (task.contract.as_ref().ok_or_else(|| CoreError::PermissionRequired(
+            "A current task contract is required to explain this document.".into(),
+        ))?.expires_at - Utc::now()).to_std()
+            .map_err(|_| CoreError::Timeout("The local document request expired.".into()))?;
+        let deadline = tokio::time::Instant::now() + remaining;
+        let finish = document.summarize(task.id, |context| self.verified_analysis_turn(task, &model, deadline, context, None)).await;
+        self.finish_verified_analysis(task, &model, finish).await
+    }
+
+    async fn summarize_public_research(
+        &self,
+        task: &Task,
+        research: crate::public_research::VerifiedResearch,
+    ) -> CoreResult<bool> {
+        let model = crate::model_configuration::pin_local_reasoning(Some(&self.model), "summarize public research").await?;
+        let remaining = (task.contract.as_ref().ok_or_else(|| CoreError::PermissionRequired(
+            "A current task contract is required to summarize research.".into(),
+        ))?.expires_at - Utc::now()).to_std()
+            .map_err(|_| CoreError::Timeout("The public research request expired.".into()))?;
+        let deadline = tokio::time::Instant::now() + remaining.min(std::time::Duration::from_secs(45));
+        let finish = self.verified_analysis_turn(task, &model, deadline, research.context(task.id)?, None).await.and_then(|turn| research.answer(turn));
+        self.finish_verified_analysis(task, &model, finish).await
+    }
+
+    async fn verified_analysis_turn(&self, task: &Task, model: &crate::model_configuration::ModelLease,
+        deadline: tokio::time::Instant, context: TurnContext, image: Option<&crate::model::LocalImage>) -> CoreResult<ModelTurn> {
+        let run = self.runtime.current(task.id)?;
+        let priority = if task.background { crate::generation_queue::Priority::Background } else { crate::generation_queue::Priority::Interactive };
+        let _permit = self.reserve_planning_turn(task.id, model, priority, deadline).await?;
+        model.ensure_current()?;
+        if self.get_task(task.id).await?.intent != task.intent || self.store.task_data_is_retired(task.id)? {
+            return Err(CoreError::Cancelled);
+        }
+        let analysis = async {
+            if let Some(image) = image {
+                model.provider.next_visual_turn(context, image).await
+            } else {
+                model.provider.next_turn(context).await
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = run.cancelled() => Err(CoreError::Cancelled),
+            _ = model.revoked() => Err(crate::model_configuration::model_changed()),
+            turn = tokio::time::timeout_at(deadline, analysis) =>
+                turn.map_err(|_| CoreError::Timeout("The local evidence review exceeded its time limit.".into()))?,
+        }
+    }
+
+    async fn finish_verified_analysis(&self, task: &Task, model: &crate::model_configuration::ModelLease,
+        finish: CoreResult<crate::finalization::Finish>) -> CoreResult<bool> {
+        self.wait_until_runnable(task.id).await?;
+        let _submission = self.submission_lock.lock().await;
+        model.ensure_current()?;
+        if self.get_task(task.id).await?.intent != task.intent || self.store.task_data_is_retired(task.id)? {
+            return Ok(false);
+        }
+        self.finalize_task(task.id, finish?).await.map(|_| true)
+    }
+
+    async fn read_application_menu(
+        &self,
+        task: &Task,
+        request: crate::application_menu::Request<'_>,
+    ) -> CoreResult<()> {
+        let fresh_request = || CoreError::PermissionRequired(
+            "Submit a fresh foreground request to inspect the application's menus.".into(),
+        );
+        if task.background || task.recovery_attempt || task.reference_captured {
+            return Err(fresh_request());
+        }
+        task.contract.as_ref().ok_or_else(fresh_request)?.validate(task.id)?;
+        let run = self.runtime.current(task.id)?;
+        let session = self.adapters.session_id("native").await.ok_or_else(|| {
+            CoreError::ExecutorUnavailable("Sage's native connection is offline.".into())
+        })?;
+        let target = if let Some(name) = request.application {
+            Some(tokio::select! {
+                biased;
+                _ = run.cancelled() => return Err(CoreError::Cancelled),
+                target = self.prepared_application(name) => target?,
+            })
+        } else {
+            None
+        };
+        self.wait_until_runnable(task.id).await?;
+        self.update_task(task.id, |current| {
+            if !current.status.is_active() || self.runtime.is_stopped(task.id) {
+                return Err(CoreError::Cancelled);
+            }
+            if current.reference_captured || current.intent != task.intent {
+                return Err(fresh_request());
+            }
+            current.reference_captured = true;
+            current.touch();
+            Ok(())
+        }).await?;
+        let payload = target.as_ref().map_or_else(|| json!({}), |target| {
+            json!({"application_target":target})
+        });
+        let reply = tokio::select! {
+            biased;
+            _ = run.cancelled() => return Err(CoreError::Cancelled),
+            reply = self.adapters.request_in_session("native", &session, crate::application_menu::READ, payload) => reply?,
+        };
+        self.wait_until_runnable(task.id).await?;
+        let _submission = self.submission_lock.lock().await;
+        if self.get_task(task.id).await?.intent != task.intent
+            || self.store.task_data_is_retired(task.id)?
+            || self.adapters.session_id("native").await.as_deref() != Some(&session)
+        {
+            return Err(CoreError::Cancelled);
+        }
+        let answer = crate::application_menu::answer(
+            &request, target.as_ref(), reply, Utc::now().timestamp_millis(),
+        )?;
+        self.finalize_task(task.id, crate::finalization::Finish::Answer(answer)).await.map(|_| ())
+    }
+
+    async fn explain_current_diagram(&self, task: &Task) -> CoreResult<()> {
+        if task.background || task.recovery_attempt || task.reference_captured {
+            return Err(CoreError::PermissionRequired(
+                "Submit a fresh foreground request to explain the current diagram.".into(),
+            ));
+        }
+        let contract = task.contract.as_ref().ok_or_else(|| {
+            CoreError::PermissionRequired("Submit a new request for the current diagram.".into())
+        })?;
+        contract.validate(task.id)?;
+        let run = self.runtime.current(task.id)?;
+        let model = tokio::select! {
+            biased;
+            _ = run.cancelled() => return Err(CoreError::Cancelled),
+            model = crate::model_configuration::pin_local_reasoning(Some(&self.model), "explain the diagram") => model?,
+        };
+        if !model.provider.descriptor().roles.contains(&crate::model::ModelRole::Vision) {
+            return Err(CoreError::Model("Select a signed local model with a vision projector to explain this diagram.".into()));
+        }
+        self.wait_until_runnable(task.id).await?;
+        self.update_task(task.id, |current| {
+            if !current.status.is_active() || self.runtime.is_stopped(task.id) {
+                return Err(CoreError::Cancelled);
+            }
+            if current.reference_captured || current.intent != task.intent {
+                return Err(CoreError::PermissionRequired("Submit a fresh request for the current diagram.".into()));
+            }
+            current.reference_captured = true;
+            current.touch();
+            Ok(())
+        }).await?;
+        let reply = tokio::select! {
+            biased;
+            _ = run.cancelled() => return Err(CoreError::Cancelled),
+            _ = model.revoked() => return Err(crate::model_configuration::model_changed()),
+            ready = self.adapters.request("native", crate::screen_diagram::READ, json!({})) => ready?,
+        };
+        let observation = crate::screen_diagram::Observation::from_reply(reply, Utc::now().timestamp_millis())?;
+        let remaining = (contract.expires_at - Utc::now()).to_std().map_err(|_| {
+            CoreError::Timeout("The diagram request expired.".into())
+        })?;
+        let deadline = tokio::time::Instant::now() + remaining.min(Duration::from_secs(120));
+        let turn = self.verified_analysis_turn(
+            task, &model, deadline, observation.context(task.id, &task.request)?, Some(&observation.image),
+        ).await;
+        let finish = turn.and_then(|turn| observation.answer(turn));
+        if self.finish_verified_analysis(task, &model, finish).await? {
+            Ok(())
+        } else {
+            Err(CoreError::Cancelled)
+        }
+    }
+
+    async fn explain_current_formula(
+        &self,
+        task: &Task,
+        scope: crate::screen_formula::Scope,
+    ) -> CoreResult<()> {
+        use crate::screen_formula::{Observation, READ};
+        if task.background || task.recovery_attempt || task.reference_captured {
+            return Err(CoreError::PermissionRequired(
+                "Submit a fresh foreground request to explain the current formula.".into(),
+            ));
+        }
+        let contract = task.contract.as_ref().ok_or_else(|| {
+            CoreError::PermissionRequired("Submit a new foreground request for the formula.".into())
+        })?;
+        contract.validate(task.id)?;
+        let run = self.runtime.current(task.id)?;
+        let model = tokio::select! {
+            biased;
+            _ = run.cancelled() => return Err(CoreError::Cancelled),
+            model = crate::model_configuration::pin_local_reasoning(Some(&self.model), "explain the current formula") => model?,
+        };
+        self.wait_until_runnable(task.id).await?;
+        self.update_task(task.id, |current| {
+            if !current.status.is_active() || self.runtime.is_stopped(task.id) {
+                return Err(CoreError::Cancelled);
+            }
+            if current.reference_captured {
+                return Err(CoreError::PermissionRequired("Submit a fresh request for the current formula.".into()));
+            }
+            current.reference_captured = true;
+            current.touch();
+            Ok(())
+        }).await?;
+        let reply = tokio::select! {
+            biased;
+            _ = run.cancelled() => return Err(CoreError::Cancelled),
+            _ = model.revoked() => return Err(crate::model_configuration::model_changed()),
+            observed = self.adapters.request("native", READ, scope.payload()) => observed?,
+        };
+        self.wait_until_runnable(task.id).await?;
+        let observation = Observation::read(scope, reply, Utc::now().timestamp_millis())?;
+        let duration = (contract.expires_at - Utc::now())
+            .to_std()
+            .map_err(|_| CoreError::Timeout("The formula request expired.".into()))?
+            .min(std::time::Duration::from_secs(35));
+        let deadline = tokio::time::Instant::now() + duration;
+        let permit = self.reserve_planning_turn(
+            task.id, &model, crate::generation_queue::Priority::Interactive, deadline,
+        ).await?;
+        model.ensure_current()?;
+        let context = observation.context(task.id, &task.request)?;
+        let turn = tokio::select! {
+            biased;
+            _ = run.cancelled() => return Err(CoreError::Cancelled),
+            _ = model.revoked() => return Err(crate::model_configuration::model_changed()),
+            turn = tokio::time::timeout_at(deadline, model.provider.next_turn(context)) => {
+                turn.map_err(|_| CoreError::Timeout("The formula explanation exceeded its time limit.".into()))??
+            }
+        };
+        drop(permit);
+        self.wait_until_runnable(task.id).await?;
+        model.ensure_current()?;
+        let answer = observation.answer(turn)?;
+        self.finalize_task(task.id, crate::finalization::Finish::Answer(answer))
+            .await
+            .map(|_| ())
+    }
+
+    async fn reserve_planning_turn<'a>(
+        &self,
+        task_id: Uuid,
+        model: &'a crate::model_configuration::ModelLease,
+        priority: crate::generation_queue::Priority,
+        deadline: tokio::time::Instant,
+    ) -> CoreResult<Option<crate::generation_queue::GenerationPermit<'a>>> {
+        let run = self.runtime.current(task_id)?;
+        loop {
+            tokio::time::timeout_at(deadline, run.resumed()).await.map_err(|_| {
+                CoreError::Timeout("The approved run expired while waiting for the model.".into())
+            })??;
+            let permit = tokio::select! {
+                biased;
+                _ = run.cancelled() => return Err(CoreError::Cancelled),
+                _ = run.held() => continue,
+                permit = model.reserve_generation(priority, deadline) => permit?,
+            };
+            // Pausing a queued run must leave the slot available to another run.
+            if !run.is_held() {
+                return Ok(permit);
+            }
         }
     }
 
@@ -6716,7 +7298,7 @@ impl SageCore {
     async fn finish_answer(&self, task_id: Uuid, answer: String) -> CoreResult<()> {
         self.wait_until_runnable(task_id).await?;
         let task = self.get_task(task_id).await?;
-        if let Some(explanation) = crate::image_pdf_request::unfulfilled(&task) {
+        if let Some(explanation) = crate::pdf_assembly_request::unfulfilled(&task) {
             return self.finalize_task(
                 task_id,
                 crate::finalization::Finish::Incomplete(explanation.into()),
@@ -6988,7 +7570,10 @@ impl SageCore {
 
     async fn execute_action(&self, task_id: Uuid, action_id: Uuid) -> Result<(), StepFailure> {
         let _prepared = self.files.preparation_guard(action_id);
-        let result = self.execute_action_inner(task_id, action_id).await;
+        let result = match self.get_task(task_id).await {
+            Ok(task) => crate::local_only::files::scope(task.requires_local_processing(), self.execute_action_inner(task, action_id)).await,
+            Err(error) => Err(error),
+        };
         if let Err(error) = &result {
             let is_stream_action = self.procedure_dispatch_wave_for_action(action_id).is_some();
             self.abort_procedure_dispatch_wave(action_id, error).await;
@@ -7013,7 +7598,14 @@ impl SageCore {
             return Ok(());
         }
         let no_automatic_retry = task.actions.get(&action_id).is_some_and(|state| {
-            crate::airdrop::prepared(&state.proposal) || matches!(state.proposal.action, Action::OpenLocalItem { .. } | Action::WatchBrowserDownload { .. } | Action::ShowPdfMatch { .. } | Action::ComposeImagePdf { .. })
+            crate::airdrop::prepared(&state.proposal) || matches!(state.proposal.action, Action::OpenLocalItem { .. } | Action::InsertDocumentImage { .. } | Action::WatchBrowserDownload { .. } | Action::WatchEditor { .. } | Action::ShowPdfMatch { .. } | Action::ComposeImagePdf { .. } | Action::MergePdfDocuments { .. } | Action::FillBrowserForm { .. })
+                || matches!(state.proposal.action, Action::FindApplicationCapabilities { .. })
+                || matches!(state.proposal.action, Action::SetEditorLineWrap { .. })
+                || matches!(state.proposal.action, Action::ReviewDocumentCollection { .. })
+                || matches!(state.proposal.action, Action::SaveWorkSession { .. })
+                || matches!(state.proposal.action, Action::InspectFileActivity { .. })
+                || matches!(state.proposal.action, Action::InspectStoredData {})
+                || matches!(state.proposal.action, Action::DisableSageFeature { .. })
                 || crate::folder_organization::is_member(&state.proposal)
                 || matches!(state.proposal.action, Action::OrganizeFolder { .. })
                 || (matches!(state.proposal.action, Action::OpenConversation { .. })
@@ -7071,13 +7663,9 @@ impl SageCore {
         })
     }
 
-    async fn execute_action_inner(&self, task_id: Uuid, action_id: Uuid) -> CoreResult<()> {
-        if self
-            .get_task(task_id)
-            .await?
-            .model_connection_check
-            .is_some()
-        {
+    async fn execute_action_inner(&self, initial: Task, action_id: Uuid) -> CoreResult<()> {
+        let task_id = initial.id;
+        if initial.model_connection_check.is_some() {
             return Err(CoreError::PolicyDenied(
                 "Model connection checks cannot execute tools".into(),
             ));
@@ -7095,6 +7683,7 @@ impl SageCore {
             .ok_or_else(|| CoreError::InvalidAction("action disappeared".into()))?
             .proposal
             .clone();
+        crate::local_only::enforce_action(&task, &raw.action)?;
         self.validate_routine_binding(&task)?;
         let raw = if crate::plan_bindings::has_input(&raw) {
             let store = self.store.clone();
@@ -7129,7 +7718,7 @@ impl SageCore {
             // dispatch; never retry an action or switch executors.
             if !self
                 .adapters
-                .supports_feature("browser", "browser_tab_opening_v2")
+                .supports_feature("browser", crate::browser_launch::FEATURE)
                 .await
             {
                 self.update_action(task_id, action_id, |state| {
@@ -7148,8 +7737,35 @@ impl SageCore {
         }
         let availability = self.current_availability().await;
         self.compiler.compile(proposal.clone(), &availability)?;
+        if matches!(proposal.action, Action::FindApplicationCapabilities { .. }) {
+            let session = self.adapters.session_id("native").await.ok_or_else(crate::application_capabilities::unavailable)?;
+            crate::application_capabilities::prepare(&mut proposal, session, &task.request)?;
+        }
         if matches!(proposal.action, Action::ComposeImagePdf { .. }) {
             crate::finder_image_pdf::prepare(&self.adapters, &self.resolver, &mut proposal).await?;
+        } else if matches!(proposal.action, Action::MergePdfDocuments { .. }) {
+            crate::pdf_assembly::prepare(&self.resolver, &mut proposal).await?;
+        }
+        if crate::browser_form::is_form(&proposal.action)
+            && (task.background || task.workflow_run || task.recovery_attempt || task.continuation_of.is_some())
+        {
+            return Err(CoreError::PermissionRequired("Use a fresh request to review the current paired form.".into()));
+        }
+        if task.current_actions().any(|(_, state)| matches!(state.proposal.action, Action::InspectBrowserForm {}))
+            && matches!(proposal.action, Action::FillBrowserField { .. } | Action::SelectBrowserOption { .. } | Action::ActivateBrowserControl { .. })
+        {
+            return Err(CoreError::PermissionRequired("Continue the reviewed form with its blank-field entry tool.".into()));
+        }
+        if matches!(proposal.action, Action::WatchEditor { .. }) {
+            if task.background || task.workflow_run || task.recovery_attempt
+                || task.continuation_of.is_some() || task.current_actions().count() != 1
+                || !task.tool_results.is_empty()
+            {
+                return Err(CoreError::PermissionRequired(
+                    "Start a fresh request to review the current editor.".into(),
+                ));
+            }
+            crate::editor_watch::prepare(&self.adapters, &mut proposal).await?;
         }
         if matches!(proposal.action, Action::ExportPdfTables { .. }) {
             if matches!(proposal.action, Action::ExportPdfTables { source: None, .. })
@@ -7162,6 +7778,31 @@ impl SageCore {
                 ));
             }
             crate::pdf_tables::prepare(&self.adapters, &self.resolver, &mut proposal).await?;
+        }
+        if matches!(proposal.action, Action::ReviewDocumentCollection { .. }) {
+            crate::document_review::prepare(&self.adapters, &self.resolver, &task, &mut proposal).await?;
+        }
+        if let Action::InsertDocumentImage { application } = &proposal.action {
+            if task.background || task.workflow_run || task.recovery_attempt || task.continuation_of.is_some()
+                || task.actions.len() != 1
+                || crate::document_image::requested(&task.request) != Some(application.as_str())
+            {
+                return Err(CoreError::PermissionRequired("Submit a fresh request naming the Finder image and the open document's application.".into()));
+            }
+            self.wait_until_runnable(task_id).await?;
+            let target = self.prepared_application(application).await?;
+            crate::document_image::prepare(&self.adapters, &self.resolver, &mut proposal, target).await?;
+        }
+        if let Action::SetEditorLineWrap { enabled, .. } = &proposal.action {
+            let reviewed = crate::editor_line_wrap::Review::from_proposal(&proposal)?;
+            let requested = crate::editor_line_wrap::requested(&task.request);
+            let Some((name, desired)) = requested.filter(|_| !task.background && !task.workflow_run
+                && !task.recovery_attempt && task.continuation_of.is_none() && task.actions.len() == 1) else {
+                return Err(CoreError::PermissionRequired("Submit a fresh request naming the editor and its desired line-wrapping state.".into()));
+            };
+            if desired != *enabled || reviewed.already_satisfied() || self.prepared_application(name).await? != reviewed.target {
+                return Err(CoreError::VerificationFailed("The request and reviewed editor no longer match.".into()));
+            }
         }
         if matches!(proposal.action, Action::ShowPdfMatch { .. }) {
             if matches!(proposal.action, Action::ShowPdfMatch { path: None, .. })
@@ -7179,15 +7820,14 @@ impl SageCore {
             self.wait_until_runnable(task_id).await?;
             crate::local_item_open::bind(&self.adapters, &mut proposal).await?;
             crate::directory_relocation::refresh(&self.store, &self.resolver, &task, &proposal).await?;
-            if let Some((source, _)) = crate::image_pdf_request::verified_source(&task) {
+            if let Some((source, _)) = crate::pdf_assembly_request::verified_source(&task) {
                 let review = crate::local_item_open::Review::from_proposal(&proposal)?;
-                if review.path == source.path
-                    && (review.stamp.regular_file_bytes() != Some(source.bytes)
-                        || review.stamp.stamp_digest()? != source.stamp_sha256)
-                {
-                    return Err(CoreError::VerificationFailed(
-                        "The PDF changed after its page order was verified".into(),
-                    ));
+                if review.path == source.path {
+                    source.check_stamp(&review.stamp)?;
+                    if !proposal.metadata.contains_key(crate::plan_bindings::PATH_RECIPE_KEY)
+                        && source.source_page_counts.is_some() {
+                        crate::execution::io::bounded_read(move |cancelled| source.verify_current(cancelled)).await?;
+                    }
                 }
             }
             if !proposal.metadata.contains_key(crate::plan_bindings::PATH_RECIPE_KEY)
@@ -7227,6 +7867,7 @@ impl SageCore {
             let contract = task.contract.as_ref()
                 .ok_or_else(|| CoreError::PermissionRequired("Missing task scope".into()))?;
             self.companion_share.prepare(&mut proposal, contract, &task).await?;
+            crate::device_setup::check_share_directory(&proposal, &self.store)?;
         }
         if matches!(proposal.action,Action::OpenConversation { .. }) {
             crate::conversation_request::require_current_search(&self.store, &task, &proposal)?;
@@ -7251,6 +7892,8 @@ impl SageCore {
                 &proposal.action,
                 Action::SetBrowserControl { .. }
                     | Action::InspectBrowserPage {}
+                    | Action::InspectBrowserForm {}
+                    | Action::FillBrowserForm { .. }
                     | Action::SearchBrowserPage { .. }
                     | Action::FindBrowserText { .. }
                     | Action::FillBrowserField { .. }
@@ -7265,6 +7908,9 @@ impl SageCore {
             proposal
                 .metadata
                 .insert("browser_target".into(), serde_json::to_string(&target)?);
+            if crate::browser_form::is_form(&proposal.action) {
+                crate::browser_form::prepare(&self.store, &self.adapters, &task, &mut proposal).await?;
+            }
             if let Action::SearchBrowserPage { selector, query } = &proposal.action {
                 let resolved = self
                     .adapters
@@ -7438,7 +8084,7 @@ impl SageCore {
             })?;
             if !self
                 .adapters
-                .supports_feature("browser", "browser_tab_opening_v2")
+                .supports_feature("browser", crate::browser_launch::FEATURE)
                 .await
             {
                 return Err(CoreError::ExecutorUnavailable(
@@ -7529,12 +8175,30 @@ impl SageCore {
             self.prepare_application_interaction(&mut proposal, None)
                 .await?;
         }
-        if !matches!(proposal.action, Action::SearchFiles { .. } | Action::MoveFile { .. })
+        if matches!(proposal.action, Action::SaveWorkSession { .. }) {
+            crate::workspace_capture::bind(&self.adapters, &task, &mut proposal).await?;
+        }
+        if matches!(proposal.action, Action::InspectFileActivity { .. }) {
+            crate::file_activity::bind(&task, &mut proposal)?;
+        }
+        if matches!(proposal.action, Action::InspectStoredData {}) {
+            crate::stored_data::bind(&task, &proposal)?;
+        }
+        if matches!(proposal.action, Action::ResearchPublic { .. }) {
+            crate::public_research::authorize(&task, &proposal.action)?;
+            crate::public_research::check_connection(&proposal.action)?;
+            crate::model_configuration::pin_local_reasoning(Some(&self.model), "summarize public research").await?;
+        }
+        if matches!(proposal.action, Action::DisableSageFeature { .. }) {
+            crate::sage_preferences::prepare(&task, &mut proposal, &self.model, &self.adapters).await?;
+        }
+        if !matches!(proposal.action, Action::SearchFiles { .. } | Action::MoveFile { .. } | Action::ReadImageText { .. })
             && crate::document_set::member(&proposal)?.is_none()
         {
             crate::verification::bind_required_outcome(&mut proposal)?;
         }
         self.files.prepare(&mut proposal).await?;
+        crate::session_restore::verify_prepared(&self.store, &proposal).await?;
         let organization_member = crate::folder_organization::authorize_member(&self.store, &task, &proposal).await?;
         let scheduled_organization = matches!(proposal.action, Action::OrganizeFolder { .. })
             && crate::folder_organization::scheduled_authority(&self.store, &task, &proposal)?;
@@ -7564,7 +8228,12 @@ impl SageCore {
         // The signed target, bounded destination, one-use grant and independent
         // readback below remain mandatory. Partial voice input is not scope.
         let scoped = ((crate::policy::routine_opening(&proposal.action)
-            || crate::device_control::is_read(&proposal.action))
+            || crate::device_control::is_read(&proposal.action)
+            || crate::file_activity::explicitly_scoped(&proposal)
+            || matches!(proposal.action, Action::InspectStoredData {})
+            || matches!(proposal.action, Action::DisableSageFeature { .. })
+            || (matches!(proposal.action, Action::FindApplicationCapabilities { .. })
+                && crate::application_capabilities::requests_lookup(&task.request)))
             && !proposal.metadata.contains_key("streamed_prefix"))
             || task
                 .contract
@@ -7587,7 +8256,8 @@ impl SageCore {
                 explanation,
                 digest,
             } => {
-                if !approved && crate::policy::requires_explicit_user_approval(&proposal.action, scoped, risk) {
+                if !approved && (crate::policy::requires_explicit_user_approval(&proposal.action, scoped, risk)
+                    || crate::session_restore::historical_tab(&proposal)) {
                     let explanation = format!("{explanation}\n\n{}", prepared.preview);
                     self.await_approval(&proposal, risk, explanation, digest)
                         .await?;
@@ -7710,6 +8380,10 @@ impl SageCore {
             if !matches!(refreshed.action, Action::NavigateUrl { .. }) {
                 refreshed.target_resource = current.origin;
             }
+            if crate::browser_form::is_form(&refreshed.action) {
+                let current_task = self.get_task(task_id).await?;
+                crate::browser_form::refresh(&self.store, &self.adapters, &current_task, &refreshed).await?;
+            }
         } else if matches!(refreshed.action, Action::CreateSchedule { .. }) {
             refreshed = crate::schedule_control::prepare_async(self.resolver.clone(), refreshed, task.created_at).await?;
         } else if matches!(refreshed.action, Action::OrganizeFolder { .. }) {
@@ -7724,6 +8398,7 @@ impl SageCore {
             refreshed = crate::device_control::prepare(self.store.clone(), self.peer_identity.clone(), refreshed).await?;
         } else if refreshed.action.sharing_request().is_some() {
             self.companion_share.refresh(&refreshed).await?;
+            crate::device_setup::check_share_directory(&refreshed, &self.store)?;
         } else if matches!(refreshed.action,Action::OpenConversation { .. }) {
             crate::conversation_navigation::refresh(&self.store,&self.adapters,&refreshed).await?;
             let current = self.get_task(task_id).await?;
@@ -7731,17 +8406,27 @@ impl SageCore {
         } else if matches!(refreshed.action, Action::OpenLocalItem { .. }) {
             crate::local_item_open::refresh(&self.adapters, &refreshed).await?;
             crate::directory_relocation::refresh(&self.store, &self.resolver, &task, &refreshed).await?;
+        } else if matches!(refreshed.action, Action::InsertDocumentImage { .. }) {
+            crate::document_image::refresh(&self.adapters, &refreshed).await?;
+        } else if matches!(refreshed.action, Action::SetEditorLineWrap { .. }) {
+            crate::editor_line_wrap::refresh(&self.adapters, &refreshed).await?;
         } else if matches!(refreshed.action, Action::ShowPdfMatch { .. }) {
             refreshed.target_resource = proposal.target_resource.clone();
             crate::pdf_navigation::refresh(&self.adapters, &self.resolver, &refreshed).await?;
-        } else if matches!(refreshed.action, Action::ComposeImagePdf { .. }) {
-            crate::image_pdf::refresh(&self.resolver, &refreshed).await?;
+        } else if crate::pdf_assembly::supports(&refreshed.action) {
+            crate::pdf_assembly::refresh(&self.resolver, &refreshed).await?;
         } else if matches!(refreshed.action, Action::ExportPdfTables { .. }) {
             crate::pdf_tables::refresh(&self.adapters, &self.resolver, &refreshed).await?;
+        } else if matches!(refreshed.action, Action::ReviewDocumentCollection { .. }) {
+            crate::document_review::refresh(&self.adapters, &refreshed).await?;
+        } else if matches!(refreshed.action, Action::WatchEditor { .. }) {
+            crate::editor_watch::refresh(&self.adapters, &mut refreshed).await?;
         } else if crate::conversation_control::is_control(&refreshed.action) {
             self.store.prepare_conversation_control(&mut refreshed)?;
         } else if matches!(refreshed.action, Action::ChangeSetting { .. }) {
             self.audio.refresh(&proposal).await?;
+        } else if matches!(refreshed.action, Action::DisableSageFeature { .. }) {
+            crate::sage_preferences::recheck(&refreshed, &self.model, &self.adapters).await?;
         } else if matches!(refreshed.action, Action::SetApplicationControl { .. }) {
             self.prepare_application_control(&mut refreshed, Some(&proposal))
                 .await?;
@@ -7774,6 +8459,7 @@ impl SageCore {
             let current = self.get_task(task_id).await?;
             crate::folder_organization::scheduled_authority(&self.store, &current, &refreshed)?;
         }
+        crate::local_only::enforce_action(&self.get_task(task_id).await?, &refreshed.action)?;
         self.enforce_interaction_mode(&refreshed.action)?;
         let availability = self.current_availability().await;
         let compiled = self.compiler.compile(proposal.clone(), &availability)?;
@@ -7815,6 +8501,12 @@ impl SageCore {
                 return Err(crate::download_rename::changed());
             }
             Some(session)
+        } else if matches!(proposal.action, Action::DisableSageFeature { .. })
+            && let Some(session) = crate::sage_preferences::target_binding(&proposal)? {
+            if self.adapters.session_id("native").await.as_ref() != Some(&session) {
+                return Err(CoreError::ApprovalRejected("The native settings session changed.".into()));
+            }
+            Some(session)
         } else {
             self.adapters.session_id(domain).await
         };
@@ -7823,17 +8515,21 @@ impl SageCore {
         } else {
             grant
         };
-        let pdf_passage = if matches!(proposal.action, Action::ShowPdfMatch { semantic: true, .. }) {
+        let pdf_navigation = if matches!(proposal.action, Action::ShowPdfMatch { .. })
+            && crate::pdf_navigation::needs_preparation(&proposal)?
+        {
             if stream_endpoints.is_some() {
-                return Err(CoreError::InvalidAction("PDF passage search does not use procedure streams.".into()));
+                return Err(CoreError::InvalidAction(
+                    "PDF navigation does not use procedure streams.".into(),
+                ));
             }
             // A local search can end without a highlight. Keep the journal in
-            // preparation until the broker has a passage ready for the viewer.
+            // preparation until the broker has a match ready for the viewer.
             let run = self.runtime.current(task_id)?;
             Some(tokio::select! {
                 biased;
                 _ = run.cancelled() => return Err(CoreError::Cancelled),
-                prepared = self.broker.prepare_pdf_passage(&compiled, &implementation, &grant, &self.model) => prepared?,
+                prepared = self.broker.prepare_pdf_navigation(&compiled, &implementation, &grant, &self.model) => prepared?,
             })
         } else {
             None
@@ -7844,8 +8540,16 @@ impl SageCore {
             .update_working_memory(&self.get_task(task_id).await?)?;
         self.checkpoint_audit().await?;
         let execution = async {
-            if let Some(passage) = pdf_passage {
-                passage.execute(&self.adapters, &compiled).await
+            if let Some(navigation) = pdf_navigation {
+                navigation.execute(&self.adapters, &compiled).await
+            } else if matches!(proposal.action, Action::WatchEditor { .. }) {
+                if stream_endpoints.is_some() {
+                    return Err(CoreError::InvalidAction("Editor watches do not use procedure streams.".into()));
+                }
+                let run = self.runtime.current(task_id)?;
+                self.broker.watch_editor(&compiled, &implementation, &grant, crate::editor_watch::WatchRuntime {
+                    adapters: &self.adapters, model: &self.model, events: &self.events, run: &run,
+                }).await
             } else {
                 self.broker.execute_with_streams(&compiled, &implementation, &grant, stream_endpoints).await
             }
@@ -9862,19 +10566,19 @@ impl SageCore {
         } else {
             "prepare_application_text_entry"
         };
+        let selection_edit = crate::plan_bindings::verified_insertion(proposal);
+        let mut payload = json!({
+            "application_target": target,
+            "selector": selector,
+            "text": text,
+            "prior_anchor": prior_anchor,
+        });
+        if selection_edit {
+            payload["selection_edit"] = json!(true);
+        }
         let response = self
             .adapters
-            .request_in_session(
-                "native",
-                &session,
-                operation,
-                json!({
-                    "application_target": target,
-                    "selector": selector,
-                    "text": text,
-                    "prior_anchor": prior_anchor,
-                }),
-            )
+            .request_in_session("native", &session, operation, payload)
             .await?;
         if self.adapters.session_id("native").await.as_deref() != Some(&session) {
             return Err(CoreError::ExecutorUnavailable(
@@ -9905,6 +10609,7 @@ impl SageCore {
         if observed_target != target
             || observed_target.code_digest != target.code_digest
             || anchor.process_id != observed_process_id
+            || anchor.selection_edit != selection_edit
             || anchor.expected_selection_location
                 != anchor.selection_location + text.encode_utf16().count() as u64
             || selector.as_ref().is_some_and(|selector| {
@@ -11858,9 +12563,19 @@ impl SageCore {
             && permission;
         availability.local_item_opening = permission
             && self.adapters.supports_feature("native", crate::local_item_open::FEATURE).await;
+        availability.open_document_image = permission
+            && self.adapters.supports_feature("native", crate::document_image::FEATURE).await
+            && self.adapters.supports_feature("native", crate::finder_selection::FEATURE).await;
+        availability.editor_line_wrap = permission
+            && self.adapters.supports_feature("native", crate::editor_line_wrap::FEATURE).await;
         availability.pdf_navigation = self.adapters.supports_feature("native", crate::pdf_navigation::FEATURE).await;
-        availability.image_pdf = crate::document_worker_process::image_pdf::is_available();
+        availability.image_pdf = crate::document_worker_process::pdf_assembly::is_available();
+        availability.image_text = crate::document_worker_process::image_text::is_available();
+        availability.pdf_merge = crate::document_worker_process::pdf_assembly::merge_is_available();
         availability.pdf_tables = crate::document_worker_process::pdf_tables::is_available();
+        availability.editor_watch = permission
+            && self.adapters.supports_feature("native", crate::editor_watch::FEATURE).await;
+        availability.browser_form_continuation = self.adapters.supports_feature("browser", crate::browser_form::FEATURE).await;
         availability.native_activation = self
             .adapters
             .supports_feature("native", "application_activation_v1")
@@ -11882,6 +12597,7 @@ impl SageCore {
                 .adapters
                 .supports_feature("native", "application_inspection_v1")
                 .await;
+        availability.application_capabilities = self.adapters.supports_feature("native", crate::application_capabilities::FEATURE).await;
         availability.conversation_navigation = self.adapters.supports_feature("native",crate::conversation_navigation::FEATURE).await;
         availability.browser_dom = self.adapters.available("browser").await;
         availability
@@ -11891,6 +12607,9 @@ impl SageCore {
         let availability = self.current_availability().await;
         let close_available = availability.accessibility
             && self.adapters.supports_feature("native", "application_close_v1").await;
+        let workspace_capture_available = availability.accessibility
+            && (self.adapters.supports_feature("native", crate::workspace_capture::NATIVE_FEATURE).await
+                || self.adapters.supports_feature("browser", crate::workspace_capture::BROWSER_FEATURE).await);
         let interaction_mode = self.interaction_mode();
         default_tools()
             .into_iter()
@@ -11901,15 +12620,24 @@ impl SageCore {
             .filter(|tool| match tool.executor.as_str() {
                 "browser" if tool.name == "open_browser_tab" => availability.browser_tab_opening,
                 "browser" if tool.name == "watch_browser_download" => availability.browser_download_watch,
+                "browser" if matches!(tool.name.as_str(), crate::browser_form::INSPECT | crate::browser_form::FILL) =>
+                    availability.browser_dom && availability.browser_form_continuation,
                 "browser" => availability.browser_dom,
                 "native" if tool.name == "open_conversation" => availability.conversation_navigation,
-                "native" if tool.name == "open_application" => availability.accessibility,
+                "native" if matches!(tool.name.as_str(), "open_application" | crate::session_restore::TOOL) => availability.accessibility,
+                "native" if tool.name == crate::workspace_capture::TOOL => workspace_capture_available,
                 "native" if tool.name == "open_local_item" => availability.local_item_opening,
+                "native" if tool.name == crate::document_image::TOOL => availability.open_document_image,
+                "native" if tool.name == crate::editor_line_wrap::TOOL => availability.editor_line_wrap,
                 "native" if tool.name == "show_pdf_match" => availability.pdf_navigation,
                 "native" if tool.name == "compose_image_pdf" => availability.image_pdf,
+                "native" if tool.name == "read_image_text" => availability.image_text,
+                "native" if tool.name == crate::pdf_assembly::MERGE_TOOL => availability.pdf_merge,
                 "native" if tool.name == "export_pdf_tables" => availability.pdf_tables,
+                "native" if tool.name == crate::editor_watch::TOOL => availability.editor_watch,
                 "native" if tool.name == "close_application" => close_available,
                 "native" if tool.name == "inspect_application" => availability.native_inspection,
+                "native" if tool.name == crate::application_capabilities::TOOL => availability.application_capabilities,
                 "native" if tool.name == "set_application_control" => {
                     availability.accessibility && availability.learned_application_control
                 }
@@ -11945,7 +12673,7 @@ impl SageCore {
         }
     }
 
-    fn enforce_interaction_mode(&self, action: &Action) -> CoreResult<()> {
+    pub(crate) fn enforce_interaction_mode(&self, action: &Action) -> CoreResult<()> {
         let mode = self.interaction_mode();
         if mode.permits_action(action) {
             return Ok(());
@@ -12090,22 +12818,30 @@ impl SageCore {
 
     async fn prepare_recovery(&self, task_id: Uuid) -> CoreResult<()> {
         let task = self.get_task(task_id).await?;
+        crate::local_only::files::scope(task.requires_local_processing(), self.reobserve_task_files(task)).await
+    }
+
+    async fn reobserve_task_files(&self, task: Task) -> CoreResult<()> {
+        let task_id = task.id;
+        for (_, state) in task.current_actions() {
+            crate::local_only::enforce_action(&task, &state.proposal.action)?;
+        }
         let availability = self.current_availability().await;
         for state in task.actions.values() {
             if state.status == ActionStatus::Succeeded
-                && matches!(state.proposal.action, Action::ComposeImagePdf { .. })
+                && crate::pdf_assembly::supports(&state.proposal.action)
             {
                 let result = task.tool_results.iter().find(|result| {
                     task.action_is_current(state.proposal.id)
                         && result.action_id == state.proposal.id
-                        && result.tool == "compose_image_pdf"
+                        && result.tool == state.proposal.action.kind()
                         && result.verdict == crate::contracts::Verdict::Confirmed
                         && result.label.scope_id == task.id
                 }).ok_or_else(|| CoreError::VerificationFailed(
                     "The earlier PDF creation has no current verified file result.".into(),
                 ))?;
-                let produced = crate::image_pdf::VerifiedImagePdf::from_verified(&state.proposal, &result.output)?;
-                crate::execution::io::bounded_read(move |_| produced.fresh_stamp()).await?;
+                let produced = crate::pdf_assembly::VerifiedPdf::from_verified(&state.proposal, &result.output)?;
+                crate::execution::io::bounded_read(move |cancelled| produced.verify_current(cancelled)).await?;
                 continue;
             }
             if state.status == ActionStatus::Succeeded
@@ -19343,6 +20079,8 @@ mod tests {
                 selection_location: 0,
                 selection_length: 0,
                 expected_selection_location: 5,
+                selection_edit: false,
+                window_title: None,
             };
             let executions = Arc::new(AtomicUsize::new(0));
             let observations = Arc::new(AtomicUsize::new(0));
@@ -20706,6 +21444,7 @@ mod tests {
         let filter = FileSearchFilter {
             extensions: vec!["txt".into()],
             timestamp: Some(window),
+            ..FileSearchFilter::default()
         };
         let expected_filter = filter.clone();
         let real = provider.is_some();

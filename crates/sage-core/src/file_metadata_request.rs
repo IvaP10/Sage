@@ -71,6 +71,7 @@ fn stated_filter(request: &str) -> Option<FileSearchFilter> {
     Some(FileSearchFilter {
         extensions: vec![extension.into()],
         timestamp: Some(timestamp),
+        ..FileSearchFilter::default()
     })
 }
 

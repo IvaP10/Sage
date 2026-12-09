@@ -472,6 +472,8 @@ fn is_observation_command(command: &wire::UiCommand) -> bool {
             if matches!(world_model.operation.as_str(), "discover_upnp_media_renderers" | "observe_upnp_transport" | "observe_upnp_protocol_info" | "check_setup_accessibility" | "check_setup_browser")
     ) || matches!(
         command.command.as_ref(),
+        Some(wire::ui_command::Command::ReadFileActivity(_)) |
+        Some(wire::ui_command::Command::ReadStoredData(_)) |
         Some(wire::ui_command::Command::PeerCommand(wire::PeerCommand {
             command: Some(wire::peer_command::Command::Discover(_)),
         }))

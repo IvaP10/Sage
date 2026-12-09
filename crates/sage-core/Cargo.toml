@@ -39,7 +39,8 @@ hmac.workspace = true
 prost.workspace = true
 reqwest.workspace = true
 regex.workspace = true
-rustix = { workspace = true, features = ["process"] }
+scraper.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 rusqlite.workspace = true
 sage-protocol = { path = "../sage-protocol" }
 sage-inference-protocol = { path = "../sage-inference-protocol" }
@@ -68,6 +69,9 @@ notify.workspace = true
 
 cap-std.workspace = true
 cap-fs-ext.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sage-local-files = { path = "../sage-local-files" }
 
 [dev-dependencies]
 ed25519-dalek.workspace = true

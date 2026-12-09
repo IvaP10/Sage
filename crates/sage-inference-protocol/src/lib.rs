@@ -34,6 +34,8 @@ pub const MAX_QWEN35_PROMPT_CHUNK_BYTES: usize = 512;
 pub const MAX_QWEN35_GENERATION_PREVIEW_CHUNK_BYTES: usize = 512;
 pub const MAX_QWEN35_GENERATION_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_QWEN35_GENERATION_TOKENS: u16 = 2_048;
+pub const MAX_QWEN35_VISUAL_SIDE: u16 = 512;
+pub const QWEN35_RECORD_SCHEMA_SEPARATOR: &str = "\n\nClosed evidence schema:\n";
 pub const QWEN35_INDEPENDENT_READ_TOOL_KINDS: &[&str] =
     &["read_file", "list_directory", "fetch_public"];
 
@@ -67,6 +69,29 @@ pub enum Qwen35PromptField {
     Schema,
     SystemMessage,
     UserMessage,
+    ImageRgbBase64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen35RgbShape {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Qwen35RgbShape {
+    pub fn byte_count(self) -> Option<usize> {
+        if !(1..=MAX_QWEN35_VISUAL_SIDE).contains(&self.width)
+            || !(1..=MAX_QWEN35_VISUAL_SIDE).contains(&self.height)
+        {
+            return None;
+        }
+        Some(usize::from(self.width) * usize::from(self.height) * 3)
+    }
+
+    pub fn base64_bytes(self) -> Option<usize> {
+        self.byte_count().map(|bytes| bytes / 3 * 4)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +128,7 @@ pub enum WorkerRequest {
         challenge: String,
         sequence: u64,
         manifest_json: String,
-        artifact_slots: [u8; QWEN35_PACKAGE_ARTIFACT_COUNT],
+        artifact_slots: Vec<u8>,
     },
     LoadQwen35Candidate {
         protocol_version: u16,
@@ -119,6 +144,8 @@ pub enum WorkerRequest {
         schema_bytes: u32,
         system_message_bytes: u32,
         user_message_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visual_image: Option<Qwen35RgbShape>,
         payload_sha256: String,
     },
     AppendQwen35PromptChunk {
@@ -322,6 +349,23 @@ pub fn qwen35_generation_payload_sha256(schema: &[u8], system: &[u8], user: &[u8
     encode_sha256(&digest)
 }
 
+pub fn qwen35_visual_payload_sha256(
+    schema: &[u8],
+    system: &[u8],
+    user: &[u8],
+    shape: Qwen35RgbShape,
+    rgb_base64: &[u8],
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"sage-qwen35-visual-prompt-v1\0");
+    digest.update(qwen35_generation_payload_sha256(schema, system, user));
+    digest.update(shape.width.to_be_bytes());
+    digest.update(shape.height.to_be_bytes());
+    digest.update((rgb_base64.len() as u64).to_be_bytes());
+    digest.update(rgb_base64);
+    encode_sha256(&digest.finalize())
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     encode_sha256(&digest)
@@ -514,7 +558,7 @@ mod tests {
             challenge: challenge.clone(),
             sequence: 4,
             manifest_json: "{\"schema_version\":2}".into(),
-            artifact_slots: [0, 1, 2, 3, 4, 5],
+            artifact_slots: vec![0, 1, 2, 3, 4, 5],
         };
         let package_frame = serde_json::to_vec(&package_request).unwrap();
         assert!(package_frame.len() <= MAX_FRAME_BYTES);
@@ -541,6 +585,7 @@ mod tests {
             schema_bytes: 1024,
             system_message_bytes: 2048,
             user_message_bytes: 4096,
+            visual_image: None,
             payload_sha256: "12".repeat(32),
         };
         let generation_frame = serde_json::to_vec(&generation_request).unwrap();
@@ -698,5 +743,19 @@ mod tests {
         assert!(valid_sha256_hex(&base));
         assert_ne!(base, qwen35_generation_payload_sha256(b"ab", b"c", b"d"));
         assert_ne!(base, qwen35_generation_payload_sha256(b"a", b"bc", b"e"));
+    }
+
+    #[test]
+    fn visual_prompt_digest_binds_rgb_and_its_dimensions() {
+        let shape = Qwen35RgbShape { width: 2, height: 1 };
+        let flipped = Qwen35RgbShape { width: 1, height: 2 };
+        assert_eq!(shape.byte_count(), Some(6));
+        assert_eq!(shape.base64_bytes(), Some(8));
+        let hash = |shape, image: &[u8]| qwen35_visual_payload_sha256(b"s", b"m", b"u", shape, image);
+        let original = hash(shape, b"AQIDBAUG");
+        assert_ne!(original, hash(flipped, b"AQIDBAUG"));
+        assert_ne!(original, hash(shape, b"FgIDBAUG"));
+        assert_ne!(original, qwen35_generation_payload_sha256(b"s", b"m", b"u"));
+        assert_eq!(Qwen35RgbShape { width: 513, height: 1 }.byte_count(), None);
     }
 }

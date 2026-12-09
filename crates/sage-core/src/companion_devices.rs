@@ -102,7 +102,7 @@ pub struct DeviceDirectory {
 fn invalid(message: &str) -> CoreError {
     CoreError::InvalidAction(message.into())
 }
-fn label(value: &str) -> bool {
+pub(crate) fn valid_device_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value.trim() == value
@@ -124,13 +124,13 @@ pub fn parse_peer_id(value: &str) -> CoreResult<sage_peer::PeerId> {
 
 impl DeviceProfileInput {
     pub fn validate(&self) -> CoreResult<()> {
-        if self.id.is_some_and(|id| id.is_nil()) || !label(&self.name) {
+        if self.id.is_some_and(|id| id.is_nil()) || !valid_device_label(&self.name) {
             return Err(invalid(
                 "Device name must be 1–128 characters without control characters",
             ));
         }
         match &self.route {
-            ShareRoute::Airdrop { recipient_hint } if label(recipient_hint) => Ok(()),
+            ShareRoute::Airdrop { recipient_hint } if valid_device_label(recipient_hint) => Ok(()),
             ShareRoute::Companion { peer_id } => parse_peer_id(peer_id).map(|_| ()),
             _ => Err(invalid(
                 "Enter the exact AirDrop display name for this device",
@@ -292,6 +292,10 @@ fn read(db: &rusqlite::Connection) -> CoreResult<DeviceDirectory> {
     };
     directory.validate()?;
     Ok(directory)
+}
+
+pub(crate) fn inventory_count(db: &rusqlite::Connection) -> CoreResult<u64> {
+    Ok(read(db)?.devices.len() as u64)
 }
 
 impl LocalStore {

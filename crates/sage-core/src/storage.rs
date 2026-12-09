@@ -200,6 +200,7 @@ impl LocalStore {
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS tasks_continuation_parent ON tasks(json_extract(task_json,'$.continuation_of'));
+                CREATE INDEX IF NOT EXISTS actions_kind_status_updated ON actions(kind,status,updated_at DESC,id);
                 CREATE TABLE IF NOT EXISTS events (
                     id TEXT PRIMARY KEY,
                     task_id TEXT,
@@ -2641,6 +2642,7 @@ fn event_kind_name(event: &CoreEvent) -> &'static str {
         CoreEventKind::SandboxTerminated { .. } => "sandbox_terminated",
         CoreEventKind::TaskStatusChanged { .. } => "task_status_changed",
         CoreEventKind::ReferenceContext { .. } => "reference_context",
+        CoreEventKind::EditorGuidance { .. } => "editor_guidance",
         CoreEventKind::TaskCompleted { .. } => "task_completed",
         CoreEventKind::UndoChanged { .. } => "undo_changed",
         CoreEventKind::Error { .. } => "error",
@@ -3828,6 +3830,9 @@ pub(crate) fn write_task(connection: &rusqlite::Transaction<'_>, task: &Task) ->
 }
 
 pub(crate) fn write_event(connection: &Connection, event: &CoreEvent) -> CoreResult<()> {
+    if matches!(&event.kind, crate::events::CoreEventKind::EditorGuidance { .. }) {
+        return Ok(());
+    }
     connection.execute(
         "INSERT INTO events(id,task_id,kind,payload_json,occurred_at) VALUES(?1,?2,?3,?4,?5)",
         params![

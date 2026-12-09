@@ -29,6 +29,24 @@ final class VoicePipelineTests: XCTestCase {
         XCTAssertFalse(WakePhraseMatcher.contains("Hey Sage", in: "Hey, wise Sage."))
     }
 
+    func testIndependentVoiceInputKeepsTheActiveTaskAndItsChatSelected() {
+        let active = VoiceReflex.submissionTarget(conversationID: "chat", activeTaskID: "review", correction: false)
+        XCTAssertNotEqual(active.conversationID, "chat")
+        XCTAssertNotNil(UUID(uuidString: active.conversationID))
+        XCTAssertTrue(active.supersedesTaskID.isEmpty)
+        XCTAssertTrue(active.keepSelection)
+
+        let correction = VoiceReflex.submissionTarget(conversationID: "chat", activeTaskID: "review", correction: true)
+        XCTAssertEqual(correction.conversationID, "chat")
+        XCTAssertEqual(correction.supersedesTaskID, "review")
+        XCTAssertFalse(correction.keepSelection)
+
+        let idle = VoiceReflex.submissionTarget(conversationID: "chat", activeTaskID: nil, correction: false)
+        XCTAssertEqual(idle.conversationID, "chat")
+        XCTAssertTrue(idle.supersedesTaskID.isEmpty)
+        XCTAssertFalse(idle.keepSelection)
+    }
+
     func testWakePhraseRejectsNonEnglishCharacters() throws {
         XCTAssertFalse(WakePhraseMatcher.isValidPhrase("Café Sage"))
         XCTAssertFalse(WakePhraseMatcher.isValidPhrase(""))

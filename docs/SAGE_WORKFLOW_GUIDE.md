@@ -82,6 +82,10 @@ flowchart LR
 
 Saved credentials are stored locally, separate from ordinary conversation text. Saving a connection does not contact the service. Changing/removing a selected connection invalidates held approvals or active model work; information already sent to a provider cannot be recalled. There is no silent cloud fallback or admitted first-party local model in the current product path.
 
+An explicit offline instruction applies to the current task, its revisions and its resumed work. Select a local reasoning model in Settings and ask Sage to summarize a saved document. Give its quoted absolute path or refer to the current saved document. Sage reviews the file read, checks the extracted text, and returns a short explanation with supporting quotations. The local model checks each explanation against the passage before Sage displays it. Larger inputs are read in sections, up to 256,000 bytes of extracted text per document.
+
+Offline tasks use Sage's local file and data operations. On macOS the file broker checks the volume and file residency, skips cloud-managed folders and prevents its file workers from downloading placeholders. A hosted model or a cloud-tagged Ollama connection ends the request before Sage prepares any provider disclosure. The active model setting stays available to subsequent tasks.
+
 ## 3. The common action safety loop
 
 Every executable feature uses the same core shape, even though its observer differs:
@@ -243,6 +247,7 @@ Every file path is resolved and checked against the run scope and filesystem ide
 | `delete_file` | Deletes only the prepared file, retaining a private identity- and content-bound undo copy. | The exact file is absent; undo remains guarded by identity and digest checks. |
 | `create_folder` | Creates the exact permitted directory path. | The resulting directory identity. |
 | `fetch_public` | Fetches a bounded public HTTPS resource through Sage's constrained network path. | Response URL/status/digest and resource limits. |
+| `research_public` | Researches one public question using the approved HTTPS source pages or Brave Search. | Exact destination and query review, independently checked excerpts, and citations assembled by Sage. |
 
 ```mermaid
 flowchart LR
@@ -258,6 +263,12 @@ flowchart LR
 ```
 
 There is no general shell, arbitrary process launch, installer, or unrestricted filesystem access feature.
+
+### Public research
+
+Ask Sage a standalone research question, or include up to four public HTTPS page addresses. Review the query and destinations before Sage sends a request. With explicit pages, Sage fetches their HTML or plain text directly and keeps the question on the Mac. The selected local reasoning model chooses short supporting passages. Sage attaches the corresponding source URLs.
+
+Open-ended discovery uses the Brave Search LLM Context API. Set `SAGE_BRAVE_SEARCH_API_KEY` in the Sage process environment to enable it. The approval shows the query sent to Brave. Sage labels citations from that route as excerpts found via Brave Search. [Brave Search API reference](https://api-dashboard.search.brave.com/api-reference/ai/llm_context/post)
 
 ### Questions, approvals, and decisions
 

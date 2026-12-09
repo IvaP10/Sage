@@ -2,14 +2,19 @@
 //! metadata and pending key cleanup stay in the encrypted local database.
 use std::future::Future;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::model::{ModelProvider, ModelRole, ProviderDescriptor, UnconfiguredModelProvider};
+use crate::generation_queue::{GenerationPermit, GenerationQueue, Priority};
+use crate::model::{
+    ModelProvider, ModelRole, ModelTurn, ProviderDescriptor, TurnContext, UnconfiguredModelProvider,
+};
 use crate::openai_provider::OpenAIResponsesProvider;
 use crate::secrets::{SecretBytes, SecretStore};
 use crate::storage::LocalStore;
@@ -95,6 +100,7 @@ pub enum Selection {
     #[default]
     Startup,
     Disabled,
+    NativePackage,
     Connection {
         id: Uuid,
     },
@@ -117,6 +123,44 @@ struct SavedState {
     revision: u64,
     selection: Selection,
     connections: Vec<SavedConnection>,
+    #[serde(default)]
+    cloud_models_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_package: Option<SavedNativePackage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedNativePackage {
+    directory: std::path::PathBuf,
+    manifest_sha256: String,
+    #[serde(default)]
+    vision: bool,
+}
+
+#[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+impl SavedNativePackage {
+    fn provider(
+        &self,
+        worker: Option<crate::inference_worker_process::LoadedQwen35CandidateWorker>,
+    ) -> Arc<dyn ModelProvider> {
+        Arc::new(
+            crate::inference_worker_provider::IsolatedQwen35WorkerProvider::saved(
+                self.directory.clone(),
+                self.manifest_sha256.clone(),
+                worker,
+                self.vision,
+            ),
+        )
+    }
+}
+
+fn native_import_available() -> bool {
+    #[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+    return sage_model_package::application_trusted_qwen35_package_keys()
+        .is_ok_and(|keys| !keys.is_empty());
+    #[cfg(not(all(target_os = "macos", feature = "qwen35-worker-generate")))]
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +181,9 @@ pub struct ConfigurationView {
     pub startup: ProviderDescriptor,
     pub connections: Vec<ConnectionView>,
     pub pending_cleanup: u32,
+    pub cloud_models_disabled: bool,
+    pub native_package_saved: bool,
+    pub native_import_available: bool,
 }
 
 /// Never derive Debug/Serialize for credential-bearing input.
@@ -237,12 +284,14 @@ pub struct ModelConfiguration {
     changes: watch::Sender<Uuid>,
     lane: Arc<Mutex<()>>,
     vault_lane: Arc<Mutex<()>>,
+    generation_queue: Arc<GenerationQueue>,
 }
 
 pub struct ModelLease {
     pub provider: Arc<dyn ModelProvider>,
     generation: Uuid,
     changes: watch::Receiver<Uuid>,
+    generation_queue: Arc<GenerationQueue>,
 }
 
 impl ModelLease {
@@ -256,6 +305,62 @@ impl ModelLease {
     pub async fn revoked(&self) {
         wait_for_model_change(self.generation, self.changes.clone()).await;
     }
+
+    pub(crate) async fn reserve_generation(
+        &self,
+        priority: Priority,
+        deadline: Instant,
+    ) -> CoreResult<Option<GenerationPermit<'_>>> {
+        self.ensure_current()?;
+        let descriptor = self.provider.descriptor();
+        if !descriptor.local
+            || descriptor.id == "unconfigured"
+            || self.provider.data_destination()?.is_some()
+        {
+            return Ok(None);
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = self.revoked() => return Err(model_changed()),
+            result = timeout_at(deadline, self.generation_queue.acquire(priority)) => {
+                result.map_err(|_| queue_timeout())??
+            }
+        };
+        self.ensure_current()?;
+        if Instant::now() >= deadline {
+            return Err(queue_timeout());
+        }
+        Ok(Some(permit))
+    }
+
+    pub(crate) async fn next_local_turn(
+        &self,
+        context: TurnContext,
+        priority: Priority,
+        deadline: Instant,
+        generation_budget: Duration,
+    ) -> CoreResult<ModelTurn> {
+        // Internal scoped analysis is allowed only on the selected local route.
+        if !self.provider.descriptor().local || self.provider.data_destination()?.is_some() {
+            return Err(CoreError::Model(
+                "This analysis requires a local model.".into(),
+            ));
+        }
+        let _permit = self.reserve_generation(priority, deadline).await?;
+        let bounded_deadline = deadline.min(Instant::now() + generation_budget);
+        let response = tokio::select! {
+            biased;
+            _ = self.revoked() => return Err(model_changed()),
+            result = timeout_at(bounded_deadline, self.provider.next_turn(context)) =>
+                result.map_err(|_| CoreError::Timeout("The local model turn exceeded its time limit.".into()))??,
+        };
+        self.ensure_current()?;
+        Ok(response)
+    }
+}
+
+fn queue_timeout() -> CoreError {
+    CoreError::Timeout("The local model request expired while waiting for a turn.".into())
 }
 
 async fn wait_for_model_change(generation: Uuid, mut changes: watch::Receiver<Uuid>) {
@@ -296,6 +401,7 @@ impl ModelConfiguration {
             changes,
             lane: Arc::default(),
             vault_lane: Arc::default(),
+            generation_queue: Arc::default(),
         });
         if !models.store.is_locked() {
             let _ = models.restore();
@@ -324,6 +430,15 @@ impl ModelConfiguration {
     }
 
     fn install(&self, state: SavedState, force: bool) {
+        self.install_with_native(state, force, None);
+    }
+
+    fn install_with_native(
+        &self,
+        state: SavedState,
+        force: bool,
+        prepared_native: Option<Arc<dyn ModelProvider>>,
+    ) {
         let mut runtime = self.runtime.write().expect("model state poisoned");
         let changed = force
             || runtime.configuration_error
@@ -333,6 +448,18 @@ impl ModelConfiguration {
             runtime.binding = match &state.selection {
                 Selection::Startup => Binding::fixed(self.startup.clone()),
                 Selection::Disabled => Binding::fixed(Arc::new(UnconfiguredModelProvider)),
+                Selection::NativePackage => {
+                    #[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+                    let prepared_native = prepared_native.or_else(|| {
+                        state
+                            .native_package
+                            .as_ref()
+                            .map(|package| package.provider(None))
+                    });
+                    Binding::fixed(
+                        prepared_native.unwrap_or_else(|| Arc::new(UnconfiguredModelProvider)),
+                    )
+                }
                 Selection::Connection { id } => Binding::saved(
                     state
                         .connections
@@ -376,7 +503,7 @@ impl ModelConfiguration {
     }
 
     pub async fn pin(&self) -> CoreResult<ModelLease> {
-        let (binding, generation, changes) = {
+        let (binding, generation, changes, cloud_models_disabled) = {
             let runtime = self.runtime.read().expect("model state poisoned");
             if runtime.configuration_error || !runtime.restored {
                 return Err(CoreError::Model("Saved model settings are unavailable. Review them in Settings before using a model.".into()));
@@ -385,6 +512,7 @@ impl ModelConfiguration {
                 runtime.binding.clone(),
                 *self.changes.borrow(),
                 self.changes.subscribe(),
+                runtime.saved.cloud_models_disabled,
             )
         };
         let provider = tokio::select! {
@@ -396,9 +524,22 @@ impl ModelConfiguration {
             provider,
             generation,
             changes,
+            generation_queue: self.generation_queue.clone(),
         };
         lease.ensure_current()?;
+        if cloud_models_disabled
+            && (!lease.provider.descriptor().local || lease.provider.data_destination()?.is_some())
+        {
+            return Err(CoreError::Model(
+                "Cloud inference is off. Select a local model in Settings.".into(),
+            ));
+        }
         Ok(lease)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_generations(&self, priority: Priority) -> usize {
+        self.generation_queue.waiting(priority)
     }
 
     pub fn view(&self) -> CoreResult<ConfigurationView> {
@@ -415,6 +556,9 @@ impl ModelConfiguration {
             locked,
             revision: state.revision,
             selection: state.selection.clone(),
+            cloud_models_disabled: state.cloud_models_disabled,
+            native_package_saved: state.native_package.is_some(),
+            native_import_available: native_import_available(),
             startup: self.startup.descriptor(),
             connections: state
                 .connections
@@ -634,6 +778,67 @@ impl ModelConfiguration {
         .await
     }
 
+    #[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+    pub async fn import_native_package(
+        self: &Arc<Self>,
+        directory: std::path::PathBuf,
+        expected_revision: u64,
+    ) -> CoreResult<ConfigurationView> {
+        if !valid_native_path(&directory) || !native_import_available() {
+            return Err(invalid(
+                "Choose a signed local model package supported by this Sage build",
+            ));
+        }
+        self.run_update(Duration::from_secs(120), move |models| async move {
+            let mut state = models.require_revision(expected_revision)?;
+            let worker = tokio::time::timeout(
+                Duration::from_secs(110),
+                crate::inference_worker_process::load_signed_qwen35_package_directory(
+                    directory.clone(),
+                    None,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                CoreError::Timeout("The local model did not load within its time limit".into())
+            })?
+            .map_err(|error| {
+                CoreError::Model(format!(
+                    "Sage could not load the signed local model. {error:#}"
+                ))
+            })?;
+            let package = SavedNativePackage {
+                directory,
+                manifest_sha256: worker.load_receipt().manifest_sha256.clone(),
+                vision: worker.supports_visual_evidence(),
+            };
+            let provider = package.provider(Some(worker));
+            state.native_package = Some(package);
+            state.selection = Selection::NativePackage;
+            models.commit(&mut state, expected_revision, |_| Ok(()))?;
+            models.install_with_native(state, true, Some(provider));
+            models.view()
+        })
+        .await
+    }
+
+    pub async fn forget_native_package(
+        self: &Arc<Self>,
+        expected_revision: u64,
+    ) -> CoreResult<ConfigurationView> {
+        self.run_update(CONFIGURATION_RESPONSE_TIMEOUT, move |models| async move {
+            let mut state = models.require_revision(expected_revision)?;
+            state.native_package = None;
+            if state.selection == Selection::NativePackage {
+                state.selection = Selection::Disabled;
+            }
+            models.commit(&mut state, expected_revision, |_| Ok(()))?;
+            models.install(state, false);
+            models.view()
+        })
+        .await
+    }
+
     fn select_owned(
         &self,
         selection: Selection,
@@ -661,6 +866,25 @@ impl ModelConfiguration {
             )
         })?;
         self.select_owned(selection, expected_revision)
+    }
+
+    pub(crate) fn set_cloud_models_disabled(
+        &self,
+        disabled: bool,
+        expected_revision: u64,
+    ) -> CoreResult<ConfigurationView> {
+        let _guard = self.lane.try_lock().map_err(|_| {
+            CoreError::Busy(
+                "A model settings change is still finishing. Refresh after it completes.".into(),
+            )
+        })?;
+        let mut state = self.require_revision(expected_revision)?;
+        if state.cloud_models_disabled != disabled {
+            state.cloud_models_disabled = disabled;
+            self.commit(&mut state, expected_revision, |_| Ok(()))?;
+            self.install(state, false);
+        }
+        self.durable_view()
     }
 
     pub async fn remove(
@@ -739,7 +963,7 @@ impl ModelConfiguration {
             additional(&tx)?;
             tx.execute("INSERT INTO model_configuration(id,revision,configuration) VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,configuration=excluded.configuration",
                 params![state.revision as i64, json])?;
-            crate::storage::write_audit(&tx, None, None, "model_configuration_changed", &serde_json::json!({"revision":state.revision,"selection":state.selection,"connection_count":state.connections.len()}))?;
+            crate::storage::write_audit(&tx, None, None, "model_configuration_changed", &serde_json::json!({"revision":state.revision,"selection":state.selection,"connection_count":state.connections.len(),"cloud_models_disabled":state.cloud_models_disabled}))?;
             tx.commit()?;
             Ok(())
         })
@@ -803,8 +1027,13 @@ impl ModelConfiguration {
 }
 
 fn same_binding(first: &SavedState, second: &SavedState) -> bool {
-    if first.selection != second.selection {
+    if first.selection != second.selection
+        || first.cloud_models_disabled != second.cloud_models_disabled
+    {
         return false;
+    }
+    if first.selection == Selection::NativePackage {
+        return first.native_package == second.native_package;
     }
     let Selection::Connection { id } = &first.selection else {
         return true;
@@ -869,7 +1098,25 @@ fn validate_state(state: &SavedState) -> CoreResult<()> {
     {
         return Err(invalid("The selected model connection is unavailable"));
     }
+    if let Some(package) = &state.native_package
+        && (!valid_native_path(&package.directory)
+            || !sage_inference_protocol::valid_sha256_hex(&package.manifest_sha256))
+    {
+        return Err(invalid(
+            "The saved native model package identity is invalid",
+        ));
+    }
+    if state.selection == Selection::NativePackage && state.native_package.is_none() {
+        return Err(invalid("Load a signed local model package first"));
+    }
     Ok(())
+}
+
+fn valid_native_path(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && path
+            .to_str()
+            .is_some_and(|text| text.len() <= 3072 && !text.chars().any(char::is_control))
 }
 
 fn read_state(db: &Connection) -> CoreResult<SavedState> {
@@ -887,6 +1134,11 @@ fn read_state(db: &Connection) -> CoreResult<SavedState> {
     }
     validate_state(&state)?;
     Ok(state)
+}
+
+pub(crate) fn inventory_count(db: &Connection) -> CoreResult<u64> {
+    let state = read_state(db)?;
+    Ok(state.connections.len() as u64 + u64::from(state.native_package.is_some()))
 }
 
 fn stage_cleanup(db: &Connection, account: &str) -> CoreResult<()> {
@@ -916,6 +1168,38 @@ impl LocalStore {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn switching_local_models_removes_a_waiting_turn_before_dispatch() {
+        use std::task::{Context, Waker};
+
+        let (_root, _store, _vault, models) = fixture();
+        let mut local = input(Uuid::new_v4(), 0, true);
+        local.base_url = "http://127.0.0.1:11434/api/chat".into();
+        local.api_key.clear();
+        let view = models.save(local).await.unwrap();
+        let selected = models.pin().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let active = selected
+            .reserve_generation(Priority::Background, deadline)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut queued = Box::pin(selected.reserve_generation(Priority::Interactive, deadline));
+        assert!(
+            queued
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(models.waiting_generations(Priority::Interactive), 1);
+        models
+            .select_for_action(Selection::Disabled, view.revision)
+            .unwrap();
+        assert!(matches!(queued.await, Err(CoreError::Model(_))));
+        assert_eq!(models.waiting_generations(Priority::Interactive), 0);
+        drop(active);
+    }
+
     #[tokio::test]
     async fn task_selection_never_queues_a_detached_update_behind_busy_settings() {
         let (_root, _store, _vault, models) = fixture();

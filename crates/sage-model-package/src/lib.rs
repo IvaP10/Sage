@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 
 use thiserror::Error;
 
+pub mod gguf;
 pub mod safetensors;
+#[cfg(target_os = "macos")]
+mod weight_snapshot;
 
 pub type PackageResult<T> = Result<T, PackageError>;
 
@@ -67,6 +70,14 @@ const MAX_SMALL_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WEIGHT_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const HASH_CHUNK_BYTES: usize = 1024 * 1024;
 const SIGNATURE_DOMAIN: &[u8] = b"sage:qwen35-package-manifest:v2\0";
+const GGUF_SIGNATURE_DOMAIN: &[u8] = b"sage:qwen35-package-manifest:v3\0";
+const VISION_GGUF_SIGNATURE_DOMAIN: &[u8] = b"sage:qwen35-package-manifest:v4\0";
+
+pub const QWEN35_PACKAGE_MANIFEST_FILE: &str = "sage-qwen35-package.json";
+pub const QWEN35_GGUF_ARTIFACT: &str = "model.gguf";
+pub const QWEN35_GGUF_PROJECTOR_ARTIFACT: &str = "mmproj.gguf";
+pub const MAX_QWEN35_GGUF_BYTES: u64 = 1536 * 1024 * 1024;
+pub const MAX_QWEN35_GGUF_PROJECTOR_BYTES: u64 = 768 * 1024 * 1024;
 
 pub const QWEN35_PACKAGE_ARTIFACTS: [&str; 6] = [
     "config.json",
@@ -102,10 +113,28 @@ struct SigningBody<'a> {
 /// numerical/task evaluation, memory and latency gates before availability.
 #[derive(Debug, Clone)]
 pub struct VerifiedQwen35Package {
+    profile: Qwen35PackageProfile,
     checkpoint_revision: String,
     key_id: String,
     artifacts: BTreeMap<String, String>,
     manifest_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen35PackageProfile {
+    PinnedSafetensors,
+    TextGguf,
+    VisionGguf,
+}
+
+impl Qwen35PackageProfile {
+    pub const fn artifact_names(self) -> &'static [&'static str] {
+        match self {
+            Self::PinnedSafetensors => &QWEN35_PACKAGE_ARTIFACTS,
+            Self::TextGguf => &[QWEN35_GGUF_ARTIFACT],
+            Self::VisionGguf => &[QWEN35_GGUF_ARTIFACT, QWEN35_GGUF_PROJECTOR_ARTIFACT],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,15 +198,20 @@ impl Qwen35PackageManifest {
     /// Return stable Sage signing bytes so an offline release tool can sign
     /// the exact closed manifest body without signing its signature field.
     pub fn signing_bytes(&self) -> PackageResult<Vec<u8>> {
-        self.validate_body()?;
+        let profile = self.validate_body()?;
         let body = serde_json::to_vec(&SigningBody {
             schema_version: self.schema_version,
             checkpoint_revision: &self.checkpoint_revision,
             key_id: &self.key_id,
             artifacts: &self.artifacts,
         })?;
-        let mut message = Vec::with_capacity(SIGNATURE_DOMAIN.len() + body.len());
-        message.extend_from_slice(SIGNATURE_DOMAIN);
+        let domain = match profile {
+            Qwen35PackageProfile::PinnedSafetensors => SIGNATURE_DOMAIN,
+            Qwen35PackageProfile::TextGguf => GGUF_SIGNATURE_DOMAIN,
+            Qwen35PackageProfile::VisionGguf => VISION_GGUF_SIGNATURE_DOMAIN,
+        };
+        let mut message = Vec::with_capacity(domain.len() + body.len());
+        message.extend_from_slice(domain);
         message.extend_from_slice(&body);
         Ok(message)
     }
@@ -188,7 +222,7 @@ impl Qwen35PackageManifest {
         &self,
         trusted_keys: &BTreeMap<String, VerifyingKey>,
     ) -> PackageResult<VerifiedQwen35Package> {
-        self.validate_body()?;
+        let profile = self.validate_body()?;
         let signature_bytes = decode_signature(&self.signature_hex)?;
         let signature = Signature::from_bytes(&signature_bytes);
         let key = trusted_keys.get(&self.key_id).ok_or_else(|| {
@@ -198,6 +232,7 @@ impl Qwen35PackageManifest {
             .map_err(|_| PackageError::Invalid("Qwen package signature is invalid".into()))?;
         let serialized = serde_json::to_vec(self)?;
         Ok(VerifiedQwen35Package {
+            profile,
             checkpoint_revision: self.checkpoint_revision.clone(),
             key_id: self.key_id.clone(),
             artifacts: self.artifacts.clone(),
@@ -205,20 +240,43 @@ impl Qwen35PackageManifest {
         })
     }
 
-    fn validate_body(&self) -> PackageResult<()> {
-        if self.schema_version != 2
-            || self.checkpoint_revision != QWEN35_CHECKPOINT_REVISION
-            || self.key_id.trim().is_empty()
+    fn validate_body(&self) -> PackageResult<Qwen35PackageProfile> {
+        let profile = match self.schema_version {
+            2 if self.checkpoint_revision == QWEN35_CHECKPOINT_REVISION => {
+                Qwen35PackageProfile::PinnedSafetensors
+            }
+            3 | 4 if valid_digest(&self.checkpoint_revision)
+                && !self
+                    .checkpoint_revision
+                    .bytes()
+                    .any(|b| b.is_ascii_uppercase())
+                && self.artifacts.get(QWEN35_GGUF_ARTIFACT) == Some(&self.checkpoint_revision) =>
+            {
+                if self.schema_version == 4 {
+                    Qwen35PackageProfile::VisionGguf
+                } else {
+                    Qwen35PackageProfile::TextGguf
+                }
+            }
+            _ => {
+                return Err(PackageError::Invalid(
+                    "Unsupported Qwen package format or revision".into(),
+                ));
+            }
+        };
+        if self.key_id.trim().is_empty()
             || self.key_id.len() > 128
             || self.key_id.chars().any(char::is_control)
-            || self.artifacts.len() != QWEN35_PACKAGE_ARTIFACTS.len()
+            || self.artifacts.len() != profile.artifact_names().len()
             || self
                 .artifacts
                 .keys()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>()
-                != QWEN35_PACKAGE_ARTIFACTS.into_iter().collect()
-            || self.artifacts.values().any(|digest| !valid_digest(digest))
+                != profile.artifact_names().iter().copied().collect()
+            || self.artifacts.values().any(|digest| !valid_digest(digest)
+                || (profile != Qwen35PackageProfile::PinnedSafetensors
+                    && digest.bytes().any(|byte| byte.is_ascii_uppercase())))
         {
             return Err(PackageError::Invalid(
                 "Qwen package manifest does not match Sage's pinned closed profile".into(),
@@ -242,11 +300,44 @@ impl Qwen35PackageManifest {
                 "Qwen package manifest exceeds Sage's 64 KiB bound".into(),
             ));
         }
-        Ok(())
+        Ok(profile)
     }
 }
 
 impl VerifiedQwen35Package {
+    pub fn profile(&self) -> Qwen35PackageProfile {
+        self.profile
+    }
+
+    pub fn artifact_sha256(&self, name: &str) -> Option<&str> {
+        self.artifacts.get(name).map(String::as_str)
+    }
+
+    pub fn open_gguf<R: Read + Seek>(
+        &self,
+        model: R,
+    ) -> PackageResult<std::sync::Arc<gguf::DigestBoundGguf>> {
+        self.open_gguf_artifact(QWEN35_GGUF_ARTIFACT, model)
+    }
+
+    pub fn open_gguf_projector<R: Read + Seek>(
+        &self,
+        projector: R,
+    ) -> PackageResult<std::sync::Arc<gguf::DigestBoundGguf>> {
+        self.open_gguf_artifact(QWEN35_GGUF_PROJECTOR_ARTIFACT, projector)
+    }
+
+    fn open_gguf_artifact<R: Read + Seek>(
+        &self,
+        name: &str,
+        reader: R,
+    ) -> PackageResult<std::sync::Arc<gguf::DigestBoundGguf>> {
+        let digest = self.artifacts.get(name).ok_or_else(|| {
+            PackageError::Invalid("The GGUF artifact is outside the signed model profile".into())
+        })?;
+        Ok(gguf::DigestBoundGguf::open(reader, digest, artifact_limit(name))?)
+    }
+
     pub fn checkpoint_revision(&self) -> &str {
         &self.checkpoint_revision
     }
@@ -267,11 +358,7 @@ impl VerifiedQwen35Package {
         let expected_digest = self.artifacts.get(expected_name).ok_or_else(|| {
             PackageError::Invalid("Artifact name is not covered by the signed package".into())
         })?;
-        let maximum_bytes = if expected_name.ends_with(".safetensors") {
-            MAX_WEIGHT_ARTIFACT_BYTES
-        } else {
-            MAX_SMALL_ARTIFACT_BYTES
-        };
+        let maximum_bytes = artifact_limit(expected_name);
         if receipt.name != expected_name
             || &receipt.sha256 != expected_digest
             || receipt.bytes == 0
@@ -294,11 +381,7 @@ impl VerifiedQwen35Package {
         let expected = self.artifacts.get(name).ok_or_else(|| {
             PackageError::Invalid("Artifact name is not covered by the signed package".into())
         })?;
-        let maximum = if name.ends_with(".safetensors") {
-            MAX_WEIGHT_ARTIFACT_BYTES
-        } else {
-            MAX_SMALL_ARTIFACT_BYTES
-        };
+        let maximum = artifact_limit(name);
         let original_position = reader.stream_position()?;
         let result = hash_open_file(reader, maximum);
         let restore_result = reader.seek(SeekFrom::Start(original_position));
@@ -344,7 +427,7 @@ impl VerifiedQwen35Package {
         let expected = self.artifacts.get(name).ok_or_else(|| {
             PackageError::Invalid("Artifact name is not covered by the signed package".into())
         })?;
-        if name.ends_with(".safetensors") {
+        if artifact_limit(name) != MAX_SMALL_ARTIFACT_BYTES {
             return Err(PackageError::Invalid(
                 "Weight shards must use bounded streaming verification".into(),
             ));
@@ -368,6 +451,18 @@ impl VerifiedQwen35Package {
             bytes: byte_count,
             reader: Cursor::new(bytes),
         })
+    }
+}
+
+fn artifact_limit(name: &str) -> u64 {
+    if name == QWEN35_GGUF_ARTIFACT {
+        MAX_QWEN35_GGUF_BYTES
+    } else if name == QWEN35_GGUF_PROJECTOR_ARTIFACT {
+        MAX_QWEN35_GGUF_PROJECTOR_BYTES
+    } else if name.ends_with(".safetensors") {
+        MAX_WEIGHT_ARTIFACT_BYTES
+    } else {
+        MAX_SMALL_ARTIFACT_BYTES
     }
 }
 
@@ -527,6 +622,30 @@ mod tests {
         let mut wrong_revision = manifest;
         wrong_revision.checkpoint_revision = "0".repeat(40);
         assert!(wrong_revision.verify_signature(&trusted).is_err());
+    }
+
+    #[test]
+    fn signed_vision_package_binds_both_gguf_files() {
+        let (mut manifest, key) = fixture();
+        let model = [1u8; 48];
+        let projector = [2u8; 32];
+        manifest.schema_version = 4;
+        manifest.checkpoint_revision = format!("{:x}", Sha256::digest(model));
+        manifest.artifacts = BTreeMap::from([
+            (QWEN35_GGUF_ARTIFACT.into(), manifest.checkpoint_revision.clone()),
+            (QWEN35_GGUF_PROJECTOR_ARTIFACT.into(), format!("{:x}", Sha256::digest(projector))),
+        ]);
+        manifest.signature_hex = hex_signature(&key.sign(&manifest.signing_bytes().unwrap()));
+        let trusted = BTreeMap::from([(manifest.key_id.clone(), key.verifying_key())]);
+        let package = manifest.verify_signature(&trusted).unwrap();
+        assert_eq!(package.profile(), Qwen35PackageProfile::VisionGguf);
+        assert_eq!(package.open_gguf(Cursor::new(model)).unwrap().as_ref().as_ref(), model);
+        assert!(package.open_gguf_projector(Cursor::new(model)).is_err());
+        assert_eq!(package.open_gguf_projector(Cursor::new(projector)).unwrap().as_ref().as_ref(), projector);
+        manifest.artifacts.insert(QWEN35_GGUF_PROJECTOR_ARTIFACT.into(), "0".repeat(64));
+        assert!(manifest.verify_signature(&trusted).is_err());
+        manifest.artifacts.remove(QWEN35_GGUF_PROJECTOR_ARTIFACT);
+        assert!(manifest.signing_bytes().is_err());
     }
 
     #[test]

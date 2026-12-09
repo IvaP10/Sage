@@ -836,6 +836,21 @@ impl KvCache {
             .min(self.maximum_context)
     }
 
+    /// Keep the already evaluated prefix while wiping the rest of the session.
+    pub fn truncate(&mut self, positions: usize) -> InferenceResult<()> {
+        if positions > self.context_length() {
+            return Err(InferenceError::Model(
+                "KV prefix extends beyond the cached context".into(),
+            ));
+        }
+        let length = positions * self.head_dimension;
+        for bank in self.keys.iter_mut().chain(&mut self.values) {
+            bank[length..].zeroize();
+            bank.truncate(length);
+        }
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         for bank in self.keys.iter_mut().chain(&mut self.values) {
             bank.as_mut_slice().zeroize();
@@ -1441,8 +1456,18 @@ impl GatedDeltaState {
         &self.values
     }
 
+    pub fn restore_values(&mut self, prefix: &[f32]) -> InferenceResult<()> {
+        if prefix.len() != self.values.len() || prefix.iter().any(|value| !value.is_finite()) {
+            return Err(InferenceError::Model(
+                "Gated delta prefix has an invalid shape or value".into(),
+            ));
+        }
+        self.values.copy_from_slice(prefix);
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
-        self.values.zeroize();
+        self.values.as_mut_slice().zeroize();
     }
 }
 
@@ -1573,8 +1598,22 @@ impl CausalDepthwiseConvState {
         self.kernel_size
     }
 
+    pub fn history(&self) -> &[f32] {
+        &self.history
+    }
+
+    pub fn restore_history(&mut self, prefix: &[f32]) -> InferenceResult<()> {
+        if prefix.len() != self.history.len() || prefix.iter().any(|value| !value.is_finite()) {
+            return Err(InferenceError::Model(
+                "Causal convolution prefix has an invalid shape or value".into(),
+            ));
+        }
+        self.history.copy_from_slice(prefix);
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
-        self.history.zeroize();
+        self.history.as_mut_slice().zeroize();
     }
 }
 
@@ -5834,5 +5873,28 @@ mod tests {
             .expect("valid convolution step");
         let expected = 3.0 / (1.0 + (-3.0f32).exp());
         assert!((output[0] - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recurrent_state_can_decode_a_new_sequence_after_clear() {
+        let mut convolution = CausalDepthwiseConvState::new(1, 2).unwrap();
+        let mut delta = GatedDeltaState::new(1, 1, 1).unwrap();
+        let weights = [1.0, 1.0];
+        let convolved = convolution.step(&[2.0], &weights, None).unwrap();
+        let expected = delta
+            .step(&[1.0], &[1.0], &convolved, &[-0.5], &[0.5])
+            .unwrap();
+        convolution.step(&[3.0], &weights, None).unwrap();
+        delta.step(&[1.0], &[1.0], &[3.0], &[-0.5], &[0.5]).unwrap();
+
+        convolution.clear();
+        delta.clear();
+        assert_eq!(delta.values(), [0.0]);
+        let fresh = convolution.step(&[2.0], &weights, None).unwrap();
+        assert_eq!(fresh, convolved);
+        assert_eq!(
+            delta.step(&[1.0], &[1.0], &fresh, &[-0.5], &[0.5]).unwrap(),
+            expected
+        );
     }
 }

@@ -326,14 +326,12 @@ async fn classify(
         user_clarifications: Vec::new(),
         destination: None,
     };
-    let response = tokio::select! {
-        biased;
-        _ = lease.revoked() => return Err(crate::model_configuration::model_changed()),
-        result = tokio::time::timeout(remaining.min(Duration::from_secs(40)), lease.provider.next_turn(context)) => {
-            result.map_err(|_| CoreError::Timeout("The local model took too long to match a document by topic.".into()))??
-        }
-    };
-    lease.ensure_current()?;
+    let response = lease.next_local_turn(
+        context,
+        crate::generation_queue::Priority::Background,
+        tokio::time::Instant::now() + remaining,
+        Duration::from_secs(40),
+    ).await?;
     let ModelTurn::Answer(text) = response else {
         return Err(CoreError::Model(
             "Topic classification accepts only a topic and an excerpt.".into(),

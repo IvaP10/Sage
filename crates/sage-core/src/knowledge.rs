@@ -253,6 +253,17 @@ impl LocalStore {
                     message_id TEXT NOT NULL REFERENCES messages(id),
                     conversation_id TEXT NOT NULL REFERENCES conversations(id)
                 );
+                CREATE TRIGGER IF NOT EXISTS retire_work_session_snapshot AFTER INSERT ON retired_task_data
+                BEGIN
+                    UPDATE action_journal SET verification_json=json_remove(verification_json,'$.evidence[0].snapshot')
+                    WHERE run_id=NEW.task_id AND action_id IN (SELECT id FROM actions WHERE task_id=NEW.task_id AND kind='save_work_session');
+                END;
+                CREATE TRIGGER IF NOT EXISTS exclude_work_session_snapshot AFTER INSERT ON excluded_context_messages
+                BEGIN
+                    UPDATE action_journal SET verification_json=json_remove(verification_json,'$.evidence[0].snapshot')
+                    WHERE action_id IN (SELECT a.id FROM actions a JOIN conversation_tasks c USING(task_id)
+                        WHERE c.message_id=NEW.message_id AND a.kind='save_work_session');
+                END;
                 CREATE TABLE IF NOT EXISTS working_memory (
                     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
                     content_json TEXT NOT NULL, expires_at TEXT NOT NULL
@@ -765,7 +776,8 @@ pub(crate) fn write_outcome(db: &rusqlite::Transaction<'_>, task: &Task) -> Core
         )?;
         return Ok(());
     }
-    if task.actions.values().any(|state| crate::memory_control::is_control(&state.proposal.action)) {
+    if task.actions.values().any(|state| crate::memory_control::is_control(&state.proposal.action)
+        || matches!(state.proposal.action, crate::domain::Action::InspectStoredData {})) {
         db.execute("DELETE FROM working_memory WHERE conversation_id=?1 AND json_extract(content_json,'$.task_id')=?2", params![conversation.to_string(), task.id.to_string()])?;
         return Ok(());
     }

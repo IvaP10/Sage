@@ -3,9 +3,8 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult,
-    contracts::{ToolResult, Verdict},
     conversation_control::{SearchMatch, SearchPage},
-    domain::{Action, ActionProposal, ActionStatus, Task},
+    domain::{Action, ActionProposal, Task},
     finalization::Finish,
     intent::{strip_prefix_ascii, strip_request_preamble, strip_suffix_ascii},
     storage::LocalStore,
@@ -186,7 +185,7 @@ impl Request {
     }
 
     fn verified_search(&self, task: &Task) -> CoreResult<(Uuid, SearchPage)> {
-        let result = confirmed_result(task, &self.search()).ok_or_else(changed)?;
+        let result = task.confirmed_result(&self.search()).ok_or_else(changed)?;
         let page: SearchPage = serde_json::from_value(result.output.clone())?;
         for entry in &page.matches {
             if entry.conversation.id.is_nil() || entry.conversation.digest()? != entry.digest {
@@ -230,7 +229,7 @@ impl Request {
         if task.actions.len() == 1 {
             return Ok(Next::Plan(action));
         }
-        let opened = confirmed_result(task, &action).ok_or_else(changed)?;
+        let opened = task.confirmed_result(&action).ok_or_else(changed)?;
         require_dependency(task, opened.action_id, search_id)?;
         Ok(Next::Finish(Finish::Answer(format!(
             "Opened {:?}.",
@@ -244,30 +243,6 @@ fn unique_match<'a>(matches: &[&'a SearchMatch], complete: bool) -> Option<&'a S
         ([target], true) => Some(target),
         _ => None,
     }
-}
-
-fn confirmed_result<'a>(task: &'a Task, action: &Action) -> Option<&'a ToolResult> {
-    let mut matches = task
-        .current_actions()
-        .filter(|(_, state)| state.proposal.action == *action);
-    let (&id, state) = matches.next()?;
-    if matches.next().is_some()
-        || state.status != ActionStatus::Succeeded
-        || state.proposal.id != id
-        || state.proposal.task_id != task.id
-    {
-        return None;
-    }
-    let mut results = task
-        .tool_results
-        .iter()
-        .filter(|result| result.action_id == id);
-    let result = results.next()?;
-    (results.next().is_none()
-        && result.tool == action.kind()
-        && result.verdict == Verdict::Confirmed
-        && result.label.scope_id == task.id)
-        .then_some(result)
 }
 
 fn describe_matches(matches: &[&SearchMatch], complete: bool) -> String {

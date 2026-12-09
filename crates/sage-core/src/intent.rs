@@ -203,7 +203,9 @@ const EXECUTION_REQUIRED_VERBS: &[&str] = &[
 ];
 
 pub(crate) fn strip_request_preamble(text: &str) -> &str {
-    let mut text = strip_prefix_ascii(text.trim(), "Sage, ").unwrap_or(text.trim());
+    let mut text = strip_prefix_ascii(text.trim(), "Hey Sage, ")
+        .or_else(|| strip_prefix_ascii(text.trim(), "Sage, "))
+        .unwrap_or(text.trim());
     for _ in 0..2 {
         let Some(rest) = POLITE_PREFIXES
             .iter()
@@ -235,6 +237,36 @@ pub(crate) fn is_action_request(text: &str) -> bool {
 
 pub(crate) fn request_requires_execution(text: &str) -> bool {
     action_request_verb(text).is_some_and(|verb| EXECUTION_REQUIRED_VERBS.contains(&verb))
+}
+
+/// Identify a request whose entire operand is literal chat text. In
+/// particular, words inside the literal cannot become executable clauses.
+pub(crate) fn literal_chat_reply(text: &str) -> bool {
+    if text.len() > MAX_INTENT_BYTES || text.chars().any(char::is_control) {
+        return false;
+    }
+    let text = strip_request_preamble(text).trim_end_matches(['.', '!', '?']);
+    let Some(text) = ["reply with ", "respond with ", "answer with ", "say "]
+        .into_iter()
+        .find_map(|prefix| strip_prefix_ascii(text, prefix))
+    else {
+        return false;
+    };
+    let text = ["just ", "only ", "exactly "]
+        .into_iter()
+        .find_map(|prefix| strip_prefix_ascii(text, prefix))
+        .unwrap_or(text);
+    let text = ["the word ", "the phrase ", "the text "]
+        .into_iter()
+        .find_map(|prefix| strip_prefix_ascii(text, prefix))
+        .unwrap_or(text)
+        .trim();
+    if text.contains(['"', '“', '”']) {
+        let text = text.replace(['“', '”'], "\"");
+        return quoted_literal(&text).is_some_and(|(_, rest)| rest.trim().is_empty());
+    }
+    !text.is_empty()
+        && text.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
 /// Parse one literal assignment to a previously learned control. This grammar
@@ -461,6 +493,9 @@ pub fn summary(action: &Action) -> String {
 /// This is syntax only: Core must ground literal app names before selecting
 /// this route. A grammatical target can still refer to something other than an app.
 pub fn compile(text: &str, scopes: &[ResourceScope]) -> Option<CompiledIntent> {
+    if let Some(action) = crate::public_research::compile(text) {
+        return Some(CompiledIntent { steps: vec![IntentStep { action, dependencies: BTreeSet::new() }] });
+    }
     compile_clauses(text, scopes)?.with_browser_launches()
 }
 
@@ -1101,6 +1136,9 @@ fn system_audio_clause(text: &str) -> Option<Action> {
 }
 
 fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
+    if crate::session_restore::setup_name(text).is_some() {
+        return None;
+    }
     if crate::browser_download::recent_open_selector(text).is_some() {
         return None;
     }
@@ -1109,6 +1147,9 @@ fn compile_clause(text: &str, scopes: &[ResourceScope]) -> Option<Action> {
     }
     if let Some(action) = system_audio_clause(text) {
         return Some(action);
+    }
+    if let Some(feature) = crate::sage_preferences::disabled_in_clause(text) {
+        return Some(Action::DisableSageFeature { feature });
     }
     if let Some(action) = native_editing_clause(text) {
         return Some(action);

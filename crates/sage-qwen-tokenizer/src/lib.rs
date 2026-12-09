@@ -391,9 +391,69 @@ impl Qwen35Tokenizer {
             return Err(model_error("added tokens do not cover the pinned id range"));
         }
         let tokens = tokens.into_iter().map(Option::unwrap).collect::<Vec<_>>();
+        Self::build_bpe(tokens, token_ids, raw.model.merges)
+    }
 
+    /// Import the qwen35 GGUF ByteLevel vocabulary. Control and user-defined
+    /// tokens can only be emitted by trusted framing. Unused padding rows are
+    /// excluded from the tokenizer's vocabulary.
+    pub fn from_gguf_bpe(
+        mut tokens: Vec<String>,
+        types: &[i32],
+        merges: Vec<String>,
+    ) -> CoreResult<Self> {
+        if tokens.len() != types.len()
+            || !(TOKEN_COUNT..=248_320).contains(&tokens.len())
+            || merges.len() != EXPECTED_MERGE_COUNT
+            || types[..BASE_VOCAB_SIZE].iter().any(|&ty| ty != 1)
+        {
+            return Err(model_error(
+                "GGUF tokenizer tables differ from the qwen35 BPE profile",
+            ));
+        }
+        let active = types.iter().position(|&ty| ty == 5).unwrap_or(types.len());
+        if !(TOKEN_COUNT..=BASE_VOCAB_SIZE + 128).contains(&active)
+            || types[BASE_VOCAB_SIZE..active]
+                .iter()
+                .any(|ty| !matches!(ty, 3 | 4))
+            || types[active..].iter().any(|&ty| ty != 5)
+            || tokens[active..]
+                .iter()
+                .enumerate()
+                .any(|(i, t)| t != &format!("[PAD{}]", active + i))
+            || tokens[BASE_VOCAB_SIZE..active]
+                .iter()
+                .any(|t| t.is_empty() || t.len() > 256 || t.chars().any(char::is_control))
+        {
+            return Err(model_error(
+                "GGUF control tokens or unused padding rows are invalid",
+            ));
+        }
+        tokens.truncate(active);
+        let token_ids: HashMap<_, _> = tokens
+            .iter()
+            .enumerate()
+            .map(|(id, t)| (t.clone(), id as u32))
+            .collect();
+        if token_ids.len() != active {
+            return Err(model_error("GGUF token spellings are not unique"));
+        }
+        required_token(&token_ids, "<|endoftext|>", 248_044)?;
+        required_token(&token_ids, "</think>", 248_069)?;
+        Self::build_bpe(
+            tokens,
+            token_ids,
+            merges.into_iter().map(RawMerge::Text).collect(),
+        )
+    }
+
+    fn build_bpe(
+        tokens: Vec<String>,
+        token_ids: HashMap<String, u32>,
+        merges: Vec<RawMerge>,
+    ) -> CoreResult<Self> {
         let mut merge_rules = HashMap::with_capacity(EXPECTED_MERGE_COUNT);
-        for (rank, merge) in raw.model.merges.iter().enumerate() {
+        for (rank, merge) in merges.into_iter().enumerate() {
             let (left, right) = merge
                 .pieces()
                 .ok_or_else(|| model_error("merge entry has an invalid representation"))?;
@@ -409,6 +469,14 @@ impl Qwen35Tokenizer {
             let result = *token_ids
                 .get(&joined)
                 .ok_or_else(|| model_error("merge result is missing from the vocabulary"))?;
+            if [left_id, right_id, result]
+                .into_iter()
+                .any(|id| id as usize >= BASE_VOCAB_SIZE)
+            {
+                return Err(model_error(
+                    "text merges cannot emit or consume a control token",
+                ));
+            }
             if merge_rules
                 .insert(
                     (left_id, right_id),
@@ -483,6 +551,24 @@ impl Qwen35Tokenizer {
         messages: &[ChatMessage<'_>],
         add_generation_prompt: bool,
     ) -> CoreResult<Vec<u32>> {
+        self.encode_chat_prompt(messages, add_generation_prompt, true)
+    }
+
+    /// Render Qwen3.5 chat with the bounded, empty reasoning block from its
+    /// non-thinking prompt format. Structural tokens stay outside user text.
+    pub fn encode_chat_without_reasoning(
+        &self,
+        messages: &[ChatMessage<'_>],
+    ) -> CoreResult<Vec<u32>> {
+        self.encode_chat_prompt(messages, true, false)
+    }
+
+    fn encode_chat_prompt(
+        &self,
+        messages: &[ChatMessage<'_>],
+        add_generation_prompt: bool,
+        reasoning: bool,
+    ) -> CoreResult<Vec<u32>> {
         if messages.len() > MAX_CHAT_MESSAGES {
             return Err(model_error("chat exceeds Sage's 128-message bound"));
         }
@@ -510,7 +596,16 @@ impl Qwen35Tokenizer {
             output.push(self.special.message_start);
             self.encode_text_into("assistant\n", &mut output, 8_192, &mut workspace)?;
             output.push(self.special.think);
-            self.encode_text_into("\n", &mut output, 8_192, &mut workspace)?;
+            if reasoning {
+                self.encode_text_into("\n", &mut output, 8_192, &mut workspace)?;
+            } else {
+                let end = self.token_id("</think>").ok_or_else(|| {
+                    model_error("The tokenizer is missing its reasoning boundary")
+                })?;
+                self.encode_text_into("\n\n", &mut output, 8_192, &mut workspace)?;
+                output.push(end);
+                self.encode_text_into("\n\n", &mut output, 8_192, &mut workspace)?;
+            }
         }
         if output.len() > 8_192 {
             return Err(model_error("chat exceeds Sage's 8,192-token context bound"));

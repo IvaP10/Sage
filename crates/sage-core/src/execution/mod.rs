@@ -3,6 +3,7 @@ pub mod directory;
 pub mod files;
 pub(crate) mod io;
 mod native;
+pub(crate) mod screenshot_metadata;
 pub mod search;
 
 use std::collections::HashMap;
@@ -52,6 +53,12 @@ pub enum RollbackOperation {
         parent_identity: String,
     },
     RemoveGeneratedWorkbook {
+        path: String,
+        expected_sha256: String,
+        expected_identity: crate::contracts::FileIdentity,
+        parent_identity: String,
+    },
+    RemoveGeneratedReport {
         path: String,
         expected_sha256: String,
         expected_identity: crate::contracts::FileIdentity,
@@ -134,24 +141,19 @@ pub struct ExecutionBroker {
     executors: HashMap<ExecutionDomain, Arc<dyn Executor>>,
 }
 
-pub(crate) struct PreparedPdfPassage {
+pub(crate) struct PreparedPdfNavigation {
     grant: CapabilityGrant,
-    selection: crate::pdf_passage::Selection,
+    target: crate::pdf_navigation::NavigationTarget,
 }
 
-impl PreparedPdfPassage {
+impl PreparedPdfNavigation {
     pub(crate) async fn execute(
         self,
         adapters: &bridge::AdapterBridge,
         action: &CompiledAction,
     ) -> CoreResult<ExecutionReceipt> {
-        crate::pdf_navigation::execute(
-            adapters,
-            &action.proposal,
-            &self.grant,
-            Some(self.selection),
-        )
-        .await
+        crate::pdf_navigation::execute(adapters, &action.proposal, &self.grant, Some(self.target))
+            .await
     }
 }
 
@@ -243,22 +245,32 @@ impl ExecutionBroker {
         Ok(receipt)
     }
 
-    pub(crate) async fn prepare_pdf_passage(
+    pub(crate) async fn prepare_pdf_navigation(
         &self,
         action: &CompiledAction,
         implementation: &ImplementationCandidate,
         grant: &CapabilityGrant,
         model: &crate::model_configuration::ModelConfiguration,
-    ) -> CoreResult<PreparedPdfPassage> {
+    ) -> CoreResult<PreparedPdfNavigation> {
         if implementation.executor != ExecutionDomain::Native {
             return Err(CoreError::CapabilityRejected(
-                "PDF passage search needs the native viewer.".into(),
+                "PDF search needs the native viewer.".into(),
             ));
         }
         let grant = self.consume_bound(action, implementation, grant).await?;
-        let selection =
-            crate::pdf_navigation::select_passage(&action.proposal, &grant, model).await?;
-        Ok(PreparedPdfPassage { grant, selection })
+        let target = crate::pdf_navigation::locate_target(&action.proposal, &grant, model).await?;
+        Ok(PreparedPdfNavigation { grant, target })
+    }
+
+    pub(crate) async fn watch_editor(
+        &self,
+        action: &CompiledAction,
+        implementation: &ImplementationCandidate,
+        grant: &CapabilityGrant,
+        runtime: crate::editor_watch::WatchRuntime<'_>,
+    ) -> CoreResult<ExecutionReceipt> {
+        let consumed = self.consume_bound(action, implementation, grant).await?;
+        crate::editor_watch::execute(&action.proposal, &consumed, runtime).await
     }
 
     async fn consume_bound(

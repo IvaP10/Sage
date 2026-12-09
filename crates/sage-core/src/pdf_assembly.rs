@@ -1,4 +1,4 @@
-//! Compose a reviewed sequence of local images and publish only a verified PDF.
+//! Publish a PDF only after checking the exact reviewed source order and output.
 use std::{
     collections::BTreeMap,
     io::Read,
@@ -7,6 +7,7 @@ use std::{
 };
 
 use chrono::{Duration, Utc};
+use sage_protocol::pdf_merge as merge;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::{
     CoreError, CoreResult,
     capability::{CapabilityGrant, CapabilityOperation, CapabilityResource},
-    document_worker_process::image_pdf as worker,
+    document_worker_process::pdf_assembly as worker,
     domain::{
         Action, ActionProposal, ExecutionDomain, LocalFileInputs, Provenance, ProvenanceSource,
     },
@@ -32,14 +33,92 @@ use crate::{
     storage::LocalStore,
 };
 
-pub(crate) const REVIEW: &str = "image_pdf_review";
+pub(crate) const IMAGE_REVIEW: &str = "image_pdf_review";
+pub(crate) const MERGE_REVIEW: &str = "pdf_merge_review";
+pub(crate) const MERGE_TOOL: &str = "merge_pdf_documents";
 pub(crate) use worker::MAX_PDF_BYTES;
-const EXECUTOR: &str = "sage-image-pdf";
 const MAX_REVIEW_BYTES: usize = 640 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Images,
+    Documents,
+}
+
+impl Kind {
+    fn inputs(action: &Action) -> CoreResult<(Self, Option<&[PathBuf]>, &PathBuf)> {
+        match action {
+            Action::ComposeImagePdf {
+                images,
+                destination,
+            } => Ok((Self::Images, images.paths(), destination)),
+            Action::MergePdfDocuments {
+                documents,
+                destination,
+            } => Ok((Self::Documents, Some(documents), destination)),
+            _ => Err(invalid_review()),
+        }
+    }
+
+    fn review_key(self) -> &'static str {
+        match self {
+            Self::Images => IMAGE_REVIEW,
+            Self::Documents => MERGE_REVIEW,
+        }
+    }
+
+    fn executor(self) -> &'static str {
+        match self {
+            Self::Images => "sage-image-pdf",
+            Self::Documents => "sage-pdf-merge",
+        }
+    }
+
+    fn limits(self) -> (std::ops::RangeInclusive<usize>, u64, u64) {
+        match self {
+            Self::Images => (
+                1..=worker::MAX_IMAGES,
+                worker::MAX_IMAGE_BYTES as u64,
+                worker::MAX_TOTAL_IMAGE_BYTES as u64,
+            ),
+            Self::Documents => (
+                merge::MIN_DOCUMENTS..=merge::MAX_DOCUMENTS,
+                merge::MAX_SOURCE_BYTES as u64,
+                merge::MAX_TOTAL_BYTES as u64,
+            ),
+        }
+    }
+
+    fn validate_source(self, path: &Path) -> CoreResult<()> {
+        match self {
+            Self::Images => validate_image_path(path),
+            Self::Documents => validate_path(
+                path,
+                |ext| ext.eq_ignore_ascii_case("pdf"),
+                "Choose an exact local PDF for each source",
+            ),
+        }
+    }
+
+    fn resolve_source(self, resolver: &ResourceResolver, path: &Path) -> CoreResult<PathBuf> {
+        match self {
+            Self::Images => resolver.prepare_image_pdf_source(path),
+            Self::Documents => resolver.prepare_pdf_path(path),
+        }
+    }
+}
+
+pub(crate) fn supports(action: &Action) -> bool {
+    Kind::inputs(action).is_ok()
+}
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "image_pdf_flow_tests.rs"]
 mod flow_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "pdf_merge_flow_tests.rs"]
+mod merge_flow_tests;
 
 fn invalid_review() -> CoreError {
     CoreError::CapabilityRejected(
@@ -48,7 +127,7 @@ fn invalid_review() -> CoreError {
 }
 
 fn changed() -> CoreError {
-    CoreError::VerificationFailed("A reviewed image or the generated PDF changed".into())
+    CoreError::VerificationFailed("A reviewed source or the generated PDF changed".into())
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -96,28 +175,26 @@ fn validate_pdf_path(path: &Path) -> CoreResult<()> {
 }
 
 pub(crate) fn validate(action: &Action) -> CoreResult<()> {
-    let Action::ComposeImagePdf {
-        images,
-        destination,
-    } = action
-    else {
-        return Err(invalid_review());
-    };
+    let (kind, sources, destination) = Kind::inputs(action)?;
     validate_pdf_path(destination)?;
-    let Some(images) = images.paths() else {
+    let Some(sources) = sources else {
         return Ok(());
     };
-    validate_paths(images)
+    validate_paths(kind, sources)
 }
 
-fn validate_paths(images: &[PathBuf]) -> CoreResult<()> {
-    if !(1..=worker::MAX_IMAGES).contains(&images.len()) {
+fn validate_paths(kind: Kind, sources: &[PathBuf]) -> CoreResult<()> {
+    if !kind.limits().0.contains(&sources.len()) {
         return Err(CoreError::InvalidAction(
-            "Choose from 1 to 64 ordered images".into(),
+            match kind {
+                Kind::Images => "Choose from 1 to 64 ordered images",
+                Kind::Documents => "Choose from 2 to 32 ordered PDFs",
+            }
+            .into(),
         ));
     }
-    for image in images {
-        validate_image_path(image)?;
+    for source in sources {
+        kind.validate_source(source)?;
     }
     Ok(())
 }
@@ -131,15 +208,15 @@ fn valid_parent_identity(identity: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReviewedImage {
+pub struct ReviewedSource {
     pub path: PathBuf,
     pub stamp: ItemStamp,
     parent_identity: String,
 }
 
-impl ReviewedImage {
-    fn inspect(path: PathBuf) -> CoreResult<Self> {
-        validate_image_path(&path)?;
+impl ReviewedSource {
+    fn inspect(kind: Kind, path: PathBuf) -> CoreResult<Self> {
+        kind.validate_source(&path)?;
         let pinned = PinnedPath::open(&path)?;
         let stamp = ItemStamp::read_pinned(&pinned)?;
         let parent_identity = pinned.parent_identity()?;
@@ -148,17 +225,17 @@ impl ReviewedImage {
             stamp,
             parent_identity,
         };
-        image.bytes()?;
+        image.bytes(kind)?;
         Ok(image)
     }
 
-    fn bytes(&self) -> CoreResult<u64> {
+    fn bytes(&self, kind: Kind) -> CoreResult<u64> {
         self.stamp
             .regular_file_bytes()
-            .filter(|bytes| (1..=worker::MAX_IMAGE_BYTES as u64).contains(bytes))
+            .filter(|bytes| (1..=kind.limits().1).contains(bytes))
             .ok_or_else(|| {
                 CoreError::InvalidAction(
-                    "Each image must be a regular file between 1 byte and 20 MiB".into(),
+                    "Each source must be a regular file between 1 byte and 20 MiB".into(),
                 )
             })
     }
@@ -173,9 +250,9 @@ impl ReviewedImage {
         Ok(pinned)
     }
 
-    fn capture(&self, cancelled: &AtomicBool) -> CoreResult<Zeroizing<Vec<u8>>> {
+    fn capture(&self, kind: Kind, cancelled: &AtomicBool) -> CoreResult<Zeroizing<Vec<u8>>> {
         check_cancelled(cancelled)?;
-        let bytes = self.bytes()?;
+        let bytes = self.bytes(kind)?;
         let pinned = self.pin()?;
         let mut result = Zeroizing::new(Vec::with_capacity(bytes as usize));
         read_exact_file(&pinned, bytes, cancelled, |chunk| {
@@ -191,7 +268,9 @@ impl ReviewedImage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Review {
-    pub images: Vec<ReviewedImage>,
+    // Keep previously persisted image reviews readable.
+    #[serde(rename = "images")]
+    pub sources: Vec<ReviewedSource>,
     pub destination: PathBuf,
     pub parent_identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,23 +280,17 @@ pub struct Review {
 impl Review {
     pub(crate) fn from_proposal(proposal: &ActionProposal) -> CoreResult<Self> {
         validate(&proposal.action)?;
-        let Action::ComposeImagePdf {
-            images,
-            destination,
-        } = &proposal.action
-        else {
-            unreachable!();
-        };
-        let review: Self = serde_json::from_str(encoded(&proposal.metadata)?)?;
-        let images = images.paths().ok_or_else(invalid_review)?;
+        let (kind, sources, destination) = Kind::inputs(&proposal.action)?;
+        let review: Self = serde_json::from_str(encoded(kind, &proposal.metadata)?)?;
+        let sources = sources.ok_or_else(invalid_review)?;
         if review.destination.as_os_str() != destination.as_os_str()
             || review.destination.to_str() != Some(proposal.target_resource.as_str())
             || !valid_parent_identity(&review.parent_identity)
-            || review.images.len() != images.len()
+            || review.sources.len() != sources.len()
             || !review
-                .images
+                .sources
                 .iter()
-                .zip(images)
+                .zip(sources)
                 .all(|(reviewed, proposed)| {
                     reviewed.path.as_os_str() == proposed.as_os_str()
                         && valid_parent_identity(&reviewed.parent_identity)
@@ -225,12 +298,13 @@ impl Review {
         {
             return Err(invalid_review());
         }
-        validate_image_budget(&review.images)?;
+        validate_budget(kind, &review.sources)?;
         if let Some(order) = review.finder_order
-            && !review
-                .images
-                .windows(2)
-                .all(|pair| order.compare(&pair[0].path, &pair[1].path).is_lt())
+            && (kind != Kind::Images
+                || !review
+                    .sources
+                    .windows(2)
+                    .all(|pair| order.compare(&pair[0].path, &pair[1].path).is_lt()))
         {
             return Err(invalid_review());
         }
@@ -256,31 +330,29 @@ impl Review {
     }
 }
 
-fn encoded(metadata: &BTreeMap<String, String>) -> CoreResult<&str> {
+fn encoded(kind: Kind, metadata: &BTreeMap<String, String>) -> CoreResult<&str> {
     metadata
-        .get(REVIEW)
+        .get(kind.review_key())
         .map(String::as_str)
         .filter(|value| !value.is_empty() && value.len() <= MAX_REVIEW_BYTES)
         .ok_or_else(invalid_review)
 }
 
-pub(crate) fn review_digest(metadata: &BTreeMap<String, String>) -> CoreResult<String> {
-    Ok(hash(encoded(metadata)?.as_bytes()))
+pub(crate) fn review_digest(
+    action: &Action,
+    metadata: &BTreeMap<String, String>,
+) -> CoreResult<String> {
+    let (kind, _, _) = Kind::inputs(action)?;
+    Ok(hash(encoded(kind, metadata)?.as_bytes()))
 }
 
 async fn resolve(resolver: &ResourceResolver, action: &Action) -> CoreResult<Review> {
     validate(action)?;
-    let Action::ComposeImagePdf {
-        images,
-        destination,
-    } = action
-    else {
-        unreachable!();
-    };
-    let images = images.paths().ok_or_else(invalid_review)?.to_vec();
+    let (kind, sources, destination) = Kind::inputs(action)?;
+    let sources = sources.ok_or_else(invalid_review)?.to_vec();
     let (resolver, destination) = (resolver.clone(), destination.clone());
     bounded_read(move |cancelled| {
-        let destination = resolver.prepare_image_pdf_destination(&destination)?;
+        let destination = resolver.prepare_new_pdf_path(&destination)?;
         validate_pdf_path(&destination)?;
         let pinned = PinnedPath::open(&destination)?;
         if pinned.exists() {
@@ -289,9 +361,9 @@ async fn resolve(resolver: &ResourceResolver, action: &Action) -> CoreResult<Rev
             ));
         }
         let parent_identity = pinned.parent_identity()?;
-        let images = inspect_images(&resolver, &images, cancelled)?;
+        let sources = inspect_sources(kind, &resolver, &sources, cancelled)?;
         Ok(Review {
-            images,
+            sources,
             destination,
             parent_identity,
             finder_order: None,
@@ -313,8 +385,9 @@ pub(crate) async fn prepare_ordered(
     finder: Option<(FilenameOrder, String)>,
 ) -> CoreResult<()> {
     let mut review = resolve(resolver, &proposal.action).await?;
+    let (kind, _, _) = Kind::inputs(&proposal.action)?;
     if let Some((order, expected_images_digest)) = finder {
-        if images_digest(&review.images)? != expected_images_digest {
+        if kind != Kind::Images || images_digest(&review.sources)? != expected_images_digest {
             return Err(changed());
         }
         review.finder_order = Some(order);
@@ -323,65 +396,74 @@ pub(crate) async fn prepare_ordered(
     if serialized.len() > MAX_REVIEW_BYTES {
         return Err(invalid_review());
     }
-    proposal.action = Action::ComposeImagePdf {
-        images: LocalFileInputs::Paths(
-            review
-                .images
-                .iter()
-                .map(|image| image.path.clone())
-                .collect(),
-        ),
-        destination: review.destination.clone(),
+    let paths = review
+        .sources
+        .iter()
+        .map(|source| source.path.clone())
+        .collect();
+    let destination = review.destination.clone();
+    proposal.action = match kind {
+        Kind::Images => Action::ComposeImagePdf {
+            images: LocalFileInputs::Paths(paths),
+            destination,
+        },
+        Kind::Documents => Action::MergePdfDocuments {
+            documents: paths,
+            destination,
+        },
     };
     proposal.target_resource = review
         .destination
         .to_str()
         .ok_or_else(invalid_review)?
         .into();
-    proposal.metadata.insert(REVIEW.into(), serialized);
+    proposal
+        .metadata
+        .insert(kind.review_key().into(), serialized);
     Ok(())
 }
 
-pub(crate) fn images_digest(images: &[ReviewedImage]) -> CoreResult<String> {
+pub(crate) fn images_digest(images: &[ReviewedSource]) -> CoreResult<String> {
     Ok(hash(&serde_json::to_vec(images)?))
 }
 
-fn validate_image_budget(images: &[ReviewedImage]) -> CoreResult<()> {
+fn validate_budget(kind: Kind, sources: &[ReviewedSource]) -> CoreResult<()> {
     let mut total = 0u64;
-    for image in images {
-        total += image.bytes()?;
-        if total > worker::MAX_TOTAL_IMAGE_BYTES as u64 {
+    for source in sources {
+        total += source.bytes(kind)?;
+        if total > kind.limits().2 {
             return Err(CoreError::InvalidAction(
-                "The ordered images together exceed 64 MiB".into(),
+                "The ordered sources together exceed 64 MiB".into(),
             ));
         }
     }
     Ok(())
 }
 
-fn inspect_images(
+fn inspect_sources(
+    kind: Kind,
     resolver: &ResourceResolver,
     paths: &[PathBuf],
     cancelled: &AtomicBool,
-) -> CoreResult<Vec<ReviewedImage>> {
-    validate_paths(paths)?;
-    let images = paths
+) -> CoreResult<Vec<ReviewedSource>> {
+    validate_paths(kind, paths)?;
+    let sources = paths
         .iter()
         .map(|path| {
             check_cancelled(cancelled)?;
-            ReviewedImage::inspect(resolver.prepare_image_pdf_source(path)?)
+            ReviewedSource::inspect(kind, kind.resolve_source(resolver, path)?)
         })
         .collect::<CoreResult<Vec<_>>>()?;
-    validate_image_budget(&images)?;
-    Ok(images)
+    validate_budget(kind, &sources)?;
+    Ok(sources)
 }
 
 pub(crate) async fn inspect_selection(
     resolver: &ResourceResolver,
     paths: Vec<PathBuf>,
-) -> CoreResult<Vec<ReviewedImage>> {
+) -> CoreResult<Vec<ReviewedSource>> {
     let resolver = resolver.clone();
-    bounded_read(move |cancelled| inspect_images(&resolver, &paths, cancelled)).await
+    bounded_read(move |cancelled| inspect_sources(Kind::Images, &resolver, &paths, cancelled)).await
 }
 
 pub(crate) async fn refresh(
@@ -401,15 +483,17 @@ pub(crate) fn preview(proposal: &ActionProposal) -> CoreResult<String> {
     use std::fmt::Write;
 
     let review = Review::from_proposal(proposal)?;
-    let mut result = format!(
-        "Create {}\nImages in page order",
-        review.destination.display()
-    );
+    let (kind, _, _) = Kind::inputs(&proposal.action)?;
+    let label = match kind {
+        Kind::Images => "Images in page order",
+        Kind::Documents => "Source PDFs in order",
+    };
+    let mut result = format!("Create {}\n{label}", review.destination.display());
     if let Some(order) = review.finder_order {
         let _ = write!(result, "\n{}", order.description());
     }
-    for (index, image) in review.images.iter().enumerate() {
-        let _ = write!(result, "\n{}. {}", index + 1, image.path.display());
+    for (index, source) in review.sources.iter().enumerate() {
+        let _ = write!(result, "\n{}. {}", index + 1, source.path.display());
     }
     Ok(result)
 }
@@ -427,7 +511,7 @@ fn read_exact_file(
     cancelled: &AtomicBool,
     mut consume: impl FnMut(&[u8]),
 ) -> CoreResult<()> {
-    let mut source = pinned.native_transfer_handle(bytes)?.take(bytes + 1);
+    let mut source = pinned.bounded_read_handle(bytes)?.take(bytes + 1);
     let mut chunk = Zeroizing::new([0_u8; 64 * 1024]);
     let mut read = 0u64;
     loop {
@@ -450,43 +534,96 @@ fn read_exact_file(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct VerifiedImagePdf {
+pub(crate) struct VerifiedPdf {
     pub(crate) path: PathBuf,
     pub(crate) bytes: u64,
     pub(crate) stamp_sha256: String,
     pub(crate) review_digest: String,
     pub(crate) sha256: String,
     pub(crate) page_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_page_counts: Option<Vec<u32>>,
 }
 
-impl VerifiedImagePdf {
+impl VerifiedPdf {
     pub(crate) fn from_verified(proposal: &ActionProposal, output: &Value) -> CoreResult<Self> {
         let review = Review::from_proposal(proposal)?;
+        let (kind, _, _) = Kind::inputs(&proposal.action)?;
         let result: Self = serde_json::from_value(output.clone())?;
+        result.validate()?;
+        let source_count = match (kind, &result.source_page_counts) {
+            (Kind::Images, None) => result.page_count as usize,
+            (Kind::Documents, Some(counts)) => counts.len(),
+            _ => return Err(changed()),
+        };
         if result.path.as_os_str() != review.destination.as_os_str()
-            || result.page_count as usize != review.images.len()
-            || result.review_digest != review_digest(&proposal.metadata)?
-            || !(1..=MAX_PDF_BYTES as u64).contains(&result.bytes)
-            || !valid_lower_hex_digest(&result.stamp_sha256)
-            || !valid_lower_hex_digest(&result.sha256)
+            || source_count != review.sources.len()
+            || result.review_digest != review_digest(&proposal.action, &proposal.metadata)?
         {
             return Err(changed());
         }
         Ok(result)
     }
 
-    pub(crate) fn fresh_stamp(&self) -> CoreResult<ItemStamp> {
-        self.check_stamp(&PinnedPath::open(&self.path)?)
+    pub(crate) fn validate(&self) -> CoreResult<()> {
+        validate_pdf_path(&self.path)?;
+        let valid_pages = match &self.source_page_counts {
+            None => (1..=worker::MAX_IMAGES as u32).contains(&self.page_count),
+            Some(counts) => merge::verified_page_count(counts) == Some(self.page_count),
+        };
+        if !valid_pages
+            || !(1..=MAX_PDF_BYTES as u64).contains(&self.bytes)
+            || [&self.review_digest, &self.sha256, &self.stamp_sha256]
+                .into_iter()
+                .any(|digest| !valid_lower_hex_digest(digest))
+        {
+            return Err(changed());
+        }
+        Ok(())
     }
 
-    fn check_stamp(&self, pinned: &PinnedPath) -> CoreResult<ItemStamp> {
-        let stamp = ItemStamp::read_pinned(pinned)?;
+    pub(crate) fn verify_current(&self, cancelled: &AtomicBool) -> CoreResult<()> {
+        let pinned = PinnedPath::open(&self.path)?;
+        self.verify_file(&pinned, cancelled)
+    }
+
+    pub(crate) fn check_stamp(&self, stamp: &ItemStamp) -> CoreResult<()> {
         if stamp.regular_file_bytes() != Some(self.bytes)
             || stamp.stamp_digest()? != self.stamp_sha256
         {
             return Err(changed());
         }
-        Ok(stamp)
+        Ok(())
+    }
+
+    fn verify_file(&self, pinned: &PinnedPath, cancelled: &AtomicBool) -> CoreResult<()> {
+        self.check_stamp(&ItemStamp::read_pinned(pinned)?)?;
+        let (digest, size) =
+            pinned.digest_with_size_until(self.bytes, || cancelled.load(Ordering::Acquire))?;
+        self.check_stamp(&ItemStamp::read_pinned(pinned)?)?;
+        if digest != self.sha256 || size != self.bytes {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn evidence(&self) -> Evidence {
+        if let Some(counts) = &self.source_page_counts {
+            return Evidence::PdfMerged {
+                review_digest: self.review_digest.clone(),
+                sha256: self.sha256.clone(),
+                stamp_sha256: self.stamp_sha256.clone(),
+                bytes: self.bytes,
+                source_page_counts: counts.clone(),
+            };
+        }
+        Evidence::ImagePdfCreated {
+            review_digest: self.review_digest.clone(),
+            sha256: self.sha256.clone(),
+            stamp_sha256: self.stamp_sha256.clone(),
+            bytes: self.bytes,
+            page_count: self.page_count,
+        }
     }
 }
 
@@ -496,7 +633,16 @@ pub(crate) async fn execute(
     grant: &CapabilityGrant,
 ) -> CoreResult<ExecutionReceipt> {
     let review = Review::from_proposal(proposal)?;
-    let digest = review_digest(&proposal.metadata)?;
+    let (kind, _, _) = Kind::inputs(&proposal.action)?;
+    let digest = review_digest(&proposal.action, &proposal.metadata)?;
+    let resource = match kind {
+        Kind::Images => CapabilityResource::ImagePdf {
+            review_digest: digest.clone(),
+        },
+        Kind::Documents => CapabilityResource::PdfMerge {
+            review_digest: digest.clone(),
+        },
+    };
     if grant.task_id != proposal.task_id
         || grant.action_id != proposal.id
         || grant.domain != ExecutionDomain::Native
@@ -505,35 +651,45 @@ pub(crate) async fn execute(
         || grant.revoked
         || grant.remaining_uses != 0
         || grant.action_digest != crate::policy::approval_digest(proposal)?
-        || grant.resource
-            != (CapabilityResource::ImagePdf {
-                review_digest: digest.clone(),
-            })
+        || grant.resource != resource
         || grant.operations != [CapabilityOperation::Read, CapabilityOperation::Create].into()
     {
         return Err(invalid_review());
     }
 
-    let images = {
+    let (sources, source_hashes) = {
         let review = review.clone();
         bounded_stream_read(move |cancelled| {
             review.pin_destination()?;
-            review
-                .images
+            let sources = review
+                .sources
                 .iter()
-                .map(|image| image.capture(cancelled))
-                .collect::<CoreResult<Vec<_>>>()
+                .map(|source| source.capture(kind, cancelled))
+                .collect::<CoreResult<Vec<_>>>()?;
+            let hashes = (kind == Kind::Documents).then(|| {
+                sources
+                    .iter()
+                    .map(|source| hash(source))
+                    .collect::<Vec<_>>()
+            });
+            Ok((sources, hashes))
         })
         .await?
     };
-    let pdf = worker::compose(&images).await?;
-    let pages = worker::verify(&images, &pdf).await?;
-    if pages as usize != review.images.len() {
-        return Err(CoreError::VerificationFailed(
-            "The assembled PDF did not preserve the reviewed images in order".into(),
-        ));
-    }
-    drop(images);
+    let (pdf, pages, source_page_counts) = match kind {
+        Kind::Images => {
+            let pdf = worker::compose(&sources).await?;
+            let pages = worker::verify(&sources, &pdf).await?;
+            (pdf, pages, None)
+        }
+        Kind::Documents => {
+            let pdf = worker::merge(&sources).await?;
+            let counts = worker::verify_merge(&sources, &pdf).await?;
+            let pages = merge::verified_page_count(&counts).ok_or_else(changed)?;
+            (pdf, pages, Some(counts))
+        }
+    };
+    drop(sources);
 
     let (store, task_id, action_id, expiry) = (
         store.clone(),
@@ -553,9 +709,20 @@ pub(crate) async fn execute(
                         "The PDF approval expired before publication".into(),
                     ));
                 }
-                for image in &review.images {
+                for (index, source) in review.sources.iter().enumerate() {
                     check_cancelled(cancelled)?;
-                    image.pin()?;
+                    let pinned = source.pin()?;
+                    if let Some(hashes) = &source_hashes {
+                        let bytes = source.bytes(kind)?;
+                        let (digest, size) = pinned
+                            .digest_with_size_until(bytes, || cancelled.load(Ordering::Acquire))?;
+                        if digest != hashes[index]
+                            || size != bytes
+                            || ItemStamp::read_pinned(&pinned)? != source.stamp
+                        {
+                            return Err(changed());
+                        }
+                    }
                 }
                 review.pin_destination()?;
                 check_cancelled(cancelled)?;
@@ -589,13 +756,14 @@ pub(crate) async fn execute(
             return Err(changed());
         }
         Ok((
-            VerifiedImagePdf {
+            VerifiedPdf {
                 path: review.destination,
                 bytes,
                 stamp_sha256: stamp.stamp_digest()?,
                 review_digest: digest,
                 sha256,
                 page_count: pages,
+                source_page_counts,
             },
             rollback,
         ))
@@ -603,8 +771,15 @@ pub(crate) async fn execute(
     .await?;
 
     Ok(ExecutionReceipt {
-        executor: EXECUTOR.into(),
-        summary: format!("Created and checked {} PDF pages", output.page_count),
+        executor: kind.executor().into(),
+        summary: match kind {
+            Kind::Images => format!("Created and checked {} PDF pages", output.page_count),
+            Kind::Documents => format!(
+                "Merged {} PDFs and verified {} pages in order",
+                output.source_page_counts.as_ref().map_or(0, Vec::len),
+                output.page_count
+            ),
+        },
         transient_data: serde_json::to_value(output)?,
         rollback: Some(rollback),
     })
@@ -613,11 +788,12 @@ pub(crate) async fn execute(
 fn receipt_output(
     proposal: &ActionProposal,
     receipt: &ExecutionReceipt,
-) -> CoreResult<VerifiedImagePdf> {
-    if receipt.executor != EXECUTOR {
+) -> CoreResult<VerifiedPdf> {
+    let (kind, _, _) = Kind::inputs(&proposal.action)?;
+    if receipt.executor != kind.executor() {
         return Err(changed());
     }
-    VerifiedImagePdf::from_verified(proposal, &receipt.transient_data)
+    VerifiedPdf::from_verified(proposal, &receipt.transient_data)
 }
 
 pub(crate) async fn observe(
@@ -626,36 +802,26 @@ pub(crate) async fn observe(
 ) -> CoreResult<Observation> {
     let review = Review::from_proposal(proposal)?;
     let output = receipt_output(proposal, receipt)?;
+    let (kind, _, _) = Kind::inputs(&proposal.action)?;
     bounded_stream_read(move |cancelled| {
         check_cancelled(cancelled)?;
         let pinned = review.pin_output()?;
-        output.check_stamp(&pinned)?;
-        let mut digest = Sha256::new();
-        read_exact_file(&pinned, output.bytes, cancelled, |chunk| {
-            digest.update(chunk)
-        })?;
-        output.check_stamp(&review.pin_output()?)?;
-        let digest = format!("{:x}", digest.finalize());
-        if digest != output.sha256 {
-            return Err(changed());
-        }
+        output.verify_file(&pinned, cancelled)?;
+        output.check_stamp(&ItemStamp::read_pinned(&review.pin_output()?)?)?;
         Ok(Observation {
             observed_at: Utc::now(),
             provenance: Provenance::external(
                 ProvenanceSource::OperatingSystem,
-                "image_pdf_readback",
+                match kind {
+                    Kind::Images => "image_pdf_readback",
+                    Kind::Documents => "pdf_merge_readback",
+                },
             ),
             summary: format!(
                 "Verified the saved PDF with {} ordered pages",
                 output.page_count
             ),
-            evidence: vec![Evidence::ImagePdfCreated {
-                review_digest: output.review_digest,
-                sha256: digest,
-                stamp_sha256: output.stamp_sha256,
-                bytes: output.bytes,
-                page_count: output.page_count,
-            }],
+            evidence: vec![output.evidence()],
         })
     })
     .await
@@ -666,15 +832,46 @@ pub(crate) fn verify_output(
     receipt: &ExecutionReceipt,
     observation: &Observation,
 ) -> CoreResult<()> {
-    if !matches!(proposal.action, Action::ComposeImagePdf { .. }) {
+    if !supports(&proposal.action) {
         return Ok(());
     }
     let output = receipt_output(proposal, receipt)?;
-    if !matches!(observation.evidence.as_slice(),
-        [Evidence::ImagePdfCreated { review_digest, sha256, stamp_sha256, bytes, page_count }]
-            if review_digest == &output.review_digest && sha256 == &output.sha256
-                && stamp_sha256 == &output.stamp_sha256 && *bytes == output.bytes && *page_count == output.page_count)
-    {
+    let fields_match =
+        |review_digest: &String, sha256: &String, stamp_sha256: &String, bytes: &u64| {
+            review_digest == &output.review_digest
+                && sha256 == &output.sha256
+                && stamp_sha256 == &output.stamp_sha256
+                && *bytes == output.bytes
+        };
+    let matched = match observation.evidence.as_slice() {
+        [
+            Evidence::ImagePdfCreated {
+                review_digest,
+                sha256,
+                stamp_sha256,
+                bytes,
+                page_count,
+            },
+        ] => {
+            output.source_page_counts.is_none()
+                && fields_match(review_digest, sha256, stamp_sha256, bytes)
+                && *page_count == output.page_count
+        }
+        [
+            Evidence::PdfMerged {
+                review_digest,
+                sha256,
+                stamp_sha256,
+                bytes,
+                source_page_counts,
+            },
+        ] => {
+            fields_match(review_digest, sha256, stamp_sha256, bytes)
+                && output.source_page_counts.as_ref() == Some(source_page_counts)
+        }
+        _ => false,
+    };
+    if !matched {
         return Err(changed());
     }
     Ok(())
@@ -720,10 +917,13 @@ mod tests {
         prepare(&resolver, &mut proposal).await.unwrap();
         let review = Review::from_proposal(&proposal).unwrap();
         assert_eq!(
-            review.images[0].path,
+            review.sources[0].path,
             directory.join("submitted second.png")
         );
-        assert_eq!(review.images[1].path, directory.join("submitted first.jpg"));
+        assert_eq!(
+            review.sources[1].path,
+            directory.join("submitted first.jpg")
+        );
         assert!(preview(&proposal).unwrap().contains("1. "));
         assert!(!review.destination.exists());
         refresh(&resolver, &proposal).await.unwrap();
@@ -745,9 +945,13 @@ mod tests {
         fs::remove_file(&review.destination).unwrap();
         let replacement = directory.join("replacement.png");
         fs::write(&replacement, b"simulated second image").unwrap();
-        fs::rename(replacement, &review.images[0].path).unwrap();
+        fs::rename(replacement, &review.sources[0].path).unwrap();
         assert!(refresh(&resolver, &proposal).await.is_err());
-        assert!(review.images[0].capture(&AtomicBool::new(false)).is_err());
+        assert!(
+            review.sources[0]
+                .capture(Kind::Images, &AtomicBool::new(false))
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -763,19 +967,20 @@ mod tests {
         // independently prove raster, page count and order.
         let bytes = b"Simulated verified PDF bytes";
         fs::write(&review.destination, bytes).unwrap();
-        let output = VerifiedImagePdf {
+        let output = VerifiedPdf {
             path: review.destination.clone(),
             bytes: bytes.len() as u64,
             stamp_sha256: ItemStamp::read_pinned(&review.pin_output().unwrap())
                 .unwrap()
                 .stamp_digest()
                 .unwrap(),
-            review_digest: review_digest(&proposal.metadata).unwrap(),
+            review_digest: review_digest(&proposal.action, &proposal.metadata).unwrap(),
             sha256: hash(bytes),
             page_count: 2,
+            source_page_counts: None,
         };
         let mut receipt = ExecutionReceipt {
-            executor: EXECUTOR.into(),
+            executor: Kind::Images.executor().into(),
             summary: "Fixture".into(),
             transient_data: serde_json::to_value(output).unwrap(),
             rollback: None,

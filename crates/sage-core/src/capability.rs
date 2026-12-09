@@ -31,10 +31,15 @@ pub enum CapabilityResource {
     CompanionShare { review: crate::companion_devices::CompanionShareReview },
     AirDropShare { review_digest: String },
     LocalItemOpen { review_digest: String },
+    DocumentImage { review_digest: String },
     BrowserDownload { review_digest: String },
     PdfNavigation { review_digest: String },
+    SageWakeWord { revision: Uuid },
     ImagePdf { review_digest: String },
+    PdfMerge { review_digest: String },
     PdfTables { review_digest: String },
+    DocumentReview { review_digest: String },
+    PublicResearch { target: crate::public_research::Target },
     NetworkRoute {
         url: String,
     },
@@ -288,12 +293,33 @@ fn requirements(
         Action::ReadDocuments { .. } => return Err(CoreError::CapabilityRejected(
             "Document sets require individual authorized read capabilities".into(),
         )),
+        Action::RestoreWorkSession { .. } => return Err(CoreError::CapabilityRejected(
+            "Working-session restores require individual authorized opens".into(),
+        )),
+        Action::SaveWorkSession { .. } => (crate::workspace_capture::resource(), BTreeSet::from([Op::Observe, Op::Write])),
+        Action::InspectFileActivity { .. } => (crate::file_activity::grant_resource(), BTreeSet::from([Op::Read, Op::Observe])),
+        Action::InspectStoredData {} => (crate::stored_data::resource(), BTreeSet::from([Op::Read, Op::Observe])),
+        action @ Action::DisableSageFeature { .. } => (crate::sage_preferences::resource(action, metadata)?, BTreeSet::from([Op::Write, Op::Observe])),
         Action::OpenLocalItem { .. } => (
             CapabilityResource::LocalItemOpen { review_digest: crate::local_item_open::review_digest(metadata)? },
             BTreeSet::from([Op::Observe, Op::Control]),
         ),
+        Action::InsertDocumentImage { .. } => (
+            CapabilityResource::DocumentImage { review_digest: crate::document_image::review_digest(metadata)? },
+            BTreeSet::from([Op::Read, Op::Observe, Op::Control]),
+        ),
+        Action::SetEditorLineWrap { application, .. } => (
+            CapabilityResource::Application { identifier: application.clone() },
+            BTreeSet::from([Op::Observe, Op::Control]),
+        ),
         Action::WatchBrowserDownload { .. } => (
             CapabilityResource::BrowserDownload { review_digest: crate::browser_download::review_digest(metadata)? },
+            BTreeSet::from([Op::Observe]),
+        ),
+        Action::WatchEditor { .. } => (
+            CapabilityResource::Application {
+                identifier: crate::editor_watch::Review::from_metadata(metadata)?.target.identifier,
+            },
             BTreeSet::from([Op::Observe]),
         ),
         Action::ShowPdfMatch { .. } => (
@@ -301,11 +327,19 @@ fn requirements(
             BTreeSet::from([Op::Observe, Op::Control]),
         ),
         Action::ComposeImagePdf { .. } => (
-            CapabilityResource::ImagePdf { review_digest: crate::image_pdf::review_digest(metadata)? },
+            CapabilityResource::ImagePdf { review_digest: crate::pdf_assembly::review_digest(action, metadata)? },
+            BTreeSet::from([CapabilityOperation::Read, CapabilityOperation::Create]),
+        ),
+        Action::MergePdfDocuments { .. } => (
+            CapabilityResource::PdfMerge { review_digest: crate::pdf_assembly::review_digest(action, metadata)? },
             BTreeSet::from([Op::Read, Op::Create]),
         ),
         Action::ExportPdfTables { .. } => (
             CapabilityResource::PdfTables { review_digest: crate::pdf_tables::review_digest(metadata)? },
+            BTreeSet::from([Op::Read, Op::Create]),
+        ),
+        Action::ReviewDocumentCollection { .. } => (
+            CapabilityResource::DocumentReview { review_digest: crate::document_review::review_digest(metadata)? },
             BTreeSet::from([Op::Read, Op::Create]),
         ),
         Action::OpenConversation { id, .. } => (CapabilityResource::ConversationView {id:*id}, BTreeSet::from([Op::Observe,Op::Control])),
@@ -331,6 +365,9 @@ fn requirements(
             CapabilityResource::Setting { namespace:"sage".into(),key:"schedules".into() },
             BTreeSet::from([Op::Observe,Op::Create]),
         ),
+        Action::FindApplicationCapabilities { .. } => (
+            crate::application_capabilities::resource(), BTreeSet::from([Op::Observe]),
+        ),
         Action::InspectModelConnections {} | Action::SelectModelConnection { .. } => (
             CapabilityResource::Setting { namespace:"sage".into(), key:"models".into() },
             if matches!(action, Action::SelectModelConnection { .. }) {
@@ -352,11 +389,16 @@ fn requirements(
             CapabilityResource::NetworkRoute { url: url.clone() },
             BTreeSet::from([Op::Read, Op::Network]),
         ),
+        Action::ResearchPublic { .. } => (
+            crate::public_research::Target::from_action(action)?.resource(),
+            BTreeSet::from([Op::Read, Op::Network]),
+        ),
         Action::OrganizeFolder { organization } => (
             crate::folder_organization::capability_resource(organization, metadata)?,
             BTreeSet::from([Op::Read, Op::Observe]),
         ),
         Action::ReadFile { path, .. }
+        | Action::ReadImageText { path }
         | Action::ListDirectory { path, .. }
         | Action::SearchFiles { root: path, .. } => (
             CapabilityResource::File {
@@ -419,7 +461,7 @@ fn requirements(
                 BTreeSet::from([Op::Observe, Op::Control, Op::Network]),
             )
         }
-        Action::InspectBrowserPage {} => {
+        Action::InspectBrowserPage {} | Action::InspectBrowserForm {} => {
             let target: crate::browser_target::BrowserTarget =
                 serde_json::from_str(metadata.get("browser_target").ok_or_else(|| {
                     CoreError::CapabilityRejected("Paired browser target is missing".into())
@@ -448,6 +490,15 @@ fn requirements(
                     origin: target.origin,
                 },
                 BTreeSet::from([Op::Observe, Op::Control]),
+            )
+        }
+        Action::FillBrowserForm { .. } => {
+            // Entry targets an already paired document, including local forms.
+            // Public-fetch URL rules are for network destinations chosen by Sage.
+            let target = crate::browser_form::target_metadata(metadata)?;
+            (
+                CapabilityResource::BrowserOrigin { origin: target.origin },
+                BTreeSet::from([Op::Observe, Op::Control, Op::Network]),
             )
         }
         Action::SetBrowserControl { .. }
@@ -614,8 +665,10 @@ pub fn grant_to_wire(
         CapabilityResource::ConversationView {id} => Resource::ConversationView(id.to_string()),
         CapabilityResource::AirDropShare { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::AirDropReviewDigest(review_digest.clone()),
         CapabilityResource::LocalItemOpen { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::LocalItemReviewDigest(review_digest.clone()),
+        CapabilityResource::DocumentImage { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::DocumentImageReviewDigest(review_digest.clone()),
         CapabilityResource::BrowserDownload { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::BrowserDownloadReviewDigest(review_digest.clone()),
         CapabilityResource::PdfNavigation { review_digest } if crate::features::valid_lower_hex_digest(review_digest) => Resource::PdfNavigationReviewDigest(review_digest.clone()),
+        CapabilityResource::SageWakeWord { revision } if !revision.is_nil() => Resource::SageWakeWordRevision(revision.to_string()),
         CapabilityResource::File { canonical_path } => Resource::File(canonical_path.clone()),
         CapabilityResource::FilePair {
             source,

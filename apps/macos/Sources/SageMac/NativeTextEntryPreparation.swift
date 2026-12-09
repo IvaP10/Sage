@@ -13,6 +13,8 @@ struct NativeTextEntryAnchor: Codable, Equatable, Sendable {
     let selectionLocation: UInt64
     let selectionLength: UInt64
     let expectedSelectionLocation: UInt64
+    let selectionEdit: Bool?
+    let windowTitle: String?
 
     enum CodingKeys: String, CodingKey {
         case bindingID = "binding_id"
@@ -25,6 +27,8 @@ struct NativeTextEntryAnchor: Codable, Equatable, Sendable {
         case selectionLocation = "selection_location"
         case selectionLength = "selection_length"
         case expectedSelectionLocation = "expected_selection_location"
+        case selectionEdit = "selection_edit"
+        case windowTitle = "window_title"
     }
 }
 
@@ -140,6 +144,7 @@ actor NativeTextEntryPreparation {
         let identity: String
         let window: AXUIElement
         let windowContext: String
+        let windowTitle: String
         let value: String
         let selection: CFRange
     }
@@ -164,13 +169,15 @@ actor NativeTextEntryPreparation {
         return tokens.isDisjoint(with: ["pin", "otp", "ssn", "cvv", "cvc"])
     }
 
-    static func insertionPlan(original: String, selection: CFRange, text: String) throws -> (updated: String, caret: UInt64) {
+    static func insertionPlan(original: String, selection: CFRange, text: String,
+                              insertOnly: Bool = false) throws -> (updated: String, caret: UInt64) {
         guard !text.isEmpty, text.utf8.count <= 4_096, !text.contains("\0") else {
             throw NativeTextEntryError.textTooLong
         }
         let source = original as NSString
         guard selection.location >= 0,
               selection.length >= 0,
+              !insertOnly || selection.length == 0,
               selection.location <= source.length,
               selection.length <= source.length - selection.location else {
             throw NativeTextEntryError.invalidSelection
@@ -190,10 +197,11 @@ actor NativeTextEntryPreparation {
         return (updated, UInt64(selection.location + (text as NSString).length))
     }
 
-    func prepare(processID: pid_t, selector: NativeTextEntrySelector?, text: String) throws -> NativeTextEntryAnchor {
+    func prepare(processID: pid_t, selector: NativeTextEntrySelector?, text: String,
+                 selectionEdit: Bool = false) throws -> NativeTextEntryAnchor {
         try Task.checkCancellation()
         guard AXIsProcessTrusted() else { throw NativeTextEntryError.accessibilityRequired }
-        let field = try focusedField(expectedProcessID: processID)
+        let field = try focusedField(expectedProcessID: processID, selectionEdit: selectionEdit)
         try requireEligible(field)
         if let selector {
             guard selector.role == field.role,
@@ -201,12 +209,8 @@ actor NativeTextEntryPreparation {
                 throw NativeTextEntryError.targetChanged
             }
         }
-        guard field.value.utf8.count <= 1_048_576 else { throw NativeTextEntryError.unsupportedField }
-        guard isSettable(kAXValueAttribute as CFString, on: field.element),
-              isSettable(kAXSelectedTextRangeAttribute as CFString, on: field.element) else {
-            throw NativeTextEntryError.unsupportedField
-        }
-        let plan = try Self.insertionPlan(original: field.value, selection: field.selection, text: text)
+        let plan = try Self.insertionPlan(original: field.value, selection: field.selection, text: text,
+                                          insertOnly: selectionEdit)
         for id in preparedBindings.compactMap({ $0.value.permit.expiresAt <= Date() ? $0.key : nil }) { expire(id) }
         guard preparedBindings.count < 64 else {
             throw NativeTextEntryError.unsupportedField
@@ -222,7 +226,9 @@ actor NativeTextEntryPreparation {
             expectedValueSHA256: digest(plan.updated),
             selectionLocation: UInt64(field.selection.location),
             selectionLength: UInt64(field.selection.length),
-            expectedSelectionLocation: plan.caret
+            expectedSelectionLocation: plan.caret,
+            selectionEdit: selectionEdit ? true : nil,
+            windowTitle: selectionEdit && !field.windowTitle.isEmpty ? field.windowTitle : nil
         )
         preparedBindings[bindingID] = PreparedAXBinding(
             element: field.element, window: field.window, windowContext: field.windowContext,
@@ -247,7 +253,7 @@ actor NativeTextEntryPreparation {
             throw NativeTextEntryError.targetChanged
         }
         try binding.permit.validate(processID: processID, anchor: anchor, text: text)
-        let field = try focusedField(expectedProcessID: processID)
+        let field = try focusedField(expectedProcessID: processID, selectionEdit: anchor.selectionEdit == true)
         try requireEligible(field)
         guard CFEqual(binding.element, field.element),
               CFEqual(binding.window, field.window), binding.windowContext == field.windowContext,
@@ -268,7 +274,8 @@ actor NativeTextEntryPreparation {
               UInt64(field.selection.length) == anchor.selectionLength else {
             throw NativeTextEntryError.invalidSelection
         }
-        let plan = try Self.insertionPlan(original: field.value, selection: field.selection, text: text)
+        let plan = try Self.insertionPlan(original: field.value, selection: field.selection, text: text,
+                                          insertOnly: anchor.selectionEdit == true)
         guard digest(plan.updated) == anchor.expectedValueSHA256,
               plan.caret == anchor.expectedSelectionLocation else {
             throw NativeTextEntryError.targetChanged
@@ -284,7 +291,8 @@ actor NativeTextEntryPreparation {
         try binding.permit.consume(processID: processID, anchor: anchor, text: text)
         preparedBindings[anchor.bindingID] = binding
         try Task.checkCancellation()
-        let field = try focusedField(expectedProcessID: processID)
+        let selectionEdit = anchor.selectionEdit == true
+        let field = try focusedField(expectedProcessID: processID, selectionEdit: selectionEdit)
         try requireEligible(field)
         guard CFEqual(binding.element, field.element),
               CFEqual(binding.window, field.window), binding.windowContext == field.windowContext,
@@ -300,7 +308,8 @@ actor NativeTextEntryPreparation {
               UInt64(field.selection.length) == anchor.selectionLength else {
             throw NativeTextEntryError.invalidSelection
         }
-        let plan = try Self.insertionPlan(original: field.value, selection: field.selection, text: text)
+        let plan = try Self.insertionPlan(original: field.value, selection: field.selection, text: text,
+                                          insertOnly: selectionEdit)
         guard digest(plan.updated) == anchor.expectedValueSHA256,
               plan.caret == anchor.expectedSelectionLocation else {
             throw NativeTextEntryError.targetChanged
@@ -308,14 +317,20 @@ actor NativeTextEntryPreparation {
 
         try Task.checkCancellation()
         guard deadline > Date() else { throw NativeTextEntryError.targetChanged }
-        if anchor.expectedValueSHA256 != anchor.originalValueSHA256 {
+        if selectionEdit {
+            guard field.selection.length == 0,
+                  AXUIElementSetAttributeValue(field.element, kAXSelectedTextAttribute as CFString,
+                                               text as CFString) == .success else {
+                throw NativeTextEntryError.insertionFailed
+            }
+        } else if anchor.expectedValueSHA256 != anchor.originalValueSHA256 {
             _ = AXUIElementSetAttributeValue(
                 field.element,
                 kAXValueAttribute as CFString,
                 plan.updated as CFString
             )
         }
-        guard string(kAXValueAttribute as CFString, from: field.element) == plan.updated else {
+        guard fieldValue(field.element, selectionEdit: selectionEdit) == plan.updated else {
             throw NativeTextEntryError.insertionFailed
         }
         try Task.checkCancellation()
@@ -329,7 +344,7 @@ actor NativeTextEntryPreparation {
               ) == .success else {
             throw NativeTextEntryError.insertionFailed
         }
-        let readback = try focusedField(expectedProcessID: processID)
+        let readback = try focusedField(expectedProcessID: processID, selectionEdit: selectionEdit)
         guard CFEqual(readback.element, field.element),
               CFEqual(binding.window, readback.window), binding.windowContext == readback.windowContext,
               controlIdentity(readback, bindingID: anchor.bindingID) == anchor.controlID,
@@ -350,7 +365,7 @@ actor NativeTextEntryPreparation {
               binding.permit.anchor.controlID == controlID else {
             throw NativeTextEntryError.targetChanged
         }
-        let field = try focusedField(expectedProcessID: processID)
+        let field = try focusedField(expectedProcessID: processID, selectionEdit: binding.permit.anchor.selectionEdit == true)
         try requireEligible(field)
         guard CFEqual(binding.element, field.element),
               CFEqual(binding.window, field.window), binding.windowContext == field.windowContext,
@@ -368,7 +383,7 @@ actor NativeTextEntryPreparation {
         )
     }
 
-    private func focusedField(expectedProcessID: pid_t) throws -> FocusedField {
+    private func focusedField(expectedProcessID: pid_t, selectionEdit: Bool) throws -> FocusedField {
         let application = AXUIElementCreateApplication(expectedProcessID)
         AXUIElementSetMessagingTimeout(application, 0.5)
         guard let window = axElement(kAXFocusedWindowAttribute as CFString, from: application),
@@ -418,13 +433,14 @@ actor NativeTextEntryPreparation {
         guard Self.canTypeText(role: role, subrole: subrole, protected: protected, label: label) else {
             throw NativeTextEntryError.sensitiveField
         }
-        guard isSettable(kAXValueAttribute as CFString, on: element),
+        let editAttribute = selectionEdit ? kAXSelectedTextAttribute : kAXValueAttribute
+        guard isSettable(editAttribute as CFString, on: element),
               isSettable(kAXSelectedTextRangeAttribute as CFString, on: element),
               (attribute(kAXEnabledAttribute as CFString, from: element) as? NSNumber)?.boolValue != false,
               (attribute("AXVisible" as CFString, from: element) as? NSNumber)?.boolValue != false else {
             throw NativeTextEntryError.unsupportedField
         }
-        guard let value = string(kAXValueAttribute as CFString, from: element),
+        guard let value = fieldValue(element, selectionEdit: selectionEdit),
               value.utf8.count <= 1_048_576,
               let selection = selectedRange(from: element) else {
             throw NativeTextEntryError.unsupportedField
@@ -454,9 +470,15 @@ actor NativeTextEntryPreparation {
             identity: identity,
             window: window,
             windowContext: digest(title + "\u{1f}" + document),
+            windowTitle: title,
             value: value,
             selection: selection
         )
+    }
+
+    private func fieldValue(_ element: AXUIElement, selectionEdit: Bool) -> String? {
+        let raw = attribute(kAXValueAttribute as CFString, from: element)
+        return (raw as? String) ?? (selectionEdit ? (raw as? NSAttributedString)?.string : nil)
     }
 
     private func requireEligible(_ field: FocusedField) throws {

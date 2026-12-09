@@ -91,7 +91,7 @@ final class VoiceInputController {
             wakeStartupTask?.cancel()
             wakeStartupTask = nil
             wakeDetector?.pause()
-            if state == .wakeListening { stopCapture(nextState: .idle) }
+            if wakeCaptureActive { stopCapture(nextState: .idle) }
             return
         }
 
@@ -102,6 +102,8 @@ final class VoiceInputController {
         }
         resumeWakeListeningIfAuthorized()
     }
+
+    var wakeCaptureActive: Bool { state == .wakeListening || state == .listening(.wakeWord) }
 
     /// Called only by the explicit wake-word settings action.
     func enableWakeWordFromUserAction(phrase: String) async {

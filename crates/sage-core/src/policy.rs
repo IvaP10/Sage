@@ -30,10 +30,19 @@ pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: Risk
             | Action::ShareWithCompanion { .. }
             | Action::ShareWithDevice { .. }
             | Action::OpenLocalItem { .. }
+            | Action::InsertDocumentImage { .. }
+            | Action::SetEditorLineWrap { .. }
             | Action::WatchBrowserDownload { .. }
+            | Action::WatchEditor { .. }
             | Action::ShowPdfMatch { .. }
             | Action::ComposeImagePdf { .. }
+            | Action::ReadImageText { .. }
+            | Action::SaveWorkSession { .. }
+            | Action::InspectFileActivity { .. }
+            | Action::ResearchPublic { .. }
+            | Action::MergePdfDocuments { .. }
             | Action::ExportPdfTables { .. }
+            | Action::ReviewDocumentCollection { .. }
             | Action::InspectModelConnections {}
             | Action::SelectModelConnection { .. }
             | Action::SearchConversations { .. }
@@ -44,6 +53,8 @@ pub fn requires_explicit_user_approval(action: &Action, scoped: bool, risk: Risk
             | Action::ControlApplicationWindow { .. }
             | Action::InspectApplication { .. }
             | Action::InspectBrowserPage {}
+            | Action::InspectBrowserForm {}
+            | Action::FillBrowserForm { .. }
             | Action::SearchBrowserPage { .. }
             | Action::FindBrowserText { .. }
             | Action::ActivateBrowserControl { .. }
@@ -119,10 +130,33 @@ impl PolicyEngine {
             });
         }
 
+        if matches!(proposal.action, Action::ResearchPublic { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Consequential,
+                explanation: crate::public_research::approval(&proposal.action)?,
+                digest: approval_digest(proposal)?,
+            });
+        }
         if matches!(proposal.action, Action::InspectBrowserPage {}) {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Consequential,
                 explanation: "Read the active paired page's visible text and controls for this task. This does not click, type, submit, navigate or grant access to other pages.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if crate::browser_form::is_form(&proposal.action) {
+            let risk = if matches!(proposal.action, Action::InspectBrowserForm {}) {
+                RiskLevel::Sensitive
+            } else {
+                RiskLevel::Consequential
+            };
+            return Ok(PolicyDecision::RequireApproval {
+                risk,
+                explanation: if matches!(proposal.action, Action::InspectBrowserForm {}) {
+                    "Review the current paired form.".into()
+                } else {
+                    "Approve entry of the listed answers.".into()
+                },
                 digest: approval_digest(proposal)?,
             });
         }
@@ -133,6 +167,13 @@ impl PolicyEngine {
                 digest: approval_digest(proposal)?,
             });
         }
+        if matches!(proposal.action, Action::WatchEditor { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Review visible text in the exact editor below while it is focused. Sage uses the selected local model and shows suggestions in this chat.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
         if matches!(proposal.action, Action::ShowPdfMatch { .. }) {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Sensitive,
@@ -140,10 +181,10 @@ impl PolicyEngine {
                 digest: approval_digest(proposal)?,
             });
         }
-        if matches!(proposal.action, Action::ComposeImagePdf { .. }) {
+        if crate::pdf_assembly::supports(&proposal.action) {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Sensitive,
-                explanation: "Read the listed images in order and create the verified PDF at the reviewed destination.".into(),
+                explanation: "Read the listed sources in order and create a verified PDF at the reviewed location.".into(),
                 digest: approval_digest(proposal)?,
             });
         }
@@ -151,6 +192,13 @@ impl PolicyEngine {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Sensitive,
                 explanation: "Read the reviewed PDF and create a new workbook at the reviewed path.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::ReviewDocumentCollection { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Read the listed local documents and save one new cited review at the shown path.".into(),
                 digest: approval_digest(proposal)?,
             });
         }
@@ -228,6 +276,47 @@ impl PolicyEngine {
             return Ok(PolicyDecision::RequireApproval {
                 risk: RiskLevel::Consequential,
                 explanation: "Read the named foreground application's visible controls for this task. The snapshot stays in this task; this does not click, type, switch apps or grant continuing observation.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::FindApplicationCapabilities { .. })
+            && (!crate::application_capabilities::requests_lookup(&context.task_request)
+                || proposal.metadata.contains_key("streamed_prefix"))
+        {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Safe,
+                explanation: "Look up matching declarations and verified controls for installed apps.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::SaveWorkSession { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Store this reviewed working session in Sage's encrypted history. Reopening its files and links requires a fresh review.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::InspectFileActivity { .. }) {
+            if crate::file_activity::explicitly_scoped(proposal) {
+                return Ok(PolicyDecision::Allow { risk:RiskLevel::Safe });
+            }
+            return Ok(PolicyDecision::RequireApproval {
+                risk:RiskLevel::Sensitive,
+                explanation:"Review the exact date range and folder for the local activity report.".into(),
+                digest:approval_digest(proposal)?,
+            });
+        }
+        if crate::session_restore::historical_tab(proposal) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Reopen this exact address from the recorded working session.".into(),
+                digest: approval_digest(proposal)?,
+            });
+        }
+        if matches!(proposal.action, Action::ReadImageText { .. }) {
+            return Ok(PolicyDecision::RequireApproval {
+                risk: RiskLevel::Sensitive,
+                explanation: "Read this image with on-device text recognition.".into(),
                 digest: approval_digest(proposal)?,
             });
         }
@@ -316,6 +405,11 @@ pub fn classify(action: &Action) -> RiskLevel {
     match action {
         Action::SearchMemories { .. } | Action::RememberMemory { .. } | Action::UpdateMemory { .. } | Action::ForgetMemory { .. } => RiskLevel::Sensitive,
         Action::InspectDevicePreferences {} => RiskLevel::Safe,
+        Action::FindApplicationCapabilities { .. } => RiskLevel::Safe,
+        Action::SaveWorkSession { .. } => RiskLevel::Sensitive,
+        Action::InspectFileActivity { .. } => RiskLevel::Sensitive,
+        Action::InspectStoredData {} => RiskLevel::Safe,
+        Action::DisableSageFeature { .. } => RiskLevel::Safe,
         Action::SaveDevicePreference { .. } | Action::ForgetDevicePreference { .. } => RiskLevel::Sensitive,
         Action::ShareWithCompanion { .. } | Action::ShareWithDevice { .. } => RiskLevel::Consequential,
         Action::CreateSchedule { .. } => RiskLevel::Consequential,
@@ -328,6 +422,7 @@ pub fn classify(action: &Action) -> RiskLevel {
         | Action::OpenBrowserTab { .. }
         | Action::OpenConversation { .. } => RiskLevel::Safe,
         Action::ReadFile { .. }
+        | Action::ReadImageText { .. }
         | Action::ListDirectory { .. }
         | Action::SearchFiles { .. }
         | Action::CopyFile { .. }
@@ -371,6 +466,7 @@ pub(crate) fn prohibited_reason(action: &Action) -> Option<String> {
             None
         }
         Action::ReadFile { path, .. }
+        | Action::ReadImageText { path }
         | Action::ListDirectory { path, .. }
         | Action::OpenLocalItem { path, .. }
         | Action::WriteFile { path, .. }
@@ -388,7 +484,11 @@ pub(crate) fn prohibited_reason(action: &Action) -> Option<String> {
         Action::ShowPdfMatch { path: Some(path), .. } => protected_path_reason(path),
         Action::ComposeImagePdf { images, destination } => images.paths().unwrap_or_default().iter()
             .find_map(|path| protected_path_reason(path)).or_else(|| protected_path_reason(destination)),
+        Action::MergePdfDocuments { documents, destination } => documents.iter()
+            .chain(std::iter::once(destination)).find_map(|path| protected_path_reason(path)),
         Action::ExportPdfTables { source, destination } => source.iter().chain(destination)
+            .find_map(|path| protected_path_reason(path)),
+        Action::ReviewDocumentCollection { review } => review.folder.iter().chain(&review.destination)
             .find_map(|path| protected_path_reason(path)),
         Action::CopyFile {
             source,
@@ -440,6 +540,9 @@ pub fn approval_digest(proposal: &ActionProposal) -> CoreResult<String> {
 }
 
 pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
+    if matches!(proposal.action, Action::SaveWorkSession { .. }) { return crate::workspace_capture::preview(proposal); }
+    if matches!(proposal.action, Action::InspectFileActivity { .. }) { return crate::file_activity::preview(proposal); }
+    if crate::browser_form::is_form(&proposal.action) { return crate::browser_form::preview(proposal); }
     if matches!(proposal.action, Action::OrganizeFolder { .. }) {
         return crate::folder_organization::preview(proposal);
     }
@@ -450,10 +553,14 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
     if crate::model_control::is_control(&proposal.action) { return crate::model_control::preview(proposal); }
     if matches!(proposal.action,Action::OpenConversation { .. }) { return crate::conversation_navigation::preview(proposal); }
     if matches!(proposal.action, Action::OpenLocalItem { .. }) { return crate::local_item_open::preview(proposal); }
+    if matches!(proposal.action, Action::InsertDocumentImage { .. }) { return crate::document_image::preview(proposal); }
+    if matches!(proposal.action, Action::SetEditorLineWrap { .. }) { return crate::editor_line_wrap::preview(proposal); }
     if matches!(proposal.action, Action::WatchBrowserDownload { .. }) { return crate::browser_download::preview(proposal); }
+    if matches!(proposal.action, Action::WatchEditor { .. }) { return crate::editor_watch::preview(proposal); }
     if matches!(proposal.action, Action::ShowPdfMatch { .. }) { return crate::pdf_navigation::preview(proposal); }
-    if matches!(proposal.action, Action::ComposeImagePdf { .. }) { return crate::image_pdf::preview(proposal); }
+    if crate::pdf_assembly::supports(&proposal.action) { return crate::pdf_assembly::preview(proposal); }
     if matches!(proposal.action, Action::ExportPdfTables { .. }) { return crate::pdf_tables::preview(proposal); }
+    if matches!(proposal.action, Action::ReviewDocumentCollection { .. }) { return crate::document_review::preview(proposal); }
     if crate::conversation_control::is_control(&proposal.action) {
         return crate::conversation_control::preview(proposal);
     }
@@ -513,6 +620,16 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
         filter,
     } = &proposal.action
     {
+        if let Some(filter) = filter.as_ref()
+            && filter.origin == Some(crate::execution::search::FileOrigin::Screenshot)
+            && let Some(window) = &filter.timestamp
+        {
+            let depth = if filter.top_level { "This folder only" } else { "Includes eligible subfolders" };
+            return Ok(format!(
+                "Find saved screenshots in {}\nCreated from {} until {}\n{depth}\nMaximum results {}\nSage reads file metadata for this search.",
+                root.display(), window.from.to_rfc3339(), window.before.to_rfc3339(), max_results,
+            ));
+        }
         let query = if query.is_empty() { "Metadata only".to_owned() } else { serde_json::to_string(query)? };
         let filter = filter.as_ref().map(serde_json::to_string).transpose()?
             .map(|encoded| format!("\nFile filters: {encoded}")).unwrap_or_default();
@@ -798,11 +915,23 @@ pub fn prepared_preview(proposal: &ActionProposal) -> CoreResult<String> {
         anchor.validate()?;
         if anchor.process_id == 0
             || proposal.target_resource != target.identifier
+            || anchor.selection_edit != crate::plan_bindings::verified_insertion(proposal)
             || anchor.expected_selection_location
                 != anchor.selection_location + text.encode_utf16().count() as u64
         {
             return Err(CoreError::PermissionRequired(
                 "Focused text-entry approval does not match the prepared app and selection".into(),
+            ));
+        }
+        if anchor.selection_edit {
+            let window = anchor.window_title.as_ref().map(|title| format!(" in the window {title:?}")).unwrap_or_default();
+            return Ok(format!(
+                "Insert the verified text at the cursor in the focused {} labeled {}{} in {}\nText: {}\nApproval binds this exact text, cursor, existing value and signed application. The app may react to the insertion.",
+                anchor.role.replace('_', " "),
+                anchor.label,
+                window,
+                target.identifier,
+                serde_json::to_string(text)?
             ));
         }
         return Ok(format!(
@@ -1156,6 +1285,10 @@ pub fn action_preview(action: &Action) -> CoreResult<String> {
             "Read {} (up to {} bytes). Provider disclosure requires a separate decision.",
             path.display(),
             max_bytes
+        ),
+        Action::ReadImageText { path } => format!(
+            "Recognize text in {} using the local image reader. This approval covers one image up to 16 MiB.",
+            path.display()
         ),
         Action::ListDirectory {
             path, page_size, ..

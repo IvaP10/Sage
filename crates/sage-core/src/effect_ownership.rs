@@ -49,15 +49,24 @@ impl Footprint {
                 .or_insert(access);
         };
         match (&prepared.intent.proposal.action, &prepared.target) {
-            (Action::ComposeImagePdf { .. }, PreparedTarget::ImagePdf { review }) => {
-                for image in &review.images {
-                    add(format!("file-identity:{}", image.stamp.identity_key()), Access::Shared);
+            (Action::ComposeImagePdf { .. }, PreparedTarget::ImagePdf { review })
+            | (Action::MergePdfDocuments { .. }, PreparedTarget::PdfMerge { review }) => {
+                for source in &review.sources {
+                    add(format!("file-identity:{}", source.stamp.identity_key()), Access::Shared);
                 }
                 add(file_key(&review.destination, None), Access::Exclusive);
                 add(add_parent_namespace(&review.destination)?, Access::Shared);
             }
             (Action::ExportPdfTables { .. }, PreparedTarget::PdfTables { review }) => {
                 add(format!("file-identity:{}", review.stamp.identity_key()), Access::Shared);
+                add(file_key(&review.destination, None), Access::Exclusive);
+                add(add_parent_namespace(&review.destination)?, Access::Shared);
+            }
+            (Action::ReviewDocumentCollection { .. }, PreparedTarget::DocumentReview { review }) => {
+                for key in review.source_identities() {
+                    add(format!("file-identity:{key}"), Access::Shared);
+                }
+                add(namespace_key(&review.folder), Access::Shared);
                 add(file_key(&review.destination, None), Access::Exclusive);
                 add(add_parent_namespace(&review.destination)?, Access::Shared);
             }
@@ -69,11 +78,27 @@ impl Footprint {
                 add(review.lock_key(), Access::Shared);
                 add(file_key(&review.canonical_path, None), Access::Shared);
             }
+            (Action::WatchEditor { .. }, PreparedTarget::EditorWatch { review }) => {
+                add("native:editor-watch".into(), Access::Exclusive);
+                add(format!("application:{}", review.target.identifier), Access::Shared);
+            }
             (Action::OpenLocalItem { path, .. }, PreparedTarget::LocalItemOpen { review }) if path == &review.path => {
                 // Focus must settle in the exact app while its selected item is stable.
                 add("desktop:foreground".into(), Access::Exclusive);
                 add(format!("application:{}", review.application.identifier), Access::Exclusive);
                 add(format!("file-identity:{}", review.stamp.identity_key()), Access::Shared);
+            }
+            (Action::InsertDocumentImage { .. }, PreparedTarget::DocumentImage { review }) => {
+                add("desktop:foreground".into(), Access::Shared);
+                add(format!("application:{}", review.target.identifier), Access::Exclusive);
+                add(format!("file-identity:{}", review.stamp.identity_key()), Access::Shared);
+                if let Some(path) = &review.anchor.document_path {
+                    add(file_key(path, None), Access::Exclusive);
+                }
+            }
+            (Action::SetEditorLineWrap { .. }, PreparedTarget::Application { identity }) => {
+                add("desktop:foreground".into(), Access::Exclusive);
+                add(format!("application:{}", identity.identifier), Access::Exclusive);
             }
             (Action::ShareWithDevice { .. }, PreparedTarget::AirDropShare { .. }) => {
                 add("sage:airdrop".into(), Access::Exclusive);
@@ -86,6 +111,29 @@ impl Footprint {
             (Action::OpenConversation { .. }, PreparedTarget::SageState {key}) if key=="conversation_view" => {
                 add("sage:conversation_view".into(),Access::Exclusive);
                 add("sage:conversations".into(),Access::Shared);
+            }
+            (Action::FindApplicationCapabilities { .. }, PreparedTarget::SageState { key })
+                if key == crate::application_capabilities::RESOURCE =>
+            {
+                add("sage:installed_application_capabilities".into(), Access::Shared);
+            }
+            (Action::SaveWorkSession { .. }, PreparedTarget::SageState { key })
+                if key == crate::workspace_capture::RESOURCE_KEY =>
+            {
+                add(format!("sage:{key}"), Access::Exclusive);
+            }
+            (Action::InspectFileActivity { .. }, PreparedTarget::SageState { key })
+                if key == crate::file_activity::RESOURCE =>
+            {
+                add(format!("sage:{key}"), Access::Shared);
+            }
+            (Action::InspectStoredData {}, PreparedTarget::SageState { key })
+                if key == crate::stored_data::RESOURCE =>
+            {
+                add(format!("sage:{key}"), Access::Shared);
+            }
+            (Action::DisableSageFeature { .. }, PreparedTarget::SageState { key }) => {
+                add(format!("sage:{key}"), Access::Exclusive);
             }
             (action, PreparedTarget::SageState { key }) if crate::memory_control::is_control(action) && key == crate::memory_control::RESOURCE_KEY => {
                 add("sage:memories".into(), if crate::memory_control::is_read(action) { Access::Shared } else { Access::Exclusive });
@@ -137,7 +185,7 @@ impl Footprint {
                 );
             }
             (
-                Action::ReadFile { path, .. },
+                Action::ReadFile { path, .. } | Action::ReadImageText { path },
                 PreparedTarget::File {
                     path: prepared_path,
                     before,
@@ -252,6 +300,15 @@ impl Footprint {
                 add(file_key(second, Some(second_before)), Access::Shared);
             }
             (
+                Action::ResearchPublic { .. },
+                PreparedTarget::PublicResearch { target },
+            ) if crate::public_research::Target::from_action(&prepared.intent.proposal.action)? == *target => {
+                for route in &target.routes {
+                    let parsed = crate::network::public_url(route)?;
+                    add(format!("network:{}", parsed.origin().ascii_serialization()), Access::Shared);
+                }
+            }
+            (
                 Action::FetchPublic {
                     url: requested_url, ..
                 },
@@ -321,6 +378,8 @@ impl Footprint {
             (
                 Action::NavigateUrl { .. }
                 | Action::InspectBrowserPage {}
+                | Action::InspectBrowserForm {}
+                | Action::FillBrowserForm { .. }
                 | Action::SearchBrowserPage { .. }
                 | Action::FindBrowserText { .. }
                 | Action::FollowBrowserLink { .. }
@@ -340,7 +399,7 @@ impl Footprint {
                     "desktop:foreground".into(),
                     if matches!(
                         prepared.intent.proposal.action,
-                        Action::InspectBrowserPage {}
+                        Action::InspectBrowserPage {} | Action::InspectBrowserForm {}
                     ) {
                         Access::Shared
                     } else {

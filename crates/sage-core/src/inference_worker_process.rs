@@ -24,18 +24,19 @@ use sage_inference_protocol::{
     MAX_QWEN35_GENERATION_OUTPUT_BYTES, MAX_QWEN35_GENERATION_PREVIEW_CHUNK_BYTES,
     MAX_QWEN35_GENERATION_TOKENS, MAX_QWEN35_PROMPT_CHUNK_BYTES, MAX_QWEN35_SCHEMA_BYTES,
     MAX_QWEN35_SYSTEM_MESSAGE_BYTES, MAX_QWEN35_USER_MESSAGE_BYTES, QWEN35_GENERATE_FEATURE_NAME,
-    QWEN35_GENERATION_PREVIEW_FEATURE_NAME, Qwen35PromptField, qwen35_generation_payload_sha256,
-    sha256_hex,
+    QWEN35_GENERATION_PREVIEW_FEATURE_NAME, Qwen35PromptField, Qwen35RgbShape,
+    qwen35_generation_payload_sha256, qwen35_visual_payload_sha256, sha256_hex,
 };
 #[cfg(feature = "qwen35-worker-load")]
 use sage_inference_protocol::{
     MAX_QWEN35_MODEL_MEMORY_BYTES, QWEN35_ADMITTED_CONTEXT_TOKENS,
     QWEN35_CANDIDATE_LOAD_FEATURE_NAME,
 };
+#[cfg(all(test, feature = "qwen35-worker-verification"))]
+use sage_model_package::QWEN35_PACKAGE_ARTIFACTS;
 #[cfg(feature = "qwen35-worker-verification")]
 use sage_model_package::{
-    QWEN35_PACKAGE_ARTIFACTS, Qwen35PackageManifest, VerifiedQwen35Package,
-    application_trusted_qwen35_package_keys,
+    Qwen35PackageManifest, VerifiedQwen35Package, application_trusted_qwen35_package_keys,
 };
 use sage_worker_fd::InheritedReadOnlyFiles;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -270,8 +271,10 @@ async fn launch_with_features(
     if request_qwen35_generation_previews && !request_qwen35_generation {
         bail!("Qwen answer previews require generation");
     }
-    if request_qwen35_package_verification && files.len() != QWEN35_PACKAGE_ARTIFACT_COUNT {
-        bail!("Qwen package verification requires exactly six inherited artifact handles");
+    if request_qwen35_package_verification
+        && !matches!(files.len(), 1 | 2 | QWEN35_PACKAGE_ARTIFACT_COUNT)
+    {
+        bail!("The Qwen package has an unsupported number of inherited artifacts");
     }
     let challenge = random_challenge()?;
     let inherited = InheritedReadOnlyFiles::duplicate(files)
@@ -664,6 +667,12 @@ pub struct LoadedQwen35CandidateWorker {
     load_receipt: Qwen35WorkerLoadReceipt,
 }
 
+#[cfg(feature = "qwen35-worker-generate")]
+pub struct Qwen35VisualInput<'a> {
+    pub shape: Qwen35RgbShape,
+    pub pixels: &'a [u8],
+}
+
 #[cfg(feature = "qwen35-worker-load")]
 impl LoadedQwen35CandidateWorker {
     pub fn package_receipt(&self) -> &Qwen35WorkerPackageReceipt {
@@ -715,7 +724,49 @@ impl LoadedQwen35CandidateWorker {
         user_message: &str,
         output_schema: &serde_json::Value,
         maximum_new_tokens: u16,
+        on_answer_preview: F,
+    ) -> anyhow::Result<(Self, String)>
+    where
+        F: FnMut(&str) + Send,
+    {
+        self.generate_qwen35_turn(
+            system_message, user_message, output_schema, maximum_new_tokens, on_answer_preview, None,
+        ).await
+    }
+
+    #[cfg(feature = "qwen35-worker-generate")]
+    pub fn supports_visual_evidence(&self) -> bool {
+        self.package_receipt.artifacts.iter().any(|artifact| {
+            artifact.name == sage_model_package::QWEN35_GGUF_PROJECTOR_ARTIFACT
+        })
+    }
+
+    #[cfg(feature = "qwen35-worker-generate")]
+    pub async fn generate_visual_evidence(
+        self,
+        system_message: &str,
+        user_message: &str,
+        output_schema: &serde_json::Value,
+        maximum_new_tokens: u16,
+        image: Qwen35VisualInput<'_>,
+    ) -> anyhow::Result<(Self, String)> {
+        if !self.supports_visual_evidence() {
+            bail!("This signed model package has no vision projector");
+        }
+        self.generate_qwen35_turn(
+            system_message, user_message, output_schema, maximum_new_tokens, |_| {}, Some(image),
+        ).await
+    }
+
+    #[cfg(feature = "qwen35-worker-generate")]
+    async fn generate_qwen35_turn<F>(
+        self,
+        system_message: &str,
+        user_message: &str,
+        output_schema: &serde_json::Value,
+        maximum_new_tokens: u16,
         mut on_answer_preview: F,
+        image: Option<Qwen35VisualInput<'_>>,
     ) -> anyhow::Result<(Self, String)>
     where
         F: FnMut(&str) + Send,
@@ -737,11 +788,20 @@ impl LoadedQwen35CandidateWorker {
         }
         let schema_text = checked_qwen35_output_schema(system_message, output_schema)?;
         let generation_id = random_challenge()?;
-        let payload_sha256 = qwen35_generation_payload_sha256(
-            schema_text.as_bytes(),
-            system_message.as_bytes(),
-            user_message.as_bytes(),
-        );
+        let (visual_image, image_base64, payload_sha256) = if let Some(image) = image {
+            use base64::Engine;
+            if image.shape.byte_count() != Some(image.pixels.len())
+                || !system_message.ends_with(&format!("{}{schema_text}", sage_inference_protocol::QWEN35_RECORD_SCHEMA_SEPARATOR))
+            {
+                bail!("Qwen visual input requires bounded RGB pixels and a closed evidence schema");
+            }
+            let encoded = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(image.pixels));
+            let digest = qwen35_visual_payload_sha256(schema_text.as_bytes(), system_message.as_bytes(), user_message.as_bytes(), image.shape, encoded.as_bytes());
+            (Some(image.shape), Some(encoded), digest)
+        } else {
+            let digest = qwen35_generation_payload_sha256(schema_text.as_bytes(), system_message.as_bytes(), user_message.as_bytes());
+            (None, None, digest)
+        };
         let begin_sequence = worker.next_sequence;
         let begin = WorkerRequest::BeginQwen35Generation {
             protocol_version: PROTOCOL_VERSION,
@@ -752,6 +812,7 @@ impl LoadedQwen35CandidateWorker {
             schema_bytes: u32::try_from(schema_text.len())?,
             system_message_bytes: u32::try_from(system_message.len())?,
             user_message_bytes: u32::try_from(user_message.len())?,
+            visual_image,
             payload_sha256,
         };
         write_frame(&mut worker.stdin, &serde_json::to_vec(&begin)?).await?;
@@ -790,6 +851,9 @@ impl LoadedQwen35CandidateWorker {
             user_message,
         )
         .await?;
+        if let Some(encoded) = image_base64 {
+            send_qwen35_prompt_chunks(&mut worker, &generation_id, Qwen35PromptField::ImageRgbBase64, &encoded).await?;
+        }
 
         let generation_sequence = worker.next_sequence;
         let generate = WorkerRequest::GenerateQwen35 {
@@ -847,7 +911,13 @@ fn checked_qwen35_output_schema(
     if schema_text.is_empty() || schema_text.len() > MAX_QWEN35_SCHEMA_BYTES {
         bail!("Qwen planner schema is outside its byte bound");
     }
-    if !system_message.ends_with(&format!("\n\nClosed output schema:\n{schema_text}")) {
+    if ![
+        "\n\nClosed output schema:\n",
+        sage_inference_protocol::QWEN35_RECORD_SCHEMA_SEPARATOR,
+    ]
+    .into_iter()
+    .any(|separator| system_message.ends_with(&format!("{separator}{schema_text}")))
+    {
         bail!("Qwen system prompt and constrained output schema do not match");
     }
     Ok(schema_text)
@@ -1066,12 +1136,9 @@ impl Qwen35GenerationOutputCollector {
     }
 }
 
-/// Launch the bundled worker with six caller-opened read-only package files.
-/// Sage validates the signed manifest locally and in the isolated worker. On
-/// success, the returned object keeps the child and its verified file handles
-/// alive for a later first-party loader protocol. Files must be supplied in
-/// `QWEN35_PACKAGE_ARTIFACTS` order. This verifies their bytes at that time; it
-/// does not make a mutable backing file immutable for later tensor import.
+/// Launch the bundled worker with caller-opened read-only package files in
+/// the signed profile's artifact order. The worker authenticates and retains
+/// those artifacts. GGUF bytes are held in a private immutable snapshot.
 #[cfg(feature = "qwen35-worker-verification")]
 pub async fn launch_verified_qwen35_package(
     manifest_json: &str,
@@ -1081,16 +1148,64 @@ pub async fn launch_verified_qwen35_package(
     launch_verified_qwen35_package_at(&executable, manifest_json, artifacts).await
 }
 
+/// Read an explicit local package directory using one retained directory FD.
+/// Artifact names and their order come only from the verified manifest profile.
+#[cfg(all(unix, feature = "qwen35-worker-load"))]
+pub async fn load_signed_qwen35_package_directory(
+    directory: PathBuf,
+    expected_manifest: Option<&str>,
+) -> anyhow::Result<LoadedQwen35CandidateWorker> {
+    use sage_model_package::QWEN35_PACKAGE_MANIFEST_FILE;
+    use std::io::Read;
+
+    let expected_manifest = expected_manifest.map(str::to_owned);
+    let (manifest, artifacts) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        let read_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+        if !directory.is_absolute() {
+            bail!("Choose an absolute model package directory");
+        }
+        let folder = open(directory.as_path(), read_flags | OFlags::DIRECTORY, Mode::empty())?;
+        let open_file = |name| -> anyhow::Result<File> {
+            let file = File::from(openat(&folder, name, read_flags, Mode::empty())?);
+            if !file.metadata()?.is_file() {
+                bail!("Model package must contain regular files");
+            }
+            Ok(file)
+        };
+        let mut manifest = String::new();
+        open_file(QWEN35_PACKAGE_MANIFEST_FILE)?
+            .take((MAX_FRAME_BYTES + 1) as u64)
+            .read_to_string(&mut manifest)?;
+        if manifest.is_empty() || manifest.len() > MAX_FRAME_BYTES {
+            bail!("Model package manifest exceeds its allowed size");
+        }
+        let parsed: Qwen35PackageManifest = serde_json::from_str(&manifest)?;
+        let package = parsed.verify_signature(&application_trusted_qwen35_package_keys()?)?;
+        if expected_manifest.as_deref().is_some_and(|expected| expected != package.manifest_sha256()) {
+            bail!("The saved model package has changed. Select its folder again to review the new model");
+        }
+        let artifacts = package.profile().artifact_names().iter().map(|&name| open_file(name))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok((manifest, artifacts))
+    }).await.context("Read local model package")??;
+    let files: Vec<&File> = artifacts.iter().collect();
+    let worker = timeout(
+        Duration::from_secs(90),
+        launch_verified_qwen35_package(&manifest, &files),
+    )
+    .await
+    .context("Local model package verification timed out")??;
+    worker.load_candidate().await
+}
+
 #[cfg(feature = "qwen35-worker-verification")]
 async fn launch_verified_qwen35_package_at(
     executable: &Path,
     manifest_json: &str,
     artifacts: &[&File],
 ) -> anyhow::Result<VerifiedQwen35PackageWorker> {
-    if artifacts.len() != QWEN35_PACKAGE_ARTIFACT_COUNT
-        || manifest_json.is_empty()
-        || manifest_json.len() > MAX_FRAME_BYTES
-    {
+    if manifest_json.is_empty() || manifest_json.len() > MAX_FRAME_BYTES {
         bail!("Qwen package request is outside its bounded input shape");
     }
     let manifest = serde_json::from_str::<Qwen35PackageManifest>(manifest_json)
@@ -1100,6 +1215,9 @@ async fn launch_verified_qwen35_package_at(
     let package = manifest
         .verify_signature(&trusted_keys)
         .context("verify the Qwen package against Sage's build-embedded trust roots")?;
+    if artifacts.len() != package.profile().artifact_names().len() {
+        bail!("Inherited model file count differs from the signed model profile");
+    }
 
     let mut worker = launch_with_features(
         executable,
@@ -1116,7 +1234,7 @@ async fn launch_verified_qwen35_package_at(
         challenge: worker.challenge.clone(),
         sequence,
         manifest_json: manifest_json.to_owned(),
-        artifact_slots: [0, 1, 2, 3, 4, 5],
+        artifact_slots: (0..artifacts.len() as u8).collect(),
     };
     write_frame(&mut worker.stdin, &serde_json::to_vec(&request)?).await?;
     let response =
@@ -1169,13 +1287,16 @@ fn validate_qwen35_package_receipt(
         || manifest_sha256 != package.manifest_sha256()
         || key_id != package.key_id()
         || checkpoint_revision != package.checkpoint_revision()
-        || artifacts.len() != QWEN35_PACKAGE_ARTIFACT_COUNT
-        || artifact_files.len() != QWEN35_PACKAGE_ARTIFACT_COUNT
+        || artifacts.len() != package.profile().artifact_names().len()
+        || artifact_files.len() != artifacts.len()
     {
         bail!("inference worker Qwen package receipt failed identity validation");
     }
-    for ((expected_name, file), receipt) in QWEN35_PACKAGE_ARTIFACTS
-        .into_iter()
+    for ((expected_name, file), receipt) in package
+        .profile()
+        .artifact_names()
+        .iter()
+        .copied()
         .zip(artifact_files)
         .zip(&artifacts)
     {
@@ -1809,6 +1930,99 @@ mod tests {
             .unwrap();
         assert!(status.success());
         drop(fixtures);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+    #[tokio::test]
+    #[ignore = "requires a sandbox-signed inference worker and a supported signed local GGUF"]
+    async fn core_loads_signed_gguf_and_generates_verified_json_in_the_worker() {
+        let directory = PathBuf::from(std::env::var_os("SAGE_QWEN35_SIGNED_PACKAGE_DIR").unwrap());
+        let mut worker = load_signed_qwen35_package_directory(directory.clone(), None)
+            .await
+            .unwrap();
+        worker.health_check().await.unwrap();
+        assert_eq!(worker.package_receipt().artifacts.len(), 1);
+        let package_hash = worker.package_receipt().manifest_sha256.clone();
+        assert_eq!(worker.load_receipt().manifest_sha256, package_hash);
+        assert_eq!(worker.load_receipt().checkpoint_revision.len(), 64);
+        eprintln!("Verified native package {package_hash} and loaded its text decoder");
+
+        let schema = crate::model::turn_schema(&[]);
+        let system = format!(
+            "Answer the user's question directly. Begin with the requested fact. Return one compact JSON object with actions set to [], answer set to your response, and goal set to a short description of the request.\n\nClosed output schema:\n{}",
+            serde_json::to_string(&schema).unwrap()
+        );
+        for (question, expected) in [
+            ("Which animal makes a meowing sound?", "cat"),
+            ("What is the capital of France?", "paris"),
+        ] {
+            let started = std::time::Instant::now();
+            let (retained, reply) = worker
+                .generate_planner_json(&system, question, &schema, 90)
+                .await
+                .unwrap();
+            worker = retained;
+            match crate::model::parse_turn(&reply, uuid::Uuid::new_v4()).unwrap() {
+                crate::model::ModelTurn::Answer(answer) => {
+                    assert!(
+                        answer.to_lowercase().contains(expected)
+                            && !answer.to_lowercase().contains("no animal"),
+                        "{answer}"
+                    );
+                    eprintln!(
+                        "Native answer ({:.2}s): {answer}",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                _ => panic!("Expected one answer from the local model"),
+            }
+        }
+        worker.health_check().await.unwrap();
+        assert!(
+            load_signed_qwen35_package_directory(directory, Some(&"0".repeat(64)))
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "qwen35-worker-generate"))]
+    #[tokio::test]
+    #[ignore = "requires a sandbox-signed inference worker and a signed GGUF vision package"]
+    async fn core_uses_signed_gguf_vision_for_image_evidence() {
+        let directory = PathBuf::from(std::env::var_os("SAGE_QWEN35_SIGNED_PACKAGE_DIR").unwrap());
+        let mut worker = load_signed_qwen35_package_directory(directory, None).await.unwrap();
+        assert!(worker.supports_visual_evidence());
+        assert_eq!(worker.package_receipt().artifacts.len(), 2);
+        let schema = serde_json::json!({"type":"object","additionalProperties":false,"required":["basis","response"],
+            "properties":{"basis":{"type":"string","minLength":1,"maxLength":384},
+                "response":{"type":"string","minLength":1,"maxLength":128}}});
+        let system = format!(
+            "Identify the requested fact from the attached image before answering. In basis, state what you see in the region the user asks about. In response, give the requested color as one word. Return one JSON object with basis and response.{}{schema}",
+            sage_inference_protocol::QWEN35_RECORD_SCHEMA_SEPARATOR,
+        );
+        let shape = Qwen35RgbShape { width: 256, height: 256 };
+        for (expected, color) in [("red", [240, 0, 0]), ("blue", [0, 50, 240])] {
+            let mut pixels = vec![255; shape.byte_count().unwrap()];
+            for row in 48..208 {
+                for column in 48..208 {
+                    let start = (row * usize::from(shape.width) + column) * 3;
+                    pixels[start..start + 3].copy_from_slice(&color);
+                }
+            }
+            let start = std::time::Instant::now();
+            let (retained, output) = worker.generate_visual_evidence(
+                &system, "What is the color of the large square in the center?", &schema, 140,
+                Qwen35VisualInput { shape, pixels: &pixels },
+            ).await.unwrap();
+            worker = retained;
+            let crate::model::ModelTurn::Answer(record) = crate::model::parse_turn(&output, uuid::Uuid::new_v4()).unwrap() else {
+                panic!("Visual observation returned an executable proposal");
+            };
+            let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+            assert_eq!(record["response"].as_str().unwrap().to_ascii_lowercase(), expected);
+            eprintln!("Visual evidence ({:.2}s): {record}", start.elapsed().as_secs_f64());
+        }
+        worker.health_check().await.unwrap();
     }
 
     #[cfg(feature = "qwen35-worker-verification")]

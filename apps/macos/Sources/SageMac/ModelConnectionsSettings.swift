@@ -13,13 +13,19 @@ struct ModelConnectionsSettings: View {
     var body: some View {
         SettingsCard(title: "Models", systemImage: "cpu") {
             if let state = model.modelConfiguration, !state.storageLocked {
-                if !state.connections.isEmpty || state.startupAvailable {
+                Toggle("Cloud inference", isOn: Binding(
+                    get: { !state.cloudModelsDisabled },
+                    set: { enabled in model.setCloudInference(enabled, expectedRevision: state.revision) }
+                ))
+                .help("Allow approved model requests to leave this Mac")
+                if !state.connections.isEmpty || state.startupAvailable || state.nativePackageSaved {
                     HStack {
                         Text(selectionLabel(state))
                             .font(.system(size: 12))
                             .foregroundStyle(SageTheme.muted)
                         Spacer()
                         if state.selection == .modelSelectionConnection
+                            || state.selection == .modelSelectionNativePackage
                             || (state.selection == .modelSelectionStartup && state.startupAvailable) {
                             Button("Turn off") {
                                 model.selectModelConnection(.modelSelectionDisabled, expectedRevision: state.revision)
@@ -28,6 +34,24 @@ struct ModelConnectionsSettings: View {
                             .font(.system(size: 12))
                         }
                     }
+                }
+                if state.nativePackageSaved {
+                    let selected = state.selection == .modelSelectionNativePackage
+                    HStack(spacing: 10) {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selected ? SageTheme.accent : SageTheme.muted)
+                        Text("Sage Local · Qwen3.5").font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        if !selected && state.nativeImportAvailable {
+                            Button("Use") {
+                                model.selectModelConnection(.modelSelectionNativePackage, expectedRevision: state.revision)
+                            }
+                        }
+                        Button("Remove") { model.forgetNativeModel(expectedRevision: state.revision) }
+                            .help("Remove the saved package selection from Sage")
+                    }
+                    .padding(12)
+                    .background(SageTheme.hoverFill, in: RoundedRectangle(cornerRadius: 10))
                 }
                 if state.startupAvailable {
                     HStack(spacing: 10) {
@@ -46,7 +70,7 @@ struct ModelConnectionsSettings: View {
                 ForEach(state.connections, id: \.connectionID) { connection in
                     connectionRow(connection, state: state)
                 }
-                if state.connections.isEmpty && !state.startupAvailable {
+                if state.connections.isEmpty && !state.startupAvailable && !state.nativePackageSaved {
                     Text("No models connected")
                         .font(.system(size: 12)).foregroundStyle(SageTheme.muted)
                 }
@@ -65,10 +89,15 @@ struct ModelConnectionsSettings: View {
             }
 
             HStack {
-                Button("Add model") { model.openModelConnectionEditor() }
+                Button("Add connection") { model.openModelConnectionEditor() }
                     .buttonStyle(SagePrimaryButtonStyle())
                     .disabled(!model.modelSetupAvailable || model.pendingDecision != nil
                               || (model.modelConfiguration?.connections.count ?? 0) >= 8)
+                if let state = model.modelConfiguration, !state.storageLocked, state.nativeImportAvailable {
+                    Button("Load local model") { model.chooseNativeModel(expectedRevision: state.revision) }
+                        .buttonStyle(SageBorderedButtonStyle())
+                        .disabled(model.pendingDecision != nil)
+                }
                 Spacer()
                 Button { model.refreshModelConfiguration() } label: {
                     Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
@@ -152,6 +181,7 @@ struct ModelConnectionsSettings: View {
         switch state.selection {
         case .modelSelectionDisabled: return "Off"
         case .modelSelectionConnection: return "Active model"
+        case .modelSelectionNativePackage: return "Local model selected"
         case .modelSelectionStartup: return state.startupAvailable ? "Active model" : "No active model"
         default: return "No active model"
         }

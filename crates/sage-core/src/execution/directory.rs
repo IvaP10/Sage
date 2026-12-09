@@ -179,15 +179,16 @@ fn read_page(
                 "Directory names exceed the inspection's memory budget".into(),
             ));
         }
-        let kind = entry.file_type()?;
-        let kind = if kind.is_symlink() {
-            EntryKind::Symlink
-        } else if kind.is_dir() {
-            EntryKind::Directory
-        } else if kind.is_file() {
-            EntryKind::File
-        } else {
+        let kind = if crate::local_only::files::active()
+            && crate::local_only::files::check(&Path::new(path).join(&name)).is_err()
+        {
             EntryKind::Other
+        } else {
+            let kind = entry.file_type()?;
+            if kind.is_symlink() { EntryKind::Symlink }
+            else if kind.is_dir() { EntryKind::Directory }
+            else if kind.is_file() { EntryKind::File }
+            else { EntryKind::Other }
         };
         let (name, name_encoding) = display_name(&name);
         entries.push((

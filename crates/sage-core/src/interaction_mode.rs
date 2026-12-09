@@ -42,10 +42,17 @@ impl InteractionMode {
                     | Action::InspectDevicePreferences {}
                     | Action::SearchConversations { .. }
                     | Action::FetchPublic { .. }
+                    | Action::ResearchPublic { .. }
                     | Action::InspectApplication { .. }
+                    | Action::FindApplicationCapabilities { .. }
+                    | Action::InspectFileActivity { .. }
+                    | Action::InspectStoredData {}
                     | Action::InspectBrowserPage {}
+                    | Action::InspectBrowserForm {}
                     | Action::WatchBrowserDownload { .. }
+                    | Action::WatchEditor { .. }
                     | Action::ReadFile { .. }
+                    | Action::ReadImageText { .. }
                     | Action::ReadDocuments { .. }
                     | Action::ListDirectory { .. }
                     | Action::SearchFiles { .. }
@@ -65,10 +72,17 @@ impl InteractionMode {
                     | "inspect_device_preferences"
                     | "search_conversations"
                     | "fetch_public"
+                    | crate::public_research::TOOL
                     | "inspect_application"
+                    | crate::application_capabilities::TOOL
+                    | crate::file_activity::TOOL
+                    | crate::stored_data::TOOL
                     | "inspect_browser_page"
+                    | crate::browser_form::INSPECT
                     | "watch_browser_download"
+                    | crate::editor_watch::TOOL
                     | "read_file"
+                    | "read_image_text"
                     | "read_documents"
                     | "organize_folder"
                     | "list_directory"

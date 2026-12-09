@@ -112,6 +112,10 @@ final class AppModel {
 
     var connectionState: ConnectionState = .starting
     var tasks: [Sage_Ipc_V2_TaskUpdate] = []
+    private(set) var fileActivity: FileActivityPresentation?
+    var supportsFileActivity: Bool { connectionState == .connected && !storageLocked && client.supportsFileActivity }
+    private(set) var storedData: StoredDataPresentation?
+    var supportsStoredData: Bool { connectionState == .connected && client.supportsStoredData }
     private(set) var browserCompanionConnected = false
     private(set) var browserConnectionCheckedAt: Date?
     var timeline: [Sage_Ipc_V2_AgentEvent] = []
@@ -166,6 +170,8 @@ final class AppModel {
     var selectedConversationID: String? {
         didSet {
             if oldValue != selectedConversationID {
+                fileActivity = nil
+                storedData = nil
                 historyRequests.reset()
                 historyRefresh?.reset()
                 loadedHistoryConversationID = nil
@@ -299,12 +305,14 @@ final class AppModel {
     private var interactionModeSyncTask: Task<Void, Never>?
     private(set) var isSpeaking = false
     var wakeWordEnabled = UserDefaults.standard.object(forKey: "wakeWordEnabled") as? Bool ?? false
+    private var wakeWordRevision = UUID()
     var wakePhrase = UserDefaults.standard.string(forKey: "wakePhrase") ?? "Hey Sage"
     var spokenRepliesEnabled = UserDefaults.standard.object(forKey: "spokenRepliesEnabled") as? Bool ?? true
     var speechVoicePreference = UserDefaults.standard.string(forKey: "speechVoicePreference") ?? "system"
     private(set) var isSubmitting = false
     private(set) var draftActive = false
     private(set) var streamedResponses: [String: String] = [:]
+    private(set) var editorGuidance: [String: String] = [:]
     private(set) var stoppingTaskIDs: Set<String> = []
     private(set) var stoppingAllTasks = false
     var refreshNotice: String?
@@ -332,6 +340,7 @@ final class AppModel {
     @ObservationIgnored private var universalDictationStartup: Task<Void, Never>?
     private var voiceTurnGeneration = 0
     private var voiceRequestGenerations: [String: Int] = [:]
+    private var detachedVoiceRequestIDs: Set<String> = []
     private var voiceTaskGenerations: [String: Int] = [:]
     private var voiceSentenceBuffers: [String: ResponseSentenceBuffer] = [:]
     private var activeSpeechTaskID: String?
@@ -636,6 +645,9 @@ final class AppModel {
         client.onDisconnect = { [weak self] message in
             Task { @MainActor in
                 guard let self, self.started else { return }
+                self.editorGuidance.removeAll()
+                self.fileActivity = nil
+                self.storedData = nil
                 self.setup.synchronize(SetupRuntimeState())
                 if self.composerText.isEmpty {
                     self.composerText = self.unconfirmedRequest
@@ -737,6 +749,9 @@ final class AppModel {
             && !resolvingDecision
             && tasks.allSatisfy { isFinished($0.status) }
         started = false
+        editorGuidance.removeAll()
+        fileActivity = nil
+        storedData = nil
         companionAvailability.reset()
         companionEventTask?.cancel()
         companionEventTask = nil
@@ -756,6 +771,7 @@ final class AppModel {
         pendingResponseText.removeAll()
         speechOutput.stopImmediately()
         clearSpokenReplyState()
+        detachedVoiceRequestIDs.removeAll()
         resetStreamedVoiceState()
         dictationTarget = nil
         universalDictationActive = false
@@ -780,7 +796,8 @@ final class AppModel {
         source: Sage_Ipc_V2_InputSource = .typed,
         requestOverride: String? = nil,
         streamedPrefix: Bool = false,
-        finalizeStream: Bool = false
+        finalizeStream: Bool = false,
+        voiceCorrection: Bool = false
     ) {
         let request = (requestOverride ?? composerText).trimmingCharacters(in: .whitespacesAndNewlines)
         if !streamedPrefix && VoiceReflex.requestsGlobalStop(request) {
@@ -799,9 +816,18 @@ final class AppModel {
             voiceStreamPrefixSubmitted = true
             streamedVoicePrefixText = request
         }
-        let supersedesTaskID = (earlyPrefix || finalizeStream)
-            ? ""
-            : (selectedTaskIsActive ? (selectedTaskID ?? "") : "")
+        let activeTaskID = selectedTaskIsActive ? selectedTaskID : nil
+        let conversationID = selectedConversationID ?? UUID().uuidString.lowercased()
+        let submission: (conversationID: String, supersedesTaskID: String, keepSelection: Bool)
+        if earlyPrefix || finalizeStream {
+            submission = (conversationID, "", false)
+        } else if source == .voice {
+            submission = VoiceReflex.submissionTarget(
+                conversationID: conversationID, activeTaskID: activeTaskID, correction: voiceCorrection
+            )
+        } else {
+            submission = (conversationID, activeTaskID ?? "", false)
+        }
         if !earlyPrefix,
            request == lastSubmittedRequest,
            let lastSubmittedAt,
@@ -820,6 +846,7 @@ final class AppModel {
             submissionRequestID = UUID().uuidString.lowercased()
             if let submissionRequestID, !finalizeStream {
                 voiceRequestGenerations[submissionRequestID] = voiceGeneration
+                if submission.keepSelection { detachedVoiceRequestIDs.insert(submissionRequestID) }
             }
             if let submissionRequestID, earlyPrefix {
                 streamedPrefixRequestIDs.insert(submissionRequestID)
@@ -837,17 +864,18 @@ final class AppModel {
             draftActive = false
             composerText = ""
         }
-        if selectedConversationID == nil { selectedConversationID = UUID().uuidString.lowercased() }
-        let submissionConversationID = selectedConversationID ?? ""
+        if selectedConversationID == nil && !submission.keepSelection {
+            selectedConversationID = submission.conversationID
+        }
         let submissionFolders = taskFolders
         Task { [self] in
             do {
                 try await client.submitTask(
                     request,
                     source: source,
-                    conversationID: submissionConversationID,
+                    conversationID: submission.conversationID,
                     folders: submissionFolders,
-                    supersedesTaskID: supersedesTaskID,
+                    supersedesTaskID: submission.supersedesTaskID,
                     voiceStreamID: (earlyPrefix || finalizeStream) ? intentStreamID : "",
                     streamedPrefix: earlyPrefix,
                     finalizeStream: finalizeStream,
@@ -856,11 +884,13 @@ final class AppModel {
                         guard let self else { return }
                         if let submissionRequestID, submissionRequestID != stagedRequestID {
                             self.voiceRequestGenerations.removeValue(forKey: submissionRequestID)
+                            self.detachedVoiceRequestIDs.remove(submissionRequestID)
                             self.streamedPrefixRequestIDs.remove(submissionRequestID)
                             self.streamedFinalRequestIDs.remove(submissionRequestID)
                         }
                         if let voiceGeneration, !finalizeStream {
                             self.voiceRequestGenerations[stagedRequestID] = voiceGeneration
+                            if submission.keepSelection { self.detachedVoiceRequestIDs.insert(stagedRequestID) }
                         }
                         if earlyPrefix { self.streamedPrefixRequestIDs.insert(stagedRequestID) }
                         if finalizeStream { self.streamedFinalRequestIDs.insert(stagedRequestID) }
@@ -873,6 +903,7 @@ final class AppModel {
             } catch {
                 if let submissionRequestID {
                     voiceRequestGenerations.removeValue(forKey: submissionRequestID)
+                    detachedVoiceRequestIDs.remove(submissionRequestID)
                     streamedPrefixRequestIDs.remove(submissionRequestID)
                     streamedFinalRequestIDs.remove(submissionRequestID)
                 }
@@ -1091,6 +1122,33 @@ final class AppModel {
         choice.connectionID = id
         choice.expectedRevision = expectedRevision
         sendModelConfiguration(.select(choice), status: "Updating the selected model…")
+    }
+
+    func setCloudInference(_ enabled: Bool, expectedRevision: UInt64) {
+        var preference = Sage_Ipc_V2_SetCloudInference()
+        preference.enabled = enabled
+        preference.expectedRevision = expectedRevision
+        sendModelConfiguration(.setCloudInference(preference), status: "Updating cloud inference…")
+    }
+
+    func chooseNativeModel(expectedRevision: UInt64) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Load"
+        panel.message = "Choose a folder containing a signed Sage model package."
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        var request = Sage_Ipc_V2_ImportNativeModelPackage()
+        request.expectedRevision = expectedRevision
+        request.directory = directory.path
+        sendModelConfiguration(.importNativePackage(request), status: "Verifying and loading local model…")
+    }
+
+    func forgetNativeModel(expectedRevision: UInt64) {
+        var request = Sage_Ipc_V2_ForgetNativeModelPackage()
+        request.expectedRevision = expectedRevision
+        sendModelConfiguration(.forgetNativePackage(request), status: "Removing saved local model selection…")
     }
 
     func removeModelConnection(id: String, expectedRevision: UInt64) {
@@ -1451,6 +1509,7 @@ final class AppModel {
 
     func cancel(taskID: String) {
         guard stoppingTaskIDs.insert(taskID).inserted else { return }
+        editorGuidance.removeValue(forKey: taskID)
         stopSpokenReplyIfNeeded(for: taskID)
         Task {
             do {
@@ -1464,6 +1523,7 @@ final class AppModel {
     }
 
     func stopAllTasks() {
+        editorGuidance.removeAll()
         conversationNavigation.reset()
         invalidateConversationView()
         airDropTransfer.requestStop()
@@ -1551,6 +1611,10 @@ final class AppModel {
             errorMessage = "Refresh or update Sage before Undo; the action identity is missing."
             return
         }
+        undo(taskID: taskID, actionID: actionID)
+    }
+
+    func undo(taskID: String, actionID: String) {
         Task {
             do {
                 try await client.undo(taskID: taskID, actionID: actionID)
@@ -1558,6 +1622,75 @@ final class AppModel {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    func showFileActivity(taskID: String) {
+        requestFileActivity(taskID: taskID, cursor: "", previous: [])
+    }
+
+    func previousFileActivityPage() {
+        guard let current = fileActivity, current.requestID == nil, let cursor = current.previous.last else { return }
+        requestFileActivity(taskID: current.taskID, cursor: cursor, previous: Array(current.previous.dropLast()))
+    }
+
+    func nextFileActivityPage() {
+        guard let current = fileActivity, current.requestID == nil,
+              let cursor = current.page?.nextCursor, !cursor.isEmpty else { return }
+        requestFileActivity(taskID: current.taskID, cursor: cursor, previous: current.previous + [current.cursor])
+    }
+
+    func refreshFileActivity() {
+        guard let current = fileActivity else { return }
+        requestFileActivity(taskID: current.taskID, cursor: current.cursor, previous: current.previous)
+    }
+
+    private func requestFileActivity(taskID: String, cursor: String, previous: [String]) {
+        guard supportsFileActivity, tasks.contains(where: { $0.taskID == taskID && $0.fileActivityReport }) else { return }
+        let requestID = UUID().uuidString
+        fileActivity = FileActivityPresentation(taskID: taskID, cursor: cursor, previous: previous, requestID: requestID)
+        Task {
+            do {
+                try await client.readFileActivity(taskID: taskID, cursor: cursor, requestID: requestID)
+                if fileActivity?.requestID == requestID {
+                    try await Task.sleep(for: .seconds(10))
+                    _ = failFileActivity(requestID: requestID, message: "The activity page did not load in time.")
+                }
+            } catch {
+                _ = failFileActivity(requestID: requestID, message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func failFileActivity(requestID: String, message: String) -> Bool {
+        guard fileActivity?.requestID == requestID else { return false }
+        fileActivity?.requestID = nil
+        fileActivity?.error = message
+        return true
+    }
+
+    func showStoredData(taskID: String) {
+        guard supportsStoredData, !storageLocked,
+              taskID.isEmpty || tasks.contains(where: { $0.taskID == taskID && $0.storedDataReport }) else { return }
+        let requestID = UUID().uuidString
+        storedData = StoredDataPresentation(taskID: taskID, requestID: requestID)
+        Task {
+            do {
+                try await client.readStoredData(taskID: taskID, requestID: requestID)
+                if storedData?.requestID == requestID {
+                    try await Task.sleep(for: .seconds(10))
+                    _ = failStoredData(requestID: requestID, message: "The stored data view did not load in time.")
+                }
+            } catch {
+                _ = failStoredData(requestID: requestID, message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func failStoredData(requestID: String, message: String) -> Bool {
+        guard storedData?.requestID == requestID else { return false }
+        storedData?.requestID = nil
+        storedData?.error = message
+        return true
     }
 
     func focusComposer() {
@@ -1650,6 +1783,10 @@ final class AppModel {
     private func handleAdapterRequest(_ request: Sage_Ipc_V2_AdapterRequest) async -> Sage_Ipc_V2_AdapterResult {
         let payload = (try? JSONSerialization.jsonObject(with: Data(request.json.utf8))) as? [String: Any] ?? [:]
         let action = payload["action"] as? [String: Any] ?? [:]
+        if request.operation == "observe_sage_wake_word"
+            || (request.operation == "execute" && action["type"] as? String == "disable_sage_feature") {
+            return handleWakeWordSetting(request, payload: payload, action: action)
+        }
         if request.operation == "observe_airdrop_report"
             || (request.operation == "execute" && action["type"] as? String == "share_with_device") {
             return await handleAirDropRequest(request, payload: payload)
@@ -1738,6 +1875,56 @@ final class AppModel {
             }
             result.success = true
         } catch { result.error = error.localizedDescription }
+        if request.operation == "execute" { result.effectState = dispatched ? .dispatched : .notDispatched }
+        return result
+    }
+
+    private func handleWakeWordSetting(_ request: Sage_Ipc_V2_AdapterRequest,
+                                       payload: [String: Any], action: [String: Any]) -> Sage_Ipc_V2_AdapterResult {
+        var result = Sage_Ipc_V2_AdapterResult()
+        result.requestID = request.requestID
+        let rejected = SageClientError.connectionFailed("The wake-word setting changed or its authority expired.")
+        var dispatched = false
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        do {
+            try Task.checkCancellation()
+            let session = client.sessionID
+            guard connectionState == .connected, ConversationNavigationState.validID(session),
+                  request.expiresAtUnixMs > now, request.json.utf8.count < 2048,
+                  !request.hasApplicationTarget, !request.hasBrowserTarget else { throw rejected }
+            if request.operation == "execute" {
+                let grant = request.grant
+                let revision = wakeWordRevision.uuidString.lowercased()
+                guard request.hasGrant, Set(payload.keys) == ["action", "before_revision"],
+                      Set(action.keys) == ["type", "feature"],
+                      action["type"] as? String == "disable_sage_feature",
+                      action["feature"] as? String == "wake_word_listening",
+                      payload["before_revision"] as? String == revision,
+                      case .sageWakeWordRevision(let allowed) = grant.resource, allowed == revision,
+                      grant.workerSession == session, grant.domain == "native", grant.policyVersion == 2,
+                      grant.expiresAtUnixMs > now, grant.operations.count == 2,
+                      Set(grant.operations) == ["write", "observe"],
+                      ConversationNavigationState.validID(grant.grantID),
+                      ConversationNavigationState.validID(grant.runID),
+                      ConversationNavigationState.validID(grant.actionID),
+                      ConversationNavigationState.validDigest(grant.actionDigest) else { throw rejected }
+                try Task.checkCancellation()
+                dispatched = true
+                setWakeWordEnabled(false)
+            } else {
+                guard !request.hasGrant, request.json == "{}", payload.isEmpty else { throw rejected }
+            }
+            let state: [String: Any] = [
+                "revision": wakeWordRevision.uuidString.lowercased(),
+                "configured": UserDefaults.standard.bool(forKey: "wakeWordEnabled"),
+                "listening_enabled": voiceInput.wakeListeningEnabled,
+                "wake_capture_active": voiceInput.wakeCaptureActive
+            ]
+            result.json = String(decoding: try JSONSerialization.data(withJSONObject: state), as: UTF8.self)
+            result.success = true
+        } catch {
+            result.error = error.localizedDescription
+        }
         if request.operation == "execute" { result.effectState = dispatched ? .dispatched : .notDispatched }
         return result
     }
@@ -2799,10 +2986,15 @@ final class AppModel {
     }
 
     func setWakeWordEnabled(_ enabled: Bool) {
+        let revision = UUID()
+        wakeWordRevision = revision
         wakeWordEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "wakeWordEnabled")
         if enabled {
-            Task { await voiceInput.enableWakeWordFromUserAction(phrase: wakePhrase) }
+            Task { [weak self] in
+                guard let self, wakeWordRevision == revision, wakeWordEnabled else { return }
+                await voiceInput.enableWakeWordFromUserAction(phrase: wakePhrase)
+            }
         } else {
             voiceInput.configureWakeWord(enabled: false, phrase: wakePhrase)
         }
@@ -2956,8 +3148,10 @@ final class AppModel {
                 voiceTaskGenerations[receipt.taskID] = generation
                 voiceSentenceBuffers[receipt.taskID] = ResponseSentenceBuffer()
             }
-            selectedTaskID = receipt.taskID
-            timeline = timelinesByTaskID.events(for: receipt.taskID)
+            if detachedVoiceRequestIDs.remove(receipt.requestID) == nil {
+                selectedTaskID = receipt.taskID
+                timeline = timelinesByTaskID.events(for: receipt.taskID)
+            }
             isSubmitting = false
             draftActive = false
             if composerText == unconfirmedRequest { composerText = "" }
@@ -2969,6 +3163,11 @@ final class AppModel {
             snapshotRefresh?.received()
             refreshNotice = nil
             storageLocked = snapshot.storageLocked
+            if storageLocked {
+                editorGuidance.removeAll()
+                fileActivity = nil
+                storedData = nil
+            }
             browserCompanionConnected = snapshot.browserTabOpeningConnected
             browserConnectionCheckedAt = Date()
             historyAccess.receivedSnapshot(storageLocked: snapshot.storageLocked)
@@ -2990,6 +3189,7 @@ final class AppModel {
             }
             let retainedTaskIDs = Set(tasks.map(\.taskID))
             streamedResponses = streamedResponses.filter { retainedTaskIDs.contains($0.key) }
+            editorGuidance = editorGuidance.filter { retainedTaskIDs.contains($0.key) }
             if snapshot.hasKnowledge { applyKnowledge(snapshot.knowledge.json) }
             synchronizeSetup()
             setup.considerFirstRun(hasHistory: !tasks.isEmpty || !conversations.isEmpty,
@@ -3028,9 +3228,26 @@ final class AppModel {
             if selectedTaskID == task.taskID, !task.conversationID.isEmpty {
                 selectedConversationID = task.conversationID
             }
+            if task.sageSettingsConfirmation, previousStatus != .succeeded {
+                refreshModelConfiguration()
+            }
             settleTaskPresentation(task, previousStatus: previousStatus)
         case .agentEvent(let agentEvent):
             guard agentEvent.kind != "notification" else { return }
+            if agentEvent.kind == "undo_changed", agentEvent.title == "Undo verified",
+               fileActivity?.page?.entries.contains(where: { $0.sourceTaskID == agentEvent.taskID }) == true {
+                refreshFileActivity()
+            }
+            if agentEvent.kind == "editor_guidance" {
+                if agentEvent.detail.isEmpty {
+                    editorGuidance.removeValue(forKey: agentEvent.taskID)
+                } else if agentEvent.detail.utf8.count <= 600, !stoppingAllTasks,
+                          !stoppingTaskIDs.contains(agentEvent.taskID),
+                          tasks.contains(where: { $0.taskID == agentEvent.taskID && !isFinished($0.status) }) {
+                    editorGuidance[agentEvent.taskID] = agentEvent.detail
+                }
+                return
+            }
             if !agentEvent.taskID.isEmpty {
                 timelinesByTaskID.append(agentEvent, for: agentEvent.taskID)
                 if selectedTaskID == nil, selectedConversationID == nil, !draftActive {
@@ -3060,6 +3277,8 @@ final class AppModel {
             decisionInbox[decision.id] = decision
             showNextDecision()
         case .error(let error):
+            if failFileActivity(requestID: error.requestID, message: error.message) { return }
+            if failStoredData(requestID: error.requestID, message: error.message) { return }
             if companionAvailability.failed(request: error.requestID, detail: error.message) { return }
             if companionSharing.requests[error.requestID.lowercased()] != nil {
                 companionSharing.failed(error.requestID, detail: error.message)
@@ -3112,6 +3331,7 @@ final class AppModel {
                 controllerRequest = nil
             }
             if !error.requestID.isEmpty { voiceRequestGenerations.removeValue(forKey: error.requestID) }
+            detachedVoiceRequestIDs.remove(error.requestID)
             if streamedPrefixRequestIDs.remove(error.requestID) != nil {
                 voiceStreamPrefixSubmitted = false
                 streamedVoicePrefixText = nil
@@ -3144,6 +3364,16 @@ final class AppModel {
             let matches = historyRequests.accept(requestId: state.requestID, conversationId: state.conversationID, selectedId: selectedConversationID)
             if matches { historyRefresh?.received() }
             applyKnowledge(state.json, historyConversationID: matches ? state.conversationID : nil)
+        case .fileActivityPage(let page):
+            if fileActivity?.requestID == page.requestID, fileActivity?.taskID == page.taskID {
+                fileActivity?.requestID = nil
+                fileActivity?.page = page
+            }
+        case .storedDataInventory(let inventory):
+            if storedData?.requestID == inventory.requestID, storedData?.taskID == inventory.taskID {
+                storedData?.requestID = nil
+                storedData?.inventory = inventory
+            }
         case .workflowState(let state):
             if let data = try? decodeKnowledge(WorkflowData.self, state.json) {
                 skills = data.skills; workflows = data.workflows; schedules = data.schedules
@@ -3493,6 +3723,7 @@ final class AppModel {
         _ task: Sage_Ipc_V2_TaskUpdate, previousStatus: Sage_Ipc_V2_TaskStatus?
     ) {
         if isFinished(task.status) {
+            editorGuidance.removeValue(forKey: task.taskID)
             stoppingTaskIDs.remove(task.taskID)
             if previousStatus != task.status {
                 refreshModelConfiguration()
@@ -3614,6 +3845,7 @@ final class AppModel {
                 return
             }
             if VoiceReflex.requestsGlobalStop(command) { stopAllTasks(); return }
+            let correction: Bool
             switch VoiceReflex.parse(command) {
             case .stop?, .hold?:
                 prepareIntent(command, voice: true)
@@ -3622,12 +3854,15 @@ final class AppModel {
             case .correction(let replacement)?:
                 guard !replacement.isEmpty else { return }
                 composerText = replacement
-            case nil: composerText = command
+                correction = true
+            case nil:
+                composerText = command
+                correction = false
             }
             voiceOverlay.show(phase: .processing, text: command)
             let finalizeStream = voiceStreamPrefixSubmitted
             voiceStreamActive = false
-            submit(source: .voice, finalizeStream: finalizeStream)
+            submit(source: .voice, finalizeStream: finalizeStream, voiceCorrection: correction)
         }
         voiceInput.onEmptyCommand = { [weak self] in
             guard let self, universalDictationActive else { return }

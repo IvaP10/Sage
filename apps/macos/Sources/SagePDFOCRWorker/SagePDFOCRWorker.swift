@@ -9,6 +9,8 @@ private let requestMagic = Data("SAGEOCR1".utf8)
 private let responseMagic = Data("SAGEORR1".utf8)
 private let tableRequestMagic = Data("SAGETBL1".utf8)
 private let tableResponseMagic = Data("SAGETBR1".utf8)
+private let locateRequestMagic = Data("SAGEFLQ1".utf8)
+private let locateResponseMagic = Data("SAGEFLR1".utf8)
 private let maximumSourceBytes = 16 * 1024 * 1024
 private let maximumPages = 4_096
 private let maximumResponseBytes = 1024 * 1024
@@ -32,8 +34,20 @@ struct SagePDFOCRWorker {
                 if !ImagePDFWorker.run(input: input, output: FileHandle.standardOutput) { exit(2) }
                 return
             }
+            if magic == ImageTextWorker.requestMagic {
+                try ImageTextWorker.run(input: input)
+                return
+            }
+            if magic == PDFMergeVerifier.requestMagic {
+                try PDFMergeVerifier.run(input: input)
+                return
+            }
             if magic == tableRequestMagic {
                 try extractTables(from: input)
+                return
+            }
+            if magic == locateRequestMagic {
+                try locatePhrase(from: input)
                 return
             }
             guard magic == requestMagic else { throw WorkerError.invalidRequest }
@@ -51,6 +65,43 @@ struct SagePDFOCRWorker {
             FileHandle.standardError.write(Data("sage-pdf-ocr-worker: request failed\n".utf8))
             exit(2)
         }
+    }
+
+    private static func locatePhrase(from input: FileHandle) throws {
+        let nonce = try readExactly(32, from: input)
+        let limit = 4_096
+        let status: UInt8
+        let payload: Data
+        do {
+            let length = Int(try readUInt32(from: input))
+            guard (1...(32 * 1024 * 1024)).contains(length) else { throw WorkerError.invalidRequest }
+            let digest = try readExactly(32, from: input)
+            let page = Int(try readUInt16(from: input))
+            let occurrence = Int(try readUInt16(from: input))
+            let queryBytes = Int(try readUInt16(from: input))
+            guard (0...1000).contains(page), (1...100).contains(occurrence), (1...256).contains(queryBytes),
+                  let phrase = String(data: try readExactly(queryBytes, from: input), encoding: .utf8)
+            else { throw WorkerError.invalidRequest }
+            let source = try readExactly(length, from: input)
+            guard try input.read(upToCount: 1)?.isEmpty != false,
+                  Data(SHA256.hash(data: source)) == digest else { throw WorkerError.invalidRequest }
+            let found = try PDFLiteralFinder.locate(
+                source: source, sourceSHA256: digest.map { String(format: "%02x", $0) }.joined(),
+                phrase: phrase, occurrence: occurrence, onPage: page == 0 ? nil : page
+            )
+            payload = try JSONEncoder().encode(found)
+            status = 0
+        } catch {
+            payload = Data()
+            switch error {
+            case PDFLocateError.noMatch: status = 1
+            case PDFLocateError.limit: status = 2
+            case PDFLocateError.encrypted: status = 3
+            case PDFLocateError.geometry: status = 5
+            default: status = 4
+            }
+        }
+        try writeResponse(nonce: nonce, status: status, payload: payload, magic: locateResponseMagic, limit: limit)
     }
 
     private static func extractTables(from input: FileHandle) throws {
@@ -111,7 +162,7 @@ struct SagePDFOCRWorker {
         return UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
     }
 
-    private static func writeResponse(
+    static func writeResponse(
         nonce: Data?, status: UInt8, payload: Data, magic: Data = responseMagic, limit: Int = maximumResponseBytes
     ) throws {
         guard payload.count <= limit else { throw WorkerError.invalidRequest }

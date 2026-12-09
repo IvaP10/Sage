@@ -1,10 +1,7 @@
-//! Model-provider adapter for the isolated, signed-package Qwen candidate.
-//!
-//! This adapter is available only in an explicit generation build and accepts
-//! an already verified and loaded worker. It does not discover packages,
-//! configure trust roots, or make model admission decisions. Core still treats
-//! every generated turn as an untrusted proposal.
+//! Model-provider adapter for the isolated, signed-package Qwen worker.
+//! Core still treats every generated turn as an untrusted proposal.
 
+use std::path::PathBuf;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -16,15 +13,35 @@ use tokio::sync::mpsc;
 
 use crate::{
     CoreError, CoreResult,
-    inference_worker_process::LoadedQwen35CandidateWorker,
+    inference_worker_process::{LoadedQwen35CandidateWorker, Qwen35VisualInput},
+    local_evidence::LocalEvidence,
     model::{
-        ModelProvider, ModelRole, ModelTurn, PlanningContext, ProviderDescriptor, ReplanContext,
+        LocalImage, ModelProvider, ModelRole, ModelTurn, PlanningContext, ProviderDescriptor, ReplanContext,
         TurnContext, UntrustedContext,
     },
-    qwen_prompt::format_turn_prompt,
+    qwen_prompt::{
+        FixedOperation, MAX_LOCAL_CHAT_BASIS_BYTES, MAX_LOCAL_CHAT_RESPONSE_BYTES, TextPlannerPrompt,
+        format_signed_local_turn_prompt, format_turn_prompt, signed_local_chat_prompts,
+    },
 };
 
 const MAX_REPLAN_OBSERVATION_BYTES: usize = 16 * 1024;
+const LOCAL_ROUTE_TOKENS: u16 = 32;
+const FIXED_OPERATION_TOKENS: u16 = 32;
+const VISUAL_EVIDENCE_OUTPUT_TOKENS: u16 = 416;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatRoute {
+    needs_tools: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatAnswer {
+    basis: String,
+    response: String,
+}
 
 /// A one-generation-at-a-time local planner backed by Sage's restricted worker.
 ///
@@ -34,15 +51,35 @@ const MAX_REPLAN_OBSERVATION_BYTES: usize = 16 * 1024;
 pub struct IsolatedQwen35WorkerProvider {
     worker: Mutex<Option<LoadedQwen35CandidateWorker>>,
     generation_active: AtomicBool,
+    saved: Option<(PathBuf, String)>,
+    vision: bool,
 }
 
 impl IsolatedQwen35WorkerProvider {
     /// Construct the adapter from a worker whose package and candidate-load
     /// receipts have already been validated by Core.
     pub fn new(worker: LoadedQwen35CandidateWorker) -> Self {
+        let vision = worker.supports_visual_evidence();
         Self {
             worker: Mutex::new(Some(worker)),
             generation_active: AtomicBool::new(false),
+            saved: None,
+            vision,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn saved(
+        directory: PathBuf,
+        manifest_sha256: String,
+        worker: Option<LoadedQwen35CandidateWorker>,
+        vision: bool,
+    ) -> Self {
+        Self {
+            worker: Mutex::new(worker),
+            generation_active: AtomicBool::new(false),
+            saved: Some((directory, manifest_sha256)),
+            vision,
         }
     }
 
@@ -50,8 +87,24 @@ impl IsolatedQwen35WorkerProvider {
         &self,
         context: TurnContext,
         updates: Option<mpsc::Sender<String>>,
+        image: Option<&LocalImage>,
     ) -> CoreResult<ModelTurn> {
-        let prompt = format_turn_prompt(&context)?;
+        let local_text = image.is_none() && self.saved.is_some();
+        let evidence = if local_text {
+            LocalEvidence::for_context(&context)
+        } else {
+            None
+        };
+        let fixed_operation = if local_text && evidence.is_none() {
+            FixedOperation::for_context(&context)?
+        } else {
+            None
+        };
+        let chat_prompts = if local_text && evidence.is_none() && fixed_operation.is_none() {
+            signed_local_chat_prompts(&context)?
+        } else {
+            None
+        };
         if self
             .generation_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -66,41 +119,133 @@ impl IsolatedQwen35WorkerProvider {
             .worker
             .lock()
             .map_err(|_| CoreError::Busy("The isolated Qwen worker state is unavailable".into()))?
-            .take()
-            .ok_or_else(|| {
-                CoreError::Model(
-                    "The isolated Qwen worker was retired; verify and load the package again"
-                        .into(),
-                )
-            })?;
+            .take();
+        let worker = match worker {
+            Some(loaded) => loaded,
+            None => {
+                #[cfg(target_os = "macos")]
+                if let Some((directory, manifest_sha256)) = &self.saved {
+                    crate::inference_worker_process::load_signed_qwen35_package_directory(
+                        directory.clone(),
+                        Some(manifest_sha256),
+                    )
+                    .await
+                    .map_err(|error| {
+                        CoreError::Model(format!(
+                            "Sage could not load the saved local model. {error:#}"
+                        ))
+                    })?
+                } else {
+                    return Err(CoreError::Model(
+                        "The isolated Qwen worker was retired. Reload its package.".into(),
+                    ));
+                }
+                #[cfg(not(target_os = "macos"))]
+                return Err(CoreError::Model(
+                    "The isolated Qwen worker was retired. Reload its package.".into(),
+                ));
+            }
+        };
 
-        let preview_sender = updates;
-        let generated = worker
-            .generate_planner_json_with_previews(
-                &prompt.system_message,
-                &prompt.user_message,
-                &prompt.output_schema,
-                MAX_QWEN35_GENERATION_TOKENS,
-                move |preview| {
-                    if let Some(sender) = &preview_sender {
-                        let _ = sender.try_send(preview.to_owned());
-                    }
-                },
-            )
-            .await;
-
-        let (worker, output) = generated.map_err(|error| {
-            tracing::warn!(%error, "isolated Qwen generation failed; retiring its worker");
-            CoreError::Model(
-                "Isolated Qwen generation failed; verify and load the package again".into(),
-            )
-        })?;
+        let (worker, chat) = if let Some((route, answer)) = chat_prompts {
+            let (worker, output) = run_prompt(worker, &route, LOCAL_ROUTE_TOKENS, None).await?;
+            let invalid = || CoreError::Model("The local model could not route this request.".into());
+            let ModelTurn::Answer(output) = crate::model::parse_turn(&output, context.planning.task_id)? else {
+                return Err(invalid());
+            };
+            let route: ChatRoute = serde_json::from_str(&output).map_err(|_| invalid())?;
+            (worker, (!route.needs_tools).then_some(answer))
+        } else {
+            (worker, None)
+        };
+        let answer_only = chat.is_some();
+        let generated_prompt;
+        let prompt = if let Some(operation) = &fixed_operation {
+            &operation.prompt
+        } else {
+            generated_prompt = match chat {
+                Some(prompt) => prompt,
+                None if image.is_some() || self.saved.is_some() => format_signed_local_turn_prompt(&context)?,
+                None => format_turn_prompt(&context)?,
+            };
+            &generated_prompt
+        };
+        let (worker, output) = if let Some(image) = image {
+            worker.generate_visual_evidence(
+                &prompt.system_message, &prompt.user_message, &prompt.output_schema,
+                VISUAL_EVIDENCE_OUTPUT_TOKENS,
+                Qwen35VisualInput { shape: image.shape, pixels: &image.pixels },
+            ).await.map_err(worker_generation_failed)?
+        } else if fixed_operation.is_some() {
+            run_prompt(worker, prompt, FIXED_OPERATION_TOKENS, None).await?
+        } else {
+            let maximum_tokens = evidence.and_then(LocalEvidence::token_limit)
+                .unwrap_or(MAX_QWEN35_GENERATION_TOKENS);
+            run_prompt(worker, prompt, maximum_tokens, updates).await?
+        };
         *self.worker.lock().map_err(|_| {
             CoreError::Busy("The isolated Qwen worker state is unavailable".into())
         })? = Some(worker);
 
-        crate::model::parse_turn(&output, context.planning.task_id)
+        let turn = crate::model::parse_turn(&output, context.planning.task_id)?;
+        if let Some(operation) = fixed_operation {
+            let ModelTurn::Answer(record) = turn else {
+                return Err(CoreError::Model(
+                    "The local model omitted its operation decision.".into(),
+                ));
+            };
+            return operation.reply(&record, context.planning.task_id);
+        }
+        if let Some(evidence) = evidence {
+            let ModelTurn::Answer(record) = turn else {
+                return Err(CoreError::Model(
+                    "The local model did not return an evidence record.".into(),
+                ));
+            };
+            return evidence.answer(&context, record);
+        }
+        if answer_only {
+            let invalid = || CoreError::Model("The conversational turn did not return an answer.".into());
+            let ModelTurn::Answer(output) = turn else { return Err(invalid()); };
+            let answer: ChatAnswer = serde_json::from_str(&output).map_err(|_| invalid())?;
+            if answer.basis.trim().is_empty()
+                || answer.basis.len() > MAX_LOCAL_CHAT_BASIS_BYTES
+                || answer.response.trim().is_empty()
+                || answer.response.len() > MAX_LOCAL_CHAT_RESPONSE_BYTES
+            {
+                return Err(invalid());
+            }
+            return Ok(ModelTurn::Answer(answer.response.trim().to_owned()));
+        }
+        Ok(turn)
     }
+}
+
+async fn run_prompt(
+    worker: LoadedQwen35CandidateWorker,
+    prompt: &TextPlannerPrompt,
+    maximum_new_tokens: u16,
+    updates: Option<mpsc::Sender<String>>,
+) -> CoreResult<(LoadedQwen35CandidateWorker, String)> {
+    worker
+        .generate_planner_json_with_previews(
+            &prompt.system_message,
+            &prompt.user_message,
+            &prompt.output_schema,
+            maximum_new_tokens,
+            move |preview| {
+                if let Some(sender) = &updates {
+                    let _ = sender.try_send(preview.to_owned());
+                }
+            },
+        )
+        .await
+        .map_err(worker_generation_failed)
+}
+
+fn worker_generation_failed(error: anyhow::Error) -> CoreError {
+    tracing::warn!(%error, "isolated Qwen generation failed; retiring its worker");
+    CoreError::Model("Sage could not complete local model generation.".into())
 }
 
 struct ActiveGenerationLease<'a>(&'a AtomicBool);
@@ -114,12 +259,31 @@ impl Drop for ActiveGenerationLease<'_> {
 #[async_trait]
 impl ModelProvider for IsolatedQwen35WorkerProvider {
     fn descriptor(&self) -> ProviderDescriptor {
-        ProviderDescriptor {
-            id: "sage-qwen35-isolated-candidate".into(),
-            display_name: "Sage isolated Qwen3.5 candidate (not admitted)".into(),
-            local: true,
-            roles: vec![ModelRole::Reasoning],
+        let saved = self.saved.is_some();
+        let mut roles = vec![ModelRole::Reasoning];
+        if self.vision {
+            roles.push(ModelRole::Vision);
         }
+        ProviderDescriptor {
+            id: if saved {
+                "sage-local-qwen35"
+            } else {
+                "sage-qwen35-isolated-candidate"
+            }
+            .into(),
+            display_name: if saved {
+                "Sage Local · Qwen3.5"
+            } else {
+                "Sage isolated Qwen3.5 candidate"
+            }
+            .into(),
+            local: true,
+            roles,
+        }
+    }
+
+    fn tool_schema_limit(&self) -> Option<usize> {
+        self.saved.is_some().then_some(6)
     }
 
     async fn create_plan(
@@ -136,11 +300,15 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
                     destination: None,
                 },
                 None,
+                None,
             )
             .await?
         {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) | ModelTurn::ToolSelection(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_)
+            | ModelTurn::Skills(_)
+            | ModelTurn::SkillDraft(_)
+            | ModelTurn::ToolSelection(_) => Err(CoreError::Model(
                 "The local Qwen planner returned an answer where a plan was required".into(),
             )),
         }
@@ -169,11 +337,15 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
                     destination: None,
                 },
                 None,
+                None,
             )
             .await?
         {
             ModelTurn::Actions(graph) => Ok(graph),
-            ModelTurn::Answer(_) | ModelTurn::Skills(_) | ModelTurn::SkillDraft(_) | ModelTurn::ToolSelection(_) => Err(CoreError::Model(
+            ModelTurn::Answer(_)
+            | ModelTurn::Skills(_)
+            | ModelTurn::SkillDraft(_)
+            | ModelTurn::ToolSelection(_) => Err(CoreError::Model(
                 "The local Qwen planner returned an answer where a replacement plan was required"
                     .into(),
             )),
@@ -181,7 +353,14 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
     }
 
     async fn next_turn(&self, context: TurnContext) -> CoreResult<ModelTurn> {
-        self.generate_turn(context, None).await
+        self.generate_turn(context, None, None).await
+    }
+
+    async fn next_visual_turn(&self, context: TurnContext, image: &LocalImage) -> CoreResult<ModelTurn> {
+        if !self.vision || context.destination.is_some() || !context.planning.available_tools.is_empty() {
+            return Err(CoreError::Model("A signed local vision model is required for this diagram.".into()));
+        }
+        self.generate_turn(context, None, Some(image)).await
     }
 
     async fn next_turn_stream(
@@ -189,7 +368,7 @@ impl ModelProvider for IsolatedQwen35WorkerProvider {
         context: TurnContext,
         updates: mpsc::Sender<String>,
     ) -> CoreResult<ModelTurn> {
-        self.generate_turn(context, Some(updates)).await
+        self.generate_turn(context, Some(updates), None).await
     }
 
     fn data_destination(&self) -> CoreResult<Option<String>> {

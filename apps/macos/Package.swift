@@ -19,6 +19,7 @@ let package = Package(
             name: "SageMac",
             dependencies: [
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+                "SageDocumentOCR",
             ],
             path: "Sources/SageMac",
             swiftSettings: [

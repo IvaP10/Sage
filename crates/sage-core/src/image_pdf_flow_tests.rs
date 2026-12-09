@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Review, VerifiedImagePdf, hash, worker};
+use super::{Review, VerifiedPdf, hash, worker};
 use crate::{
     CoreError, CoreResult, SageCore,
     application_target::ApplicationTarget,
@@ -338,7 +338,7 @@ async fn exercise(provider: Option<Arc<dyn ModelProvider>>, finder: bool) {
                         }
                     );
                     let review = Review::from_proposal(proposal).unwrap();
-                    assert!(review.images.iter().map(|image| &image.path).eq(&images));
+                    assert!(review.sources.iter().map(|image| &image.path).eq(&images));
                     assert!(!destination.exists());
                     assert_eq!(review.finder_order.is_some(), finder);
                     for pair in images.windows(2) {
@@ -371,8 +371,8 @@ async fn exercise(provider: Option<Arc<dyn ModelProvider>>, finder: bool) {
                         .unwrap();
                     let assembly = &task.actions[&assembled.action_id].proposal;
                     let verified =
-                        VerifiedImagePdf::from_verified(assembly, &assembled.output).unwrap();
-                    verified.fresh_stamp().unwrap();
+                        VerifiedPdf::from_verified(assembly, &assembled.output).unwrap();
+                    verified.verify_current(&std::sync::atomic::AtomicBool::new(false)).unwrap();
                     assert_eq!(verified.page_count, page_count);
                     assert_eq!(verified.sha256, hash(&std::fs::read(&destination).unwrap()));
                 }

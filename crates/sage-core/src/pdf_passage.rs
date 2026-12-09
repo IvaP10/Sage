@@ -1,4 +1,4 @@
-//! Select a literal highlight from the approved PDF's text layer.
+//! Select a literal highlight from the approved PDF's extracted text.
 
 use std::cmp::Reverse;
 
@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     CoreError, CoreResult,
-    document_worker_process::{self, DocumentSection},
+    document_worker_process::{self, DocumentRegion, DocumentSection},
     model::{ModelTurn, PlanningContext, TurnContext, UntrustedContext},
     model_configuration::{ModelConfiguration, ModelLease, pin_local_reasoning},
     pdf_navigation::{MAX_PAGES, MAX_QUERY_BYTES},
@@ -31,13 +31,42 @@ pub(crate) struct Passage {
 #[derive(Debug, Serialize)]
 pub(crate) struct Selection {
     pub(crate) passage: Passage,
-    source_sha256: String,
+    pub(crate) source_sha256: String,
+}
+
+fn adjacent_ocr_lines(above: DocumentRegion, below: DocumentRegion) -> bool {
+    let gap = below.y - (above.y + above.height);
+    let overlap = (above.x + above.width).min(below.x + below.width) - above.x.max(below.x);
+    below.y + below.height * 0.5
+        > above.y + above.height * 0.5 + 0.5 * above.height.min(below.height)
+        && (-0.005..=0.018_f64.max(1.6 * above.height)).contains(&gap)
+        && ((below.x - above.x).abs() <= 0.025 || overlap >= 0.35 * above.width.min(below.width))
+}
+
+fn join_scan_lines(sections: Vec<DocumentSection>) -> Vec<DocumentSection> {
+    let mut joined: Vec<DocumentSection> = Vec::with_capacity(sections.len());
+    for section in sections {
+        if let Some(previous) = joined.last_mut()
+            && previous.location == section.location
+            && previous.text.len() + 1 + section.text.len() <= MAX_QUERY_BYTES
+            && let (Some(above), Some(below)) = (previous.region, section.region)
+            && adjacent_ocr_lines(above, below)
+        {
+            previous.text.push(' ');
+            previous.text.push_str(&section.text);
+            // Adjacency to the next entry is measured from the final OCR line.
+            previous.region = section.region;
+        } else {
+            joined.push(section);
+        }
+    }
+    joined
 }
 
 fn excerpts(sections: Vec<DocumentSection>, query: &str) -> Vec<Passage> {
     let terms = crate::document_set::terms(query);
     let mut candidates = Vec::new();
-    for section in sections {
+    for section in join_scan_lines(sections) {
         let Some(page) = section
             .location
             .strip_prefix("page:")
@@ -222,9 +251,14 @@ pub(crate) async fn select(
     query: &str,
     source: Vec<u8>,
     expires_at: DateTime<Utc>,
+    search_scans: bool,
 ) -> CoreResult<Selection> {
     let lease = pin_local_reasoning(models, "find a passage by subject").await?;
-    let extraction = document_worker_process::extract_pdf_text_layer(source).await?;
+    let extraction = if search_scans {
+        document_worker_process::extract_pdf_navigation_text(source).await?
+    } else {
+        document_worker_process::extract_pdf_text_layer(source).await?
+    };
     let candidates = excerpts(extraction.sections, query);
     let no_match = || {
         CoreError::VerificationFailed(
@@ -304,15 +338,14 @@ async fn answer(
     let remaining = (deadline - Utc::now())
         .to_std()
         .map_err(|_| CoreError::Timeout("The PDF passage search reached its deadline.".into()))?;
-    lease.ensure_current()?;
-    let response = tokio::select! {
-        biased;
-        _ = lease.revoked() => return Err(crate::model_configuration::model_changed()),
-        response = tokio::time::timeout(remaining, lease.provider.next_turn(context)) => {
-            response.map_err(|_| CoreError::Timeout("The local model took too long to find a PDF passage.".into()))??
-        }
-    };
-    lease.ensure_current()?;
+    let response = lease
+        .next_local_turn(
+            context,
+            crate::generation_queue::Priority::Interactive,
+            tokio::time::Instant::now() + remaining,
+            remaining,
+        )
+        .await?;
     let ModelTurn::Answer(content) = response else {
         return Err(CoreError::Model(
             "PDF passage selection accepts only an excerpt reference.".into(),

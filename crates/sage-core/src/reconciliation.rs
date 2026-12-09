@@ -135,6 +135,7 @@ pub(crate) fn prepare(
         retired: previous.retired.union(&retired).copied().collect(),
         change_summary: summary,
     });
+    task.local_only = current.requires_local_processing() || crate::local_only::directive(&request).is_some();
     task.request = request.clone();
     task.goal = Some(request);
     task.final_outcome = None;

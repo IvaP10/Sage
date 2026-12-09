@@ -77,6 +77,7 @@ async fn run<T: Send + 'static>(
             .map_err(|_| CoreError::Cancelled)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let guard = CancelOperation(cancelled.clone());
+        let offline = crate::local_only::files::active();
         let result = tokio::task::spawn_blocking(move || {
             // The kernel operation keeps its slot even after its owner stops.
             // Repeated cancellations cannot create unbounded blocking threads.
@@ -84,7 +85,7 @@ async fn run<T: Send + 'static>(
             if cancelled.load(Ordering::Acquire) {
                 return Err(CoreError::Cancelled);
             }
-            let result = operation(&cancelled);
+            let result = crate::local_only::files::blocking(offline, || operation(&cancelled));
             if cancelled.load(Ordering::Acquire) {
                 return Err(CoreError::Cancelled);
             }

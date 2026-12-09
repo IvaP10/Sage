@@ -48,6 +48,7 @@ struct RequestIdentity {
     session: String,
     binding: Option<EffectBinding>,
     expires_at_unix_ms: i64,
+    diagram_frame: bool,
 }
 
 struct Pending {
@@ -278,16 +279,26 @@ impl AdapterBridge {
         session: &str,
         response: wire::AdapterResult,
     ) -> CoreResult<Option<LateAdapterResult>> {
-        if response.encoded_len() > 512 * 1024
-            || response.json.len() > 256 * 1024
-            || response.error.len() > 4096
-        {
-            return Err(CoreError::Protocol(
-                "Adapter response exceeds bounds.".into(),
-            ));
-        }
         let (binding, sender) = {
             let mut requests = self.requests.lock().expect("adapter request lock poisoned");
+            let diagram_frame = requests.pending.get(&response.request_id).map(|pending| &pending.identity)
+                .or_else(|| requests.retired.get(&response.request_id).map(|retired| &retired.identity))
+                .is_some_and(|identity| identity.session == session && identity.diagram_frame);
+            // A correlated diagram observation carries bounded RGB data in
+            // base64. Preserve the smaller limits for all other routes.
+            let (json_limit, frame_limit) = if diagram_frame {
+                let side = usize::from(sage_inference_protocol::MAX_QWEN35_VISUAL_SIDE);
+                let json_limit = side * side * 4 + 32 * 1024;
+                (json_limit, json_limit + 8 * 1024)
+            } else {
+                (256 * 1024, 512 * 1024)
+            };
+            if response.encoded_len() > frame_limit
+                || response.json.len() > json_limit
+                || response.error.len() > 4096
+            {
+                return Err(CoreError::Protocol("Adapter response exceeds bounds.".into()));
+            }
             if requests
                 .pending
                 .get(&response.request_id)
@@ -441,6 +452,40 @@ impl AdapterBridge {
                     "Adapter session changed during preparation".into(),
                 ));
             }
+            if matches!(operation, crate::application_capabilities::READ | crate::application_capabilities::VERIFY)
+                && (domain != "native" || !session.features.contains(crate::application_capabilities::FEATURE))
+            {
+                return Err(crate::application_capabilities::unavailable());
+            }
+            if operation == crate::screenshot_request::LOCATION
+                && (domain != "native" || !session.features.contains(crate::screenshot_request::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The screenshot save folder is unavailable. Specify the folder to search.".into(),
+                ));
+            }
+            if (operation == crate::sage_preferences::READ_WAKE_WORD
+                || (operation == "execute" && payload["action"]["type"] == crate::sage_preferences::TOOL))
+                && (domain != "native" || !session.features.contains(crate::sage_preferences::NATIVE_FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable("The native app has not negotiated wake-word settings.".into()));
+            }
+            if (matches!(operation, crate::editor_watch::PREPARE | crate::editor_watch::REFRESH
+                    | crate::editor_watch::SAMPLE | crate::editor_watch::FINISH)
+                || (operation == "execute" && payload["action"]["type"] == crate::editor_watch::TOOL))
+                && (domain != "native" || !session.features.contains(crate::editor_watch::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The native client did not negotiate reviewed editor assistance".into(),
+                ));
+            }
+            if (matches!(operation, crate::browser_form::VERIFY | crate::browser_form::FENCE | crate::browser_form::READBACK)
+                || (operation == "execute" && matches!(payload["action"]["type"].as_str(),
+                    Some(crate::browser_form::INSPECT | crate::browser_form::FILL))))
+                && (domain != "browser" || !session.features.contains(crate::browser_form::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable("The Chrome companion did not negotiate form continuation.".into()));
+            }
             if operation == crate::share_reference::OPERATION
                 && (domain != "native" || !session.features.contains(crate::share_reference::FEATURE))
             {
@@ -456,6 +501,27 @@ impl AdapterBridge {
                     "The native adapter did not negotiate AirDrop from chat".into(),
                 ));
             }
+            if operation == crate::screen_formula::READ
+                && (domain != "native" || !session.features.contains(crate::screen_formula::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The native adapter does not support current formula reading".into(),
+                ));
+            }
+            if operation == crate::screen_diagram::READ
+                && (domain != "native" || !session.features.contains(crate::screen_diagram::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The native adapter does not support diagram observation.".into(),
+                ));
+            }
+            if operation == crate::application_menu::READ
+                && (domain != "native" || !session.features.contains(crate::application_menu::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The native adapter does not support passive menu observation.".into(),
+                ));
+            }
             if (matches!(operation, crate::local_item_open::PREPARE | crate::local_item_open::OBSERVE)
                 || (operation == "execute" && payload["action"]["type"] == "open_local_item"))
                 && (domain != "native" || !session.features.contains(crate::local_item_open::FEATURE))
@@ -463,6 +529,20 @@ impl AdapterBridge {
                 return Err(CoreError::ExecutorUnavailable(
                     "The native client did not negotiate local item opening".into(),
                 ));
+            }
+            if (matches!(operation, crate::document_image::PREPARE | crate::document_image::RECHECK | crate::document_image::OBSERVE)
+                || (operation == "execute" && payload["action"]["type"] == crate::document_image::TOOL))
+                && (domain != "native" || !session.features.contains(crate::document_image::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The native client did not negotiate open-document image insertion.".into(),
+                ));
+            }
+            if (matches!(operation, crate::editor_line_wrap::PREPARE | crate::editor_line_wrap::RECHECK | crate::editor_line_wrap::OBSERVE)
+                || (operation == "execute" && payload["action"]["type"] == crate::editor_line_wrap::TOOL))
+                && (domain != "native" || !session.features.contains(crate::editor_line_wrap::FEATURE))
+            {
+                return Err(CoreError::ExecutorUnavailable("The native client did not negotiate editor line wrapping.".into()));
             }
             if (matches!(operation, crate::browser_download::READINESS | crate::browser_download::PREPARE
                     | crate::browser_download::RECHECK | crate::browser_download::OBSERVE)
@@ -501,6 +581,17 @@ impl AdapterBridge {
             {
                 return Err(CoreError::ExecutorUnavailable(
                     "The connected native client did not negotiate PDF passage search".into(),
+                ));
+            }
+            if operation == "execute"
+                && payload["action"]["type"] == "show_pdf_match"
+                && payload.get("located_match").is_some()
+                && !session
+                    .features
+                    .contains(crate::pdf_navigation::SCAN_FEATURE)
+            {
+                return Err(CoreError::ExecutorUnavailable(
+                    "The connected native client did not negotiate scanned PDF navigation".into(),
                 ));
             }
             (
@@ -654,6 +745,10 @@ impl AdapterBridge {
         };
         let (tx, rx) = oneshot::channel();
         let duration = match operation {
+            crate::browser_form::VERIFY | crate::browser_form::FENCE | crate::browser_form::READBACK => Duration::from_secs(4),
+            crate::editor_watch::PREPARE | crate::editor_watch::REFRESH | crate::editor_watch::SAMPLE => Duration::from_secs(3),
+            crate::editor_watch::FINISH => Duration::from_secs(1),
+            "execute" if payload["action"]["type"] == crate::editor_watch::TOOL => Duration::from_secs(3),
             crate::pdf_navigation::RESOLVE | crate::pdf_navigation::OBSERVE => Duration::from_secs(4),
             "execute" if payload["action"]["type"] == "show_pdf_match" => Duration::from_secs(20),
             crate::browser_download::READINESS => Duration::from_secs(2),
@@ -662,12 +757,24 @@ impl AdapterBridge {
             crate::download_rename::RECHECK => Duration::from_secs(6),
             "execute" if payload["action"]["type"] == crate::download_rename::ACTION => Duration::from_secs(6),
             crate::local_item_open::PREPARE | crate::local_item_open::OBSERVE => Duration::from_secs(5),
+            crate::document_image::PREPARE => Duration::from_secs(60),
+            crate::document_image::RECHECK | crate::document_image::OBSERVE => Duration::from_secs(8),
+            crate::editor_line_wrap::PREPARE | crate::editor_line_wrap::RECHECK | crate::editor_line_wrap::OBSERVE => Duration::from_secs(8),
+            "execute" if payload["action"]["type"] == crate::editor_line_wrap::TOOL => Duration::from_secs(10),
+            "execute" if payload["action"]["type"] == crate::document_image::TOOL => Duration::from_secs(20),
             "execute" if payload["action"]["type"] == "open_local_item" => Duration::from_secs(12),
             crate::airdrop::OBSERVE => Duration::from_secs(3),
             "execute" if payload["action"]["type"] == "share_with_device" => Duration::from_secs(300),
             "prepare_conversation_view"|"check_conversation_view"|"observe_conversation_view" => Duration::from_secs(2),
             "execute" if payload["action"]["type"]=="open_conversation" => Duration::from_secs(8),
             crate::application_context::OPERATION => Duration::from_millis(350),
+            crate::workspace_capture::NATIVE_READ | crate::workspace_capture::BROWSER_READ => Duration::from_secs(4),
+            crate::screen_formula::READ => Duration::from_secs(6),
+            crate::screen_diagram::READ => Duration::from_secs(15),
+            crate::application_menu::READ => Duration::from_secs(12),
+            crate::application_capabilities::READ | crate::application_capabilities::VERIFY => Duration::from_secs(8),
+            crate::sage_preferences::READ_WAKE_WORD => Duration::from_secs(2),
+            "execute" if payload["action"]["type"] == crate::sage_preferences::TOOL => Duration::from_secs(2),
             "foreground_application_identity"
             | "prepare_application_edit"
             | "refresh_application_edit"
@@ -723,7 +830,8 @@ impl AdapterBridge {
             .map(serde_json::from_value::<crate::application_target::ApplicationTarget>)
             .transpose()?;
         let own_native_execution = operation == "execute"
-            && matches!(payload["action"]["type"].as_str(), Some("open_conversation" | "share_with_device" | "show_pdf_match"));
+            && matches!(payload["action"]["type"].as_str(),
+                Some("open_conversation" | "share_with_device" | "show_pdf_match" | crate::sage_preferences::TOOL));
         if let Some(target) = &application_target {
             target.validate()?;
             if domain == "native" && target.platform != "macos" {
@@ -736,10 +844,17 @@ impl AdapterBridge {
             && matches!(
                 operation,
                 "execute"
+                    | crate::editor_watch::REFRESH
                     | "prepare_application_close"
                     | "observe_application_close"
                     | "observe_application"
                     | crate::local_item_open::OBSERVE
+                    | crate::document_image::PREPARE
+                    | crate::document_image::RECHECK
+                    | crate::document_image::OBSERVE
+                    | crate::editor_line_wrap::PREPARE
+                    | crate::editor_line_wrap::RECHECK
+                    | crate::editor_line_wrap::OBSERVE
                     | "observe_application_control"
                     | "prepare_application_edit"
                     | "refresh_application_edit"
@@ -821,6 +936,7 @@ impl AdapterBridge {
                         session,
                         binding,
                         expires_at_unix_ms: request.expires_at_unix_ms,
+                        diagram_frame: operation == crate::screen_diagram::READ,
                     },
                     endpoint: endpoint.clone(),
                     sender: tx,
@@ -846,6 +962,16 @@ impl AdapterBridge {
             {
                 return Err(CoreError::VerificationFailed("The native client did not confirm a local item dispatch".into()));
             }
+            if operation == "execute" && payload["action"]["type"] == crate::document_image::TOOL
+                && response.success && response.effect_state != wire::AdapterEffectState::Dispatched as i32
+            {
+                return Err(CoreError::VerificationFailed("The native client did not confirm image dispatch.".into()));
+            }
+            if operation == "execute" && payload["action"]["type"] == crate::editor_line_wrap::TOOL
+                && response.success && response.effect_state != wire::AdapterEffectState::Dispatched as i32
+            {
+                return Err(CoreError::VerificationFailed("The native client did not confirm the reviewed wrapping dispatch.".into()));
+            }
             if operation == "execute"
                 && matches!(payload["action"]["type"].as_str(), Some("watch_browser_download" | crate::download_rename::ACTION))
                 && response.success && response.effect_state != wire::AdapterEffectState::NotDispatched as i32
@@ -856,6 +982,13 @@ impl AdapterBridge {
                 && response.success && response.effect_state != wire::AdapterEffectState::Dispatched as i32
             {
                 return Err(CoreError::VerificationFailed("The native client did not confirm PDF display dispatch".into()));
+            }
+            if operation == crate::application_menu::READ && response.success
+                && response.effect_state != wire::AdapterEffectState::NotDispatched as i32
+            {
+                return Err(CoreError::VerificationFailed(
+                    "The native adapter did not confirm a read-only menu observation.".into(),
+                ));
             }
             if !response.success {
                 return Err(CoreError::ExecutionFailed(
@@ -885,8 +1018,17 @@ impl AdapterBridge {
                 && matches!(
                     operation,
                     "application_identity"
+                        | crate::editor_watch::PREPARE
+                        | crate::workspace_capture::NATIVE_READ
+                        | crate::application_menu::READ
                         | crate::local_item_open::PREPARE
                         | crate::local_item_open::OBSERVE
+                        | crate::document_image::PREPARE
+                        | crate::document_image::RECHECK
+                        | crate::document_image::OBSERVE
+                        | crate::editor_line_wrap::PREPARE
+                        | crate::editor_line_wrap::RECHECK
+                        | crate::editor_line_wrap::OBSERVE
                         | "prepare_application_close"
                         | "observe_application_close"
                         | "foreground_application_identity"
@@ -951,6 +1093,20 @@ impl AdapterBridge {
         reference_kind: &'static str,
         highlight_query: Option<&str>,
     ) -> Vec<ContextObservation> {
+        self.reference_with_browser(include_page_text, reference_kind, highlight_query, true).await
+    }
+
+    pub(crate) async fn local_reference(&self, reference_kind: &'static str) -> Vec<ContextObservation> {
+        self.reference_with_browser(false, reference_kind, None, false).await
+    }
+
+    async fn reference_with_browser(
+        &self,
+        include_page_text: bool,
+        reference_kind: &'static str,
+        highlight_query: Option<&str>,
+        allow_browser: bool,
+    ) -> Vec<ContextObservation> {
         let mut native_payload = json!({
             "include_page_text": include_page_text,
             "reference_kind": reference_kind,
@@ -984,7 +1140,13 @@ impl AdapterBridge {
             .get("active_application")
             .and_then(serde_json::Value::as_str)
             .is_some_and(crate::context::is_browser_application);
-        if excluded || !active_application || !is_browser {
+        if !allow_browser && is_browser {
+            return vec![ContextObservation {
+                state: json!({"available": false, "reason": "Select a local document for this request."}),
+                ..native
+            }];
+        }
+        if !allow_browser || excluded || !active_application || !is_browser {
             return vec![native];
         }
         // One native accessibility outline already grounds this request. Clear
@@ -1144,8 +1306,17 @@ impl PlatformController for AdapterBridge {
         if matches!(proposal.action,Action::OpenConversation { .. }) {
             return crate::conversation_navigation::execute(&self.store,self,proposal,capability).await;
         }
+        if matches!(proposal.action, Action::FindApplicationCapabilities { .. }) {
+            return crate::application_capabilities::execute(self, &self.store, proposal, capability).await;
+        }
         if matches!(proposal.action, Action::OpenLocalItem { .. }) {
             return crate::local_item_open::execute(self, proposal, capability).await;
+        }
+        if matches!(proposal.action, Action::InsertDocumentImage { .. }) {
+            return crate::document_image::execute(self, proposal, capability).await;
+        }
+        if matches!(proposal.action, Action::SetEditorLineWrap { .. }) {
+            return crate::editor_line_wrap::execute(self, proposal, capability).await;
         }
         if matches!(proposal.action, Action::ShowPdfMatch { .. }) {
             return crate::pdf_navigation::execute(self, proposal, capability, None).await;
@@ -1408,7 +1579,11 @@ impl Executor for BrowserExecutor {
                 crate::browser_target::BrowserActivationAnchor::from_proposal(&action.proposal)?,
             )?;
         }
-        let data = self.0.request("browser", "execute", payload).await?;
+        let data = if crate::browser_form::is_form(&action.proposal.action) {
+            self.0.request_in_session("browser", crate::browser_form::session(&action.proposal)?, "execute", payload).await?
+        } else {
+            self.0.request("browser", "execute", payload).await?
+        };
         Ok(ExecutionReceipt {
             executor: self.name().into(),
             summary: action.proposal.action.redacted_summary(),
@@ -1429,11 +1604,32 @@ impl Observer for PlatformObserver {
         if matches!(proposal.action,Action::OpenConversation { .. }) {
             return crate::conversation_navigation::observe(&self.0.store,&self.0,proposal,receipt).await;
         }
+        if matches!(proposal.action, Action::SaveWorkSession { .. }) {
+            return crate::workspace_capture::observe(&self.0, proposal, receipt).await;
+        }
+        if matches!(proposal.action, Action::InspectFileActivity { .. }) {
+            return crate::file_activity::observe(&self.0.store, proposal, receipt).await;
+        }
+        if matches!(proposal.action, Action::InspectStoredData {}) {
+            return crate::stored_data::observe(&self.0.store, receipt).await;
+        }
+        if matches!(proposal.action, Action::FindApplicationCapabilities { .. }) {
+            return crate::application_capabilities::observe(&self.0, &self.0.store, proposal, receipt).await;
+        }
         if matches!(proposal.action, Action::OpenLocalItem { .. }) {
             return crate::local_item_open::observe(&self.0, proposal, receipt).await;
         }
+        if matches!(proposal.action, Action::InsertDocumentImage { .. }) {
+            return crate::document_image::observe(&self.0, proposal, receipt).await;
+        }
+        if matches!(proposal.action, Action::SetEditorLineWrap { .. }) {
+            return crate::editor_line_wrap::observe(&self.0, proposal, receipt).await;
+        }
         if matches!(proposal.action, Action::WatchBrowserDownload { .. }) {
             return crate::browser_download::observe(&self.0, proposal, receipt).await;
+        }
+        if crate::browser_form::is_form(&proposal.action) {
+            return crate::browser_form::observe(&self.0, proposal, receipt).await;
         }
         if crate::folder_organization::uses_download_history(proposal) {
             let evidence = crate::folder_organization::observe(proposal, receipt, Some(&self.0)).await?;

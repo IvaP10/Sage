@@ -5,6 +5,14 @@ import Foundation
 enum VoiceReflex {
     case stop, hold, correction(String)
 
+    static func submissionTarget(
+        conversationID: String, activeTaskID: String?, correction: Bool
+    ) -> (conversationID: String, supersedesTaskID: String, keepSelection: Bool) {
+        guard let activeTaskID else { return (conversationID, "", false) }
+        if correction { return (conversationID, activeTaskID, false) }
+        return (UUID().uuidString.lowercased(), "", true)
+    }
+
     static func requestsGlobalStop(_ text: String) -> Bool {
         guard text.utf8.count <= 4096 else { return false }
         let normalized = text.lowercased().split(whereSeparator: { $0.isWhitespace || ",.!?".contains($0) }).joined(separator: " ")

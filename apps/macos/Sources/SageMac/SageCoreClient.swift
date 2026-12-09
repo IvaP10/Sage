@@ -34,6 +34,14 @@ final class SageCoreClient: @unchecked Sendable {
         stateLock.withLock { negotiatedFeatures.contains("setup_checks_v2") }
     }
 
+    var supportsFileActivity: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("file_activity_v1") }
+    }
+
+    var supportsStoredData: Bool {
+        stateLock.withLock { negotiatedFeatures.contains("stored_data_v1") }
+    }
+
     var sessionID: String { stateLock.withLock { authenticatedSessionID } }
 
     func modelConfiguration(
@@ -309,6 +317,31 @@ final class SageCoreClient: @unchecked Sendable {
         try await send(command)
     }
 
+    func readFileActivity(taskID: String, cursor: String, requestID: String) async throws {
+        guard supportsFileActivity else {
+            throw SageClientError.connectionFailed("Update Sage to view file activity.")
+        }
+        var activity = Sage_Ipc_V2_ReadFileActivity()
+        activity.taskID = taskID
+        activity.cursor = cursor
+        var command = Sage_Ipc_V2_UiCommand()
+        command.requestID = requestID
+        command.command = .readFileActivity(activity)
+        try await send(command)
+    }
+
+    func readStoredData(taskID: String, requestID: String) async throws {
+        guard supportsStoredData else {
+            throw SageClientError.connectionFailed("Update Sage to view stored data.")
+        }
+        var data = Sage_Ipc_V2_ReadStoredData()
+        data.taskID = taskID
+        var command = Sage_Ipc_V2_UiCommand()
+        command.requestID = requestID
+        command.command = .readStoredData(data)
+        try await send(command)
+    }
+
     private func authenticate(_ connection: NWConnection) async throws {
         let challengeFrame = try await receiveFrame(connection)
         guard challengeFrame.protocolVersion == 2,
@@ -329,15 +362,21 @@ final class SageCoreClient: @unchecked Sendable {
         let clientFeatures = challenge.supportedFeatures
             .filter { $0 == expectedBuild || [
                 "world_model_v1", "application_control_v1", "application_text_entry_v1", "application_editing_v1",
-                "application_window_control_v1", "application_close_v1", "application_context_v1",
+                "application_window_control_v1", "application_close_v1", "application_context_v1", "editor_watch_v1",
+                ScreenFormula.feature, ScreenDiagram.feature, ApplicationMenu.feature, NativeDocumentImagePreparation.feature,
+                NativeEditorLineWrap.feature,
+                "installed_application_capabilities_v1",
                 "application_activation_v1", "application_toggle_v1", "procedure_execution_v1",
                 "native_file_stream_v1", "lan_device_discovery_v1", "lan_renderer_observation_v1",
                 "sage_peer_discovery_v1", "sage_peer_pairing_v1", "companion_sessions_v1",
                 "companion_direct_pairing_v1", "companion_reconnect_v1", "device_directory_v1",
                 "model_configuration_v1", "setup_checks_v1", "setup_checks_v2", "native_readiness_v1",
-                "application_inspection_v1", "conversation_navigation_v1", "share_reference_v1",
+                "application_inspection_v1", "native_work_session_metadata_v1", "file_activity_v1", "stored_data_v1",
+                "sage_wake_word_v1",
+                "conversation_navigation_v1", "share_reference_v1",
                 "airdrop_task_v1", LocalItemOpening.feature, PDFNavigationController.feature,
-                PDFNavigationController.passageFeature, FinderSelection.feature,
+                ScreenshotLocation.feature,
+                PDFNavigationController.passageFeature, PDFNavigationController.scanFeature, FinderSelection.feature,
             ].contains($0) }
             .sorted()
         var authentication = Sage_Ipc_V2_ClientAuthenticate()

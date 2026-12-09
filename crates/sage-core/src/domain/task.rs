@@ -114,6 +114,8 @@ pub struct Task {
     /// selection text stays in the active run only and is never serialized.
     #[serde(default)]
     pub reference_captured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_only: bool,
     #[serde(default)]
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +131,8 @@ pub struct Task {
     pub dependencies: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pub created_resources: BTreeSet<String>,
     pub final_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) setup_suggestion: Option<String>,
     #[serde(default)]
     pub rollback_available: bool,
     #[serde(default)]
@@ -144,6 +148,8 @@ pub struct Task {
 impl Task {
     pub fn new(request: impl Into<String>) -> Self {
         let now = Utc::now();
+        let request = request.into();
+        let local_only = crate::local_only::directive(&request).is_some();
         Self {
             id: Uuid::new_v4(),
             model_connection_check: None,
@@ -169,17 +175,19 @@ impl Task {
             model_argument_retries: 0,
             planner_argument_feedback: None,
             reference_captured: false,
+            local_only,
             background: false,
             organization_schedule_id: None,
             contract: None,
             tool_results: Vec::new(),
-            request: request.into(),
+            request,
             status: TaskStatus::Pending,
             goal: None,
             actions: BTreeMap::new(),
             dependencies: BTreeMap::new(),
             created_resources: BTreeSet::new(),
             final_outcome: None,
+            setup_suggestion: None,
             rollback_available: false,
             rollback_action_id: None,
             undo: None,
@@ -197,6 +205,10 @@ impl Task {
         self.model_connection_check.is_some() || self.setup_folder_check
     }
 
+    pub(crate) fn requires_local_processing(&self) -> bool {
+        self.local_only || crate::local_only::directive(&self.request).is_some()
+    }
+
     pub fn action_is_current(&self, id: Uuid) -> bool {
         self.intent
             .as_ref()
@@ -207,6 +219,31 @@ impl Task {
         self.actions
             .iter()
             .filter(|(id, _)| self.action_is_current(**id))
+    }
+
+    /// A single current action and its independently confirmed result from this task.
+    pub(crate) fn confirmed_result(&self, action: &super::Action) -> Option<&crate::contracts::ToolResult> {
+        let mut matches = self
+            .current_actions()
+            .filter(|(_, state)| state.proposal.action == *action);
+        let (&id, state) = matches.next()?;
+        if matches.next().is_some()
+            || state.status != ActionStatus::Succeeded
+            || state.proposal.id != id
+            || state.proposal.task_id != self.id
+        {
+            return None;
+        }
+        let mut results = self
+            .tool_results
+            .iter()
+            .filter(|result| result.action_id == id);
+        let result = results.next()?;
+        (results.next().is_none()
+            && result.tool == action.kind()
+            && result.verdict == crate::contracts::Verdict::Confirmed
+            && result.label.scope_id == self.id)
+            .then_some(result)
     }
 
     pub fn install_plan(&mut self, graph: ActionGraph) -> Result<(), String> {
@@ -222,6 +259,7 @@ impl Task {
             return Err("A folder check can only list its selected folder once".into());
         }
         graph.validate(self.id)?;
+        crate::plan_bindings::reject_retained_inputs(&graph).map_err(|error| error.to_string())?;
         if graph.nodes.len() > 32 {
             return Err("Workflow exceeds the 32-step run budget".into());
         }
@@ -253,7 +291,7 @@ impl Task {
         Ok(())
     }
 
-    pub fn append_plan(&mut self, graph: ActionGraph) -> Result<(), String> {
+    pub fn append_plan(&mut self, mut graph: ActionGraph) -> Result<(), String> {
         if self.is_setup_check() {
             return Err("A setup check cannot append actions".into());
         }
@@ -273,16 +311,19 @@ impl Task {
         // UUID sort order is not execution order. Failed attempts are excluded
         // so a recovery turn can still run, and cannot be captured as a skill.
         let prior_verified = self
-            .actions
-            .iter()
+            .current_actions()
             .filter(|(_, state)| state.status == ActionStatus::Succeeded)
             .map(|(id, _)| *id)
             .collect::<BTreeSet<_>>();
-        self.goal = Some(graph.goal);
-        for mut node in graph.nodes {
+        for node in &mut graph.nodes {
             if node.depends_on.is_empty() {
                 node.depends_on.extend(prior_verified.iter().copied());
             }
+        }
+        crate::plan_bindings::bind_retained_inputs(self, &mut graph)
+            .map_err(|error| error.to_string())?;
+        self.goal = Some(graph.goal);
+        for node in graph.nodes {
             self.dependencies.insert(node.proposal.id, node.depends_on);
             self.actions.insert(
                 node.proposal.id,
@@ -340,6 +381,8 @@ impl Task {
                 .retain(|dependency| new_ids.contains(dependency));
         }
         internal_graph.validate(self.id)?;
+        crate::plan_bindings::reject_retained_inputs(&internal_graph)
+            .map_err(|error| error.to_string())?;
         self.goal = Some(graph.goal);
         self.workflow_run = true;
         for node in graph.nodes {

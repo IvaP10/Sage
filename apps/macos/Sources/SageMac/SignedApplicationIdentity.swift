@@ -6,6 +6,7 @@ import CryptoKit
 /// the expensive validation away from the main actor, then recheck the grant.
 enum SignedApplicationIdentity {
     private static let validationCache = SignedBundleValidationCache<Sage_Ipc_V2_ApplicationTarget>()
+    private static let offlineValidationCache = SignedBundleValidationCache<Sage_Ipc_V2_ApplicationTarget>()
 
     /// Move the first full validation off the interaction path. This only
     /// inspects the installed browser bundle; it never opens the application.
@@ -21,18 +22,29 @@ enum SignedApplicationIdentity {
         return try validationCache.validated(canonical) { try inspectUncached(canonical) }
     }
 
+    static func inspectOffline(_ url: URL) throws -> Sage_Ipc_V2_ApplicationTarget {
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+        return try offlineValidationCache.validated(canonical) {
+            try inspectUncached(canonical, metadataOnly: true)
+        }
+    }
+
     fileprivate static func cachedIdentity(_ url: URL) -> Sage_Ipc_V2_ApplicationTarget? {
         validationCache.cachedValue(url.resolvingSymlinksInPath().standardizedFileURL)
     }
 
-    private static func inspectUncached(_ canonical: URL) throws -> Sage_Ipc_V2_ApplicationTarget {
+    private static func inspectUncached(_ canonical: URL, metadataOnly: Bool = false) throws -> Sage_Ipc_V2_ApplicationTarget {
         guard canonical.pathExtension == "app", let bundle = Bundle(url: canonical),
               let identifier = bundle.bundleIdentifier else { throw failure("Target is not an installed application bundle") }
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(canonical as CFURL, [], &code) == errSecSuccess, let code else {
             throw failure("Application signature is unavailable")
         }
-        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        let validationOptions: SecCSFlags = metadataOnly ? .noNetworkAccess : []
+        // Discovery checks the containing bundle's signed resources. App
+        // execution still validates nested programs as well.
+        var flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate).union(validationOptions)
+        if !metadataOnly { flags.insert(SecCSFlags(rawValue: kSecCSCheckNestedCode)) }
         guard SecStaticCodeCheckValidity(code, flags, try requirement("anchor apple generic")) == errSecSuccess else {
             throw failure("Application requires a valid Apple-issued code signature with intact resources")
         }
@@ -42,13 +54,16 @@ enum SignedApplicationIdentity {
               executable.resolvingSymlinksInPath().path.hasPrefix(canonical.path + "/") else {
             throw failure("Application bundle and code identity do not match")
         }
-        let signer = try signer(info, staticCode: code)
+        let signer = try signer(info, staticCode: code, validationOptions: validationOptions)
         let file = try FileHandle(forReadingFrom: executable)
         defer { try? file.close() }
         let fileSize = try file.seekToEnd()
         try file.seek(toOffset: 0)
         let offsets = try MachOSlices.offsets(header: file.read(upToCount: 4096) ?? Data(), fileSize: fileSize)
         var digests = Set<String>()
+        var sliceFlags = SecCSFlags(rawValue: kSecCSStrictValidate).union(validationOptions)
+        // The containing resource seal was already verified above.
+        if metadataOnly { sliceFlags.insert(SecCSFlags(rawValue: kSecCSDoNotValidateResources)) }
         for offset in offsets {
             var selected: SecStaticCode? = code
             if offset != 0 {
@@ -58,12 +73,12 @@ enum SignedApplicationIdentity {
                 }
             }
             guard let selected,
-                  SecStaticCodeCheckValidity(selected, SecCSFlags(rawValue: kSecCSStrictValidate), try requirement("anchor apple generic")) == errSecSuccess else {
+                  SecStaticCodeCheckValidity(selected, sliceFlags, try requirement("anchor apple generic")) == errSecSuccess else {
                 throw failure("Application architecture failed signature validation")
             }
             let slice = try signingInformation(selected)
             guard slice[kSecCodeInfoIdentifier] as? String == identifier,
-                  try self.signer(slice, staticCode: selected) == signer,
+                  try self.signer(slice, staticCode: selected, validationOptions: validationOptions) == signer,
                   let digest = slice[kSecCodeInfoUnique] as? Data, !digest.isEmpty else {
                 throw failure("Application architectures do not share the same signed identity")
             }
@@ -131,9 +146,9 @@ enum SignedApplicationIdentity {
         }
     }
 
-    private static func signer(_ info: [CFString: Any], staticCode: SecStaticCode) throws -> String {
+    private static func signer(_ info: [CFString: Any], staticCode: SecStaticCode, validationOptions: SecCSFlags = []) throws -> String {
         if let team = info[kSecCodeInfoTeamIdentifier] as? String, !team.isEmpty { return team }
-        guard SecStaticCodeCheckValidity(staticCode, [], try requirement("anchor apple")) == errSecSuccess else {
+        guard SecStaticCodeCheckValidity(staticCode, validationOptions, try requirement("anchor apple")) == errSecSuccess else {
             throw failure("Application has no verifiable signing team")
         }
         return "APPLE"
